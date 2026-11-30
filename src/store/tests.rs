@@ -71,7 +71,7 @@ fn the_index_round_trips_through_its_file() {
         s.apply(&[file("a.rs", "a", "h1"), file("b.rs", "b", "h2")], &[]).unwrap();
         s.replace_edges(std::slice::from_ref(&edge)).unwrap();
     }
-    assert_eq!(std::fs::read_to_string(dir.path().join(".nex-context/.gitignore")).unwrap(), "*\n");
+    assert_eq!(std::fs::read_to_string(dir.path().join(".symdex/.gitignore")).unwrap(), "*\n");
     let s = SnapshotStore::open(dir.path(), &db).unwrap();
     assert_eq!(s.counts().unwrap(), StoreCounts { files: 2, nodes: 2, edges: 1 });
     assert_eq!(s.file_records().unwrap()["b.rs"].hash, "h2");
@@ -458,13 +458,14 @@ fn rss_kib() -> Option<u64> {
 }
 
 /// Where the bench's child process finds the index to load.
-const BENCH_DB: &str = "NEX_CONTEXT_BENCH_DB";
+const BENCH_DB: &str = "SYMDEX_BENCH_DB";
 
-/// `cargo test -p nex-context --release --lib -- --ignored --nocapture bench_index_this_repo`
+/// `cargo test --release --lib -- --ignored --nocapture bench_index_this_repo`
 #[test]
-#[ignore = "a benchmark: indexes the whole nex repository"]
+#[ignore = "a benchmark: indexes this repository, or $SYMDEX_BENCH_ROOT"]
 fn bench_index_this_repo() {
-    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let repo = std::env::var_os("SYMDEX_BENCH_ROOT").map_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf(), std::path::PathBuf::from);
+    let repo = repo.as_path();
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("index.snap");
     let langs = Languages::all();
@@ -495,7 +496,8 @@ fn bench_index_this_repo() {
 #[ignore = "run by bench_index_this_repo"]
 fn bench_load() {
     let Some(db) = std::env::var_os(BENCH_DB) else { return };
-    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let repo = std::env::var_os("SYMDEX_BENCH_ROOT").map_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf(), std::path::PathBuf::from);
+    let repo = repo.as_path();
     let before = rss_kib();
     let start = Instant::now();
     let store = SnapshotStore::open(repo, Path::new(&db)).unwrap();

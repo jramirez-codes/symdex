@@ -1,6 +1,6 @@
-//! End to end, through the built binary: `nex-context index` twice over the Rust fixture repo
+//! End to end, through the built binary: `symdex index` twice over the Rust fixture repo
 //! (the second run reindexes nothing), `outline` and `symbol`, and an MCP initialize /
-//! tools/list / tools/call handshake with `nex-context serve` over stdio, calling every tool.
+//! tools/list / tools/call handshake with `symdex serve` over stdio, calling every tool.
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 
 use serde_json::{Value, json};
 
-const BIN: &str = env!("CARGO_BIN_EXE_nex-context");
+const BIN: &str = env!("CARGO_BIN_EXE_symdex");
 
 /// A copy of the Rust fixture repo in a temporary directory, so the index lands there.
 fn fixture() -> tempfile::TempDir {
@@ -30,15 +30,15 @@ fn fixture() -> tempfile::TempDir {
 }
 
 /// The binary, keeping its savings ledger in `ledger` rather than the user's.
-fn nex_context(ledger: &tempfile::TempDir) -> Command {
+fn symdex(ledger: &tempfile::TempDir) -> Command {
     let mut command = Command::new(BIN);
-    command.env("NEX_CONTEXT_LEDGER_DIR", ledger.path());
+    command.env("SYMDEX_LEDGER_DIR", ledger.path());
     command
 }
 
 fn run(args: &[&str]) -> String {
     let ledger = tempfile::tempdir().unwrap();
-    let out = nex_context(&ledger).args(args).output().unwrap();
+    let out = symdex(&ledger).args(args).output().unwrap();
     assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
     String::from_utf8(out.stdout).unwrap()
 }
@@ -51,7 +51,7 @@ fn a_second_index_run_reindexes_nothing() {
     assert!(first.starts_with("indexed 3 files (3 changed, 0 removed)"), "{first}");
     let second = run(&["index", root]);
     assert!(second.starts_with("indexed 3 files (0 changed, 0 removed)"), "{second}");
-    assert!(dir.path().join(".nex-context/index.snap").exists());
+    assert!(dir.path().join(".symdex/index.snap").exists());
 }
 
 #[test]
@@ -72,7 +72,7 @@ fn outline_and_symbol_print_from_the_index() {
 fn mcp_handshake_over_stdio() {
     let dir = fixture();
     let ledger = tempfile::tempdir().unwrap();
-    let mut child = nex_context(&ledger)
+    let mut child = symdex(&ledger)
         .args(["serve", "--root", dir.path().to_str().unwrap()])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -96,7 +96,7 @@ fn mcp_handshake_over_stdio() {
     .unwrap();
     assert_eq!(init["id"], 1);
     assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
-    assert_eq!(init["result"]["serverInfo"]["name"], "nex-context");
+    assert_eq!(init["result"]["serverInfo"]["name"], "symdex");
     assert!(init["result"]["capabilities"]["tools"].is_object());
     assert!(call(json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).is_none());
 
@@ -204,13 +204,13 @@ fn the_default_root_is_the_git_work_tree_and_the_index_stays_out_of_git() {
     };
     git(&["init", "-q"]);
     let ledger = tempfile::tempdir().unwrap();
-    let out = nex_context(&ledger).arg("index").current_dir(dir.path().join("src")).output().unwrap();
+    let out = symdex(&ledger).arg("index").current_dir(dir.path().join("src")).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(stdout.starts_with("indexed 3 files"), "{stdout}");
-    assert!(dir.path().join(".nex-context/index.snap").exists());
+    assert!(dir.path().join(".symdex/index.snap").exists());
     let status = git(&["status", "--porcelain", "--untracked-files=all"]);
-    assert!(!status.contains(".nex-context"), "{status}");
+    assert!(!status.contains(".symdex"), "{status}");
 }
 
 #[test]
@@ -239,7 +239,7 @@ fn serve_outside_any_repository_answers_but_refuses_tool_calls() {
             serde_json::from_str(&line).unwrap()
         };
         let init = call(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}));
-        assert_eq!(init["result"]["serverInfo"]["name"], "nex-context");
+        assert_eq!(init["result"]["serverInfo"]["name"], "symdex");
         let refused = call(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
             "name": "get_repo_outline", "arguments": {}}}));
         assert_eq!(refused["result"]["isError"], true, "{extra:?}: {refused}");
@@ -247,6 +247,6 @@ fn serve_outside_any_repository_answers_but_refuses_tool_calls() {
         drop(stdin);
         assert!(child.wait().unwrap().success());
     }
-    assert!(!dir.path().join(".nex-context").exists(), "nothing is written outside a repository");
+    assert!(!dir.path().join(".symdex").exists(), "nothing is written outside a repository");
     assert!(!db.exists(), "nor at --db");
 }

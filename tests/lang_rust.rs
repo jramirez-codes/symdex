@@ -2,8 +2,8 @@
 
 mod common;
 
-use nex_context::index::resolve::{CONFIDENCE_IMPORT, CONFIDENCE_SAME_FILE, CONFIDENCE_UNIQUE};
-use nex_context::model::{EdgeKind, NodeKind};
+use symdex::index::resolve::{CONFIDENCE_IMPORT, CONFIDENCE_SAME_FILE, CONFIDENCE_UNIQUE};
+use symdex::model::{EdgeKind, NodeKind};
 
 #[test]
 fn symbols_have_kinds_signatures_and_docs() {

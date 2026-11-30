@@ -1,6 +1,6 @@
 //! The library's error type. The CLI (`cli.rs`) is the only place that turns it into text.
 
-/// Everything that can go wrong in nex-context.
+/// Everything that can go wrong in symdex.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("io: {0}")]

@@ -1,27 +1,27 @@
-//! The token benchmark (ignored; run it with `bench/context/run.sh`). It indexes the repository
+//! The token benchmark (ignored; run it with `./bench.sh [ROOT]`). It indexes the repository
 //! it is built in and measures, with the cl100k tokenizer:
 //!
 //! - reading whole files vs `get_file_summary` vs `get_symbol_source`, for a sample of files and
 //!   symbols, and
 //! - JSON vs the compact NCX1 format, for each tool's output.
 //!
-//! It prints Markdown tables, the ones in `nex-context/README.md`.
+//! It prints Markdown tables, the ones in `symdex/README.md`.
 
 use std::path::Path;
 
 use serde_json::{Value, json};
 
-use nex_context::Ctx;
-use nex_context::index::index_repo;
-use nex_context::lang::Languages;
-use nex_context::model::NodeKind;
-use nex_context::savings::Tokenizer;
-use nex_context::savings::tokenizer::Cl100k;
-use nex_context::store::SnapshotStore;
-use nex_context::tools::registry::Registry;
-use nex_context::wire::Encoder;
-use nex_context::wire::compact::CompactEncoder;
-use nex_context::wire::json::JsonEncoder;
+use symdex::Ctx;
+use symdex::index::index_repo;
+use symdex::lang::Languages;
+use symdex::model::NodeKind;
+use symdex::savings::Tokenizer;
+use symdex::savings::tokenizer::Cl100k;
+use symdex::store::SnapshotStore;
+use symdex::tools::registry::Registry;
+use symdex::wire::Encoder;
+use symdex::wire::compact::CompactEncoder;
+use symdex::wire::json::JsonEncoder;
 
 /// Files sampled: every `STRIDE`-th indexed file that has at least `MIN_SYMBOLS` functions.
 const SAMPLE_FILES: usize = 20;
@@ -50,9 +50,10 @@ fn pct(part: usize, whole: usize) -> f64 {
 }
 
 #[test]
-#[ignore = "benchmark: run bench/context/run.sh"]
+#[ignore = "benchmark: run bench.sh"]
 fn token_benchmark() {
-    let root = std::fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("..")).unwrap();
+    let root = std::env::var_os("SYMDEX_BENCH_ROOT").map_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf(), Into::into);
+    let root = std::fs::canonicalize(root).unwrap();
     let mut ctx = Ctx::new(Box::new(SnapshotStore::open_in_memory(&root).unwrap()));
     let started = std::time::Instant::now();
     let stats = index_repo(&root, ctx.store.as_mut(), &Languages::all()).unwrap();

@@ -26,9 +26,9 @@ use crate::lang::Languages;
 use crate::model::{Edge, EdgeKind, FileIndex, FileRecord, Node};
 
 /// The directory under a repository's root the index goes in by default.
-pub const DEFAULT_DIR: &str = ".nex-context";
+pub const DEFAULT_DIR: &str = ".symdex";
 
-/// The index file for the repository at `root`: `<root>/.nex-context/index.snap`. The directory
+/// The index file for the repository at `root`: `<root>/.symdex/index.snap`. The directory
 /// gets a `.gitignore` of `*` when the store creates it, so it never shows up in `git status`.
 pub fn default_index_path(root: &Path) -> PathBuf {
     root.join(DEFAULT_DIR).join("index.snap")

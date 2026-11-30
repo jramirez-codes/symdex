@@ -64,7 +64,7 @@ pub struct Snapshot {
 /// Why a file isn't a readable snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DecodeError {
-    #[error("not a nex-context snapshot")]
+    #[error("not a symdex snapshot")]
     BadMagic,
     #[error("snapshot format version {found}, expected {expected}")]
     Version { found: u32, expected: u32 },

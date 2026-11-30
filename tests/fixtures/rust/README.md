@@ -1,1 +1,1 @@
-Fixture repository for nex-context's tests.
+Fixture repository for symdex's tests.

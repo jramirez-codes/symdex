@@ -1,5 +1,5 @@
 //! NCX1, the compact encoder: each table a header line and tab-separated rows, each text block
-//! a header line and its raw text. See `nex-context/docs/wire-format.md`.
+//! a header line and its raw text. See `symdex/docs/wire-format.md`.
 
 use crate::wire::{Block, Cell, ColType, Column, Encoder, Table, TextBlock, ToolResult};
 

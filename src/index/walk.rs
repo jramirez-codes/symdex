@@ -1,5 +1,5 @@
 //! Which files to index: everything under the root a language claims, skipping what
-//! `.gitignore` (and `.ignore`, and hidden directories such as `.git` and `.nex-context`) hide.
+//! `.gitignore` (and `.ignore`, and hidden directories such as `.git` and `.symdex`) hide.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};

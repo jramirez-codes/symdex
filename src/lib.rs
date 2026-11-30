@@ -1,9 +1,9 @@
-//! `nex-context`: a code-intelligence MCP server. It indexes a repository into symbols and
+//! `symdex`: a code-intelligence MCP server. It indexes a repository into symbols and
 //! the references between them, and serves agents exactly the code they ask for (a symbol's
 //! source, a file's signatures, an outline) instead of whole files, to save them tokens.
 //!
 //! ```text
-//! nex-context/src/
+//! symdex/src/
 //!   model/    the data: Node (a symbol), Edge (a reference between two), FileRecord
 //!   lang/     trait Language: a tree-sitter grammar plus a tags query (lang/queries/*.scm),
 //!             one file per language; the registry of them

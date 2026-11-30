@@ -1,4 +1,4 @@
-//! `nex-context savings`: what the ledger adds up to, by Today, Last 7 days and All time.
+//! `symdex savings`: what the ledger adds up to, by Today, Last 7 days and All time.
 //!
 //! [`summarize`] is the pure sum over the ledger's entries; [`run`] compacts and reads them (or
 //! deletes them, with `--reset`) and writes the sum as text or JSON.
@@ -168,7 +168,7 @@ pub fn run(opts: &Options, dir: Option<&Path>, now: i64, out: &mut dyn Write) ->
 
 /// Delete every session file in `dir`.
 fn reset(json: bool, dir: Option<&Path>, out: &mut dyn Write) -> crate::Result<()> {
-    let dir = dir.ok_or_else(|| Error::InvalidArgs("no ledger directory: set NEX_CONTEXT_LEDGER_DIR".to_string()))?;
+    let dir = dir.ok_or_else(|| Error::InvalidArgs("no ledger directory: set SYMDEX_LEDGER_DIR".to_string()))?;
     let files = log::session_files(dir);
     // compacted.jsonl goes too, but it is not a session.
     let sessions = files.iter().filter(|f| f.file_name().is_some_and(|n| n != log::COMPACTED)).count();
@@ -190,7 +190,7 @@ fn reset(json: bool, dir: Option<&Path>, out: &mut dyn Write) -> crate::Result<(
 
 /// The text dashboard.
 fn write_text(out: &mut dyn Write, summary: &Summary) -> std::io::Result<()> {
-    writeln!(out, "nex-context savings: tokens not spent reading whole files")?;
+    writeln!(out, "symdex savings: tokens not spent reading whole files")?;
     writeln!(out, "USD at {} input prices (${:.2} per 1M tokens); {} days", summary.model, summary.usd_per_mtok, summary.days)?;
     writeln!(out)?;
     for bucket in &summary.buckets {
@@ -200,9 +200,9 @@ fn write_text(out: &mut dyn Write, summary: &Summary) -> std::io::Result<()> {
         }
     }
     if summary.ledger.is_none() {
-        writeln!(out, "\nNo ledger directory is known (set NEX_CONTEXT_LEDGER_DIR).")?;
+        writeln!(out, "\nNo ledger directory is known (set SYMDEX_LEDGER_DIR).")?;
     } else if summary.buckets.last().is_some_and(|all| all.totals.calls == 0) {
-        writeln!(out, "\nNo savings booked yet. A call is booked when a nex-context tool answers in place of reading whole files.")?;
+        writeln!(out, "\nNo savings booked yet. A call is booked when a symdex tool answers in place of reading whole files.")?;
     }
     Ok(())
 }
@@ -387,7 +387,7 @@ mod tests {
         assert_eq!(
             text,
             format!(
-                "nex-context savings: tokens not spent reading whole files\n\
+                "symdex savings: tokens not spent reading whole files\n\
                  USD at claude-opus-5-5 input prices ($4.00 per 1M tokens); utc days\n\n\
                  Today        {line}\nLast 7 days  {line}\nAll time     {line}\n"
             )

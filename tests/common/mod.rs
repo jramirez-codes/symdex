@@ -6,9 +6,9 @@
 
 use std::path::{Path, PathBuf};
 
-use nex_context::index::{extract, resolve, walk};
-use nex_context::lang::Languages;
-use nex_context::model::{Edge, EdgeKind, Node, NodeKey, RawRef};
+use symdex::index::{extract, resolve, walk};
+use symdex::lang::Languages;
+use symdex::model::{Edge, EdgeKind, Node, NodeKey, RawRef};
 
 /// What indexing a fixture yields.
 pub struct Indexed {

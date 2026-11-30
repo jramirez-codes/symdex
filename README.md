@@ -1,31 +1,31 @@
-# nex-context
+# symdex
 
 A code-intelligence MCP server that saves agents tokens. It indexes a repository into symbols
 and the references between them, and serves exactly the code an agent asks for (one symbol's
 source, a file's signatures, an outline of the repository) instead of whole files.
 
 ```sh
-nex-context index [ROOT]                 # index ROOT; later runs redo only changed files
-nex-context serve [--root ROOT]          # serve MCP on stdin/stdout, indexing on the first call
-nex-context outline [ROOT] [--prefix P]  # the files and their top-level symbols (NCX1; --format json for JSON)
-nex-context symbol NAME [--root ROOT] [--file F]   # one symbol's source
-nex-context savings [--verbose] [--json] [--model M] [--utc] [--reset]   # tokens saved
+symdex index [ROOT]                 # index ROOT; later runs redo only changed files
+symdex serve [--root ROOT]          # serve MCP on stdin/stdout, indexing on the first call
+symdex outline [ROOT] [--prefix P]  # the files and their top-level symbols (NCX1; --format json for JSON)
+symdex symbol NAME [--root ROOT] [--file F]   # one symbol's source
+symdex savings [--verbose] [--json] [--model M] [--utc] [--reset]   # tokens saved
 ```
 
 ROOT defaults to the git work tree you are in (else the current directory). The index lives in
-`ROOT/.nex-context/index.snap` (`--db PATH` to put it elsewhere); the directory ignores itself, so
+`ROOT/.symdex/index.snap` (`--db PATH` to put it elsewhere); the directory ignores itself, so
 it never shows in `git status`. Files `.gitignore` hides are not indexed. A file edited or
 deleted while `serve` runs is brought up to date the moment a tool reads or lists it, so answers
 always match the files on disk. A file created while it runs is indexed when a tool asks for it
 by path; until then it is missing from the outline and from searches by name (the next `serve`
-or `nex-context index` picks it up). A corrupt index, or one of an older format, is rebuilt.
+or `symdex index` picks it up). A corrupt index, or one of an older format, is rebuilt.
 `serve` started outside any git repository without `--root` indexes nothing and answers every
 tool call with an error saying so. `file` arguments may be repository-relative or absolute.
 
 To use it from Claude Code, add it as an MCP server run in the repository:
 
 ```json
-{ "mcpServers": { "nex-context": { "command": "nex-context", "args": ["serve"] } } }
+{ "mcpServers": { "symdex": { "command": "symdex", "args": ["serve"] } } }
 ```
 
 ## Tools
@@ -84,19 +84,19 @@ can't be loaded), on the bytes actually sent.
 stands in for (`get_symbol_source` for a function stands in for its file), each file at most
 once per session and at most 8 files per call, and a call that credits no new file books
 nothing. Each session appends one JSON line per credited call to its own file in
-`$XDG_DATA_HOME/nex-context/ledger/` (`~/.local/share/…`; `~/Library/Application Support/…`
-on macOS, `%APPDATA%\…` on Windows; `NEX_CONTEXT_LEDGER_DIR` to put it elsewhere), so
+`$XDG_DATA_HOME/symdex/ledger/` (`~/.local/share/…`; `~/Library/Application Support/…`
+on macOS, `%APPDATA%\…` on Windows; `SYMDEX_LEDGER_DIR` to put it elsewhere), so
 concurrent servers never step on each other; lines that can't be read are skipped.
 
-**`nex-context savings`** adds it up for Today, Last 7 days and All time (local days, or
+**`symdex savings`** adds it up for Today, Last 7 days and All time (local days, or
 `--utc`): a bar, the percent saved, saved / whole-file tokens, and USD at a model's input price
-(`--model`, default `claude-opus-5-5`; `NEX_CONTEXT_USD_PER_MTOK` overrides the price).
+(`--model`, default `claude-opus-5-5`; `SYMDEX_USD_PER_MTOK` overrides the price).
 `--verbose` breaks each bucket down by tool, `--json` prints the same as JSON (a stable shape:
 `nex-host savings` passes through to it), `--reset` clears the ledger.
 
 ## Benchmark
 
-`bench/context/run.sh` indexes this repository and counts cl100k tokens for 20 files and 60 of
+`./bench.sh [ROOT]` indexes ROOT (default: this repository) and counts cl100k tokens for 20 files and 60 of
 their functions. Results on the nex repository (363 files, 6,311 symbols, indexed in 0.4 s):
 
 | Instead of reading whole files | Whole files | Tool output | Saved |
@@ -125,7 +125,7 @@ symbols, the raw references and the resolved edges. A reader loads it and builds
   renamed over the snapshot, so a reader sees the old index or the new one, never part of one.
   A run killed between storing files and resolving edges leaves the edges marked stale, and the
   next run resolves them.
-- **Many processes.** Writers (`nex-context index`, or a `serve` updating a file) take a lock on
+- **Many processes.** Writers (`symdex index`, or a `serve` updating a file) take a lock on
   `index.snap.lock` and start from the latest snapshot on disk, so concurrent runs never lose
   each other's changes. Readers never lock: each `serve` (one per agent) checks the file's
   length, mtime, inode and header checksum before every call and loads it again when another
@@ -134,10 +134,10 @@ symbols, the raw references and the resolved edges. A reader loads it and builds
   reads as an empty index when opened, so the next run indexes everything again and replaces it;
   a `serve` that already holds a good index keeps it and writes it back.
 
-On this repository (361 files, 6,273 symbols, 28,283 edges, release build on Linux): indexing
+On the nex repository (361 files, 6,273 symbols, 28,283 edges, release build on Linux): indexing
 takes 0.27 s, a run with nothing changed 19 ms; the snapshot is 8 MiB and loads in 45 ms
 into about 24 MiB. Measure it with
-`cargo test -p nex-context --release --lib -- --ignored --nocapture bench_index_this_repo`.
+`SYMDEX_BENCH_ROOT=ROOT cargo test --release --lib -- --ignored --nocapture bench_index_this_repo`.
 
 ## Layout
 

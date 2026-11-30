@@ -1,16 +1,16 @@
-//! The `nex-context` command line:
+//! The `symdex` command line:
 //!
 //! ```text
-//! nex-context index [ROOT]                         index (or update the index of) a repository
-//! nex-context serve [--root ROOT]                  serve MCP on stdio (indexing on the first call)
-//! nex-context outline [ROOT] [--prefix P] [--format F]   print the repository outline
-//! nex-context symbol NAME [--root ROOT] [--file F] [--format F]   print a symbol's source
-//! nex-context savings [--verbose] [--json] [--model M] [--utc] [--reset]   the token-savings dashboard
-//! nex-context --version | --help
+//! symdex index [ROOT]                         index (or update the index of) a repository
+//! symdex serve [--root ROOT]                  serve MCP on stdio (indexing on the first call)
+//! symdex outline [ROOT] [--prefix P] [--format F]   print the repository outline
+//! symdex symbol NAME [--root ROOT] [--file F] [--format F]   print a symbol's source
+//! symdex savings [--verbose] [--json] [--model M] [--utc] [--reset]   the token-savings dashboard
+//! symdex --version | --help
 //! ```
 //!
 //! ROOT defaults to the git work tree the current directory is in (else the current directory).
-//! Every command also takes `--db PATH` (default `ROOT/.nex-context/index.snap`). This is the only
+//! Every command also takes `--db PATH` (default `ROOT/.symdex/index.snap`). This is the only
 //! place errors become text and exit codes.
 
 use std::io::Write;
@@ -30,15 +30,15 @@ use crate::{Error, mcp, wire};
 /// What `--help` and usage errors print.
 const USAGE: &str = "\
 usage:
-  nex-context index [ROOT]                         index (or update the index of) a repository
-  nex-context serve [--root ROOT]                  serve MCP on stdio (indexing on the first call)
-  nex-context outline [ROOT] [--prefix P] [--format F]   print the repository outline
-  nex-context symbol NAME [--root ROOT] [--file F] [--format F]   print a symbol's source
-  nex-context savings [--verbose] [--json] [--model M] [--utc] [--reset]   the token-savings dashboard
-  nex-context --version | --help
+  symdex index [ROOT]                         index (or update the index of) a repository
+  symdex serve [--root ROOT]                  serve MCP on stdio (indexing on the first call)
+  symdex outline [ROOT] [--prefix P] [--format F]   print the repository outline
+  symdex symbol NAME [--root ROOT] [--file F] [--format F]   print a symbol's source
+  symdex savings [--verbose] [--json] [--model M] [--utc] [--reset]   the token-savings dashboard
+  symdex --version | --help
 
 ROOT defaults to the git work tree you are in (else the current directory).
-index, serve, outline and symbol also take --db PATH (default ROOT/.nex-context/index.snap).
+index, serve, outline and symbol also take --db PATH (default ROOT/.symdex/index.snap).
 outline and symbol print NCX1 (the compact wire format) unless --format json.
 ";
 
@@ -159,14 +159,14 @@ pub fn run(args: Vec<String>) -> ExitCode {
     let cmd = match parse(&args) {
         Ok(cmd) => cmd,
         Err(msg) => {
-            eprint!("nex-context: {msg}\n{USAGE}");
+            eprint!("symdex: {msg}\n{USAGE}");
             return ExitCode::from(2);
         }
     };
     match execute(cmd, &mut std::io::stdout().lock(), &mut std::io::stderr().lock()) {
         Ok(code) => code,
         Err(e) => {
-            eprintln!("nex-context: {e}");
+            eprintln!("symdex: {e}");
             ExitCode::FAILURE
         }
     }
@@ -176,7 +176,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
 pub fn execute(cmd: Command, out: &mut dyn Write, err: &mut dyn Write) -> crate::Result<ExitCode> {
     match cmd {
         Command::Help => out.write_all(USAGE.as_bytes())?,
-        Command::Version => writeln!(out, "nex-context {}", env!("CARGO_PKG_VERSION"))?,
+        Command::Version => writeln!(out, "symdex {}", env!("CARGO_PKG_VERSION"))?,
         Command::Index { root, db } => {
             let (root, mut store) = open(root.as_deref(), db)?;
             let stats = update(&root, &mut store)?;
@@ -187,7 +187,7 @@ pub fn execute(cmd: Command, out: &mut dyn Write, err: &mut dyn Write) -> crate:
             // current directory (a home directory, say): serve, but refuse every tool call.
             if root.is_none() && git_toplevel().is_none() {
                 let cwd = std::fs::canonicalize(".")?;
-                writeln!(err, "nex-context: {} is not in a git repository; tools are off (pass --root DIR)", cwd.display())?;
+                writeln!(err, "symdex: {} is not in a git repository; tools are off (pass --root DIR)", cwd.display())?;
                 let mut ctx = Ctx::new(Box::new(SnapshotStore::open_in_memory(&cwd)?));
                 ctx.call_error = Some(not_a_repository(&cwd));
                 mcp::serve(ctx, std::io::stdin().lock(), std::io::stdout().lock())?;
@@ -197,7 +197,7 @@ pub fn execute(cmd: Command, out: &mut dyn Write, err: &mut dyn Write) -> crate:
             // call, and a failure there is that call's error, not the end of the server.
             let (_, store) = open(root.as_deref(), db)?;
             // stdout carries the MCP stream, so this goes to stderr.
-            writeln!(err, "nex-context: serving {}", store.root().display())?;
+            writeln!(err, "symdex: serving {}", store.root().display())?;
             let mut ctx = Ctx::new(Box::new(store));
             ctx.index_pending = true;
             mcp::serve(ctx, std::io::stdin().lock(), std::io::stdout().lock())?;
@@ -246,7 +246,7 @@ fn git_toplevel() -> Option<PathBuf> {
 /// What every tool call answers when `serve` runs outside any repository.
 fn not_a_repository(cwd: &Path) -> String {
     format!(
-        "nex-context is not serving any repository: {} is not in a git work tree. Read files directly, or start nex-context with --root DIR.",
+        "symdex is not serving any repository: {} is not in a git work tree. Read files directly, or start symdex with --root DIR.",
         cwd.display()
     )
 }
@@ -419,7 +419,7 @@ mod tests {
 
         let (code, out, err) = executed(Command::Version);
         assert_code(code.unwrap(), ExitCode::SUCCESS);
-        assert_eq!(out, format!("nex-context {}\n", env!("CARGO_PKG_VERSION")));
+        assert_eq!(out, format!("symdex {}\n", env!("CARGO_PKG_VERSION")));
         assert_eq!(err, "");
     }
 

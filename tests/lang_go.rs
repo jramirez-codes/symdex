@@ -2,11 +2,11 @@
 
 mod common;
 
-use nex_context::index::index_repo;
-use nex_context::index::resolve::{CONFIDENCE_IMPORT, CONFIDENCE_SAME_FILE, CONFIDENCE_SAME_MODULE, CONFIDENCE_UNIQUE};
-use nex_context::lang::Languages;
-use nex_context::model::{EdgeKind, NodeKind};
-use nex_context::store::{SnapshotStore, Store};
+use symdex::index::index_repo;
+use symdex::index::resolve::{CONFIDENCE_IMPORT, CONFIDENCE_SAME_FILE, CONFIDENCE_SAME_MODULE, CONFIDENCE_UNIQUE};
+use symdex::lang::Languages;
+use symdex::model::{EdgeKind, NodeKind};
+use symdex::store::{SnapshotStore, Store};
 
 #[test]
 fn symbols_have_kinds_signatures_and_docs() {

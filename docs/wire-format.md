@@ -1,6 +1,6 @@
 # NCX1: the compact wire format
 
-nex-context exists to save agents tokens, so its responses shouldn't spend them on syntax. JSON
+symdex exists to save agents tokens, so its responses shouldn't spend them on syntax. JSON
 repeats every key on every row and quotes and escapes every string. NCX1, modeled on gortex's
 GCX1 format, names a table's columns once and sends code as it is. It is the default; a call
 with `format: "json"` gets JSON instead. The encoder and decoder are `src/wire/compact.rs`.

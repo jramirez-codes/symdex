@@ -22,7 +22,7 @@ use fs4::fs_std::FileExt;
 use serde::{Deserialize, Serialize};
 
 /// Overrides where the ledger lives (tests, or a ledger kept somewhere else).
-pub const DIR_ENV: &str = "NEX_CONTEXT_LEDGER_DIR";
+pub const DIR_ENV: &str = "SYMDEX_LEDGER_DIR";
 
 /// File extension of a session's ledger file.
 pub const EXT: &str = "jsonl";
@@ -71,7 +71,7 @@ impl Entry {
     }
 }
 
-/// Where the ledger lives: `$NEX_CONTEXT_LEDGER_DIR` when set, else `nex-context/ledger` under
+/// Where the ledger lives: `$SYMDEX_LEDGER_DIR` when set, else `symdex/ledger` under
 /// the user data dir: `$XDG_DATA_HOME` (else `~/.local/share`) on Linux and other Unix,
 /// `~/Library/Application Support` on macOS, `%APPDATA%` on Windows. `None` when none is known.
 pub fn ledger_dir() -> Option<PathBuf> {
@@ -89,7 +89,7 @@ pub fn ledger_dir() -> Option<PathBuf> {
             _ => var("HOME")?.join(".local/share"),
         }
     };
-    Some(data.join("nex-context").join("ledger"))
+    Some(data.join("symdex").join("ledger"))
 }
 
 /// The ledger file of `session` in `dir`. Characters that can't be in a file name become `_`.

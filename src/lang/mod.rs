@@ -102,7 +102,7 @@ pub struct Languages {
 }
 
 impl Languages {
-    /// Every language nex-context knows.
+    /// Every language symdex knows.
     pub fn all() -> Self {
         let mut langs = Vec::new();
         langs.extend(rust::languages());

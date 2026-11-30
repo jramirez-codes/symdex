@@ -82,7 +82,7 @@ mod tests {
         assert_eq!(replies.len(), 4);
         let ids: Vec<&Value> = replies.iter().map(|r| &r["id"]).collect();
         assert_eq!(ids, [&json!(1), &json!(2), &Value::Null, &json!("three")]);
-        assert_eq!(replies[0]["result"]["serverInfo"]["name"], "nex-context");
+        assert_eq!(replies[0]["result"]["serverInfo"]["name"], "symdex");
         assert_eq!(replies[1]["result"]["tools"][0]["name"], "echo");
         assert_eq!(replies[2]["error"]["code"], protocol::PARSE_ERROR);
         assert_eq!(replies[3]["result"]["isError"], false);

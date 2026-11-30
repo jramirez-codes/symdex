@@ -13,7 +13,7 @@ use crate::tools::registry::Registry;
 use crate::wire::{self, DEFAULT_FORMAT, Encoder, ToolResult};
 
 /// What `initialize` tells the agent about using this server.
-const INSTRUCTIONS: &str = "nex-context serves this repository's code by symbol. Start with get_repo_outline to find files, \
+const INSTRUCTIONS: &str = "symdex serves this repository's code by symbol. Start with get_repo_outline to find files, \
 read a file's signatures with get_file_summary, and fetch just the code you need with get_symbol_source instead of reading \
 whole files. Every tool takes limit, max_tokens and cursor; pass next_cursor back for more. Responses are NCX1 (tab-separated rows under a header line); pass format: \"json\" for JSON.";
 
@@ -70,7 +70,7 @@ fn initialize(params: &Value) -> Value {
     json!({
         "protocolVersion": version,
         "capabilities": {"tools": {"listChanged": false}},
-        "serverInfo": {"name": "nex-context", "version": env!("CARGO_PKG_VERSION")},
+        "serverInfo": {"name": "symdex", "version": env!("CARGO_PKG_VERSION")},
         "instructions": INSTRUCTIONS,
     })
 }
@@ -135,7 +135,7 @@ pub(crate) fn run_fresh(ctx: &mut Ctx, tool: &dyn Tool, arguments: Value) -> cra
                 let new: Vec<String> = files.iter().filter(|f| !refreshed.contains(*f)).cloned().collect();
                 if new.is_empty() {
                     return Err(crate::Error::NotFound(format!(
-                        "{} is not indexed: it is ignored, hidden, too large, unreadable or not a language nex-context reads",
+                        "{} is not indexed: it is ignored, hidden, too large, unreadable or not a language symdex reads",
                         files.join(", ")
                     )));
                 }
@@ -251,7 +251,7 @@ pub(crate) mod tests {
             assert_eq!(send("initialize", params)["result"]["protocolVersion"], PROTOCOL_VERSION);
         }
         let result = &send("initialize", Value::Null)["result"];
-        assert_eq!(result["serverInfo"], json!({"name": "nex-context", "version": env!("CARGO_PKG_VERSION")}));
+        assert_eq!(result["serverInfo"], json!({"name": "symdex", "version": env!("CARGO_PKG_VERSION")}));
         assert_eq!(result["capabilities"], json!({"tools": {"listChanged": false}}));
         assert_eq!(result["instructions"], INSTRUCTIONS);
     }

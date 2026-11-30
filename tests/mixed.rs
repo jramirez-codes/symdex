@@ -3,8 +3,8 @@
 
 mod common;
 
-use nex_context::index::resolve::CONFIDENCE_IMPORT;
-use nex_context::model::EdgeKind;
+use symdex::index::resolve::CONFIDENCE_IMPORT;
+use symdex::model::EdgeKind;
 
 #[test]
 fn a_mixed_repository_indexes_every_language() {
@@ -32,5 +32,5 @@ fn files_with_syntax_errors_keep_their_parsable_symbols() {
         assert_eq!(ix.node(id).doc.as_deref(), Some(doc), "{id}");
     }
     assert!(ix.has_node("broken.py::After.method"));
-    ix.assert_call("broken.py::After.method", "broken.py::before", nex_context::index::resolve::CONFIDENCE_SAME_FILE);
+    ix.assert_call("broken.py::After.method", "broken.py::before", symdex::index::resolve::CONFIDENCE_SAME_FILE);
 }

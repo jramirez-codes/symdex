@@ -4,9 +4,9 @@
 pub const DEFAULT_MODEL: &str = "claude-opus-5-5";
 
 /// Overrides the price (USD per million input tokens) of whichever model is selected.
-pub const PRICE_ENV: &str = "NEX_CONTEXT_USD_PER_MTOK";
+pub const PRICE_ENV: &str = "SYMDEX_USD_PER_MTOK";
 
-/// Anthropic first-party API prices; set NEX_CONTEXT_USD_PER_MTOK when yours differ.
+/// Anthropic first-party API prices; set SYMDEX_USD_PER_MTOK when yours differ.
 /// Checked 2026-11-30. claude-haiku-5-5 is $0.10 for prompts up to 100K tokens, $0.50 beyond;
 /// the dashboard uses the lower rate.
 pub const MODELS: &[(&str, f64)] = &[
@@ -68,7 +68,7 @@ mod tests {
     fn bad_overrides_are_errors() {
         for bad in ["abc", "-1", "inf", "NaN"] {
             let msg = price(DEFAULT_MODEL, Some(bad)).unwrap_err();
-            assert_eq!(msg, format!("NEX_CONTEXT_USD_PER_MTOK must be a number of USD per million tokens, got {bad}"));
+            assert_eq!(msg, format!("SYMDEX_USD_PER_MTOK must be a number of USD per million tokens, got {bad}"));
         }
     }
 
@@ -76,6 +76,6 @@ mod tests {
     fn unknown_model_names_itself_and_the_override() {
         let msg = price("gpt-x", None).unwrap_err();
         assert!(msg.starts_with("unknown model gpt-x: known models are claude-fable-5-2, "), "{msg}");
-        assert!(msg.ends_with("; or set NEX_CONTEXT_USD_PER_MTOK"), "{msg}");
+        assert!(msg.ends_with("; or set SYMDEX_USD_PER_MTOK"), "{msg}");
     }
 }
