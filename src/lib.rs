@@ -11,6 +11,7 @@
 //!             incremental by blake3 content hash
 //!   store/    trait Store and SnapshotStore, where the index lives
 //!   query/    pure functions over a Store: outline, summary, symbol_source, callers, …
+//!   edit/     the write path edit tools share: freshness check, splice, atomic write, reindex
 //!   tools/    trait Tool, one file per MCP tool, and their registry
 //!   wire/     ToolResult (typed tables + text blocks) and the encoders that render it
 //!   mcp/      the stdio JSON-RPC MCP server: dispatch → tool → encoder → savings hook
@@ -22,6 +23,7 @@
 
 pub mod cli;
 pub mod ctx;
+pub mod edit;
 pub mod error;
 pub mod index;
 pub mod lang;

@@ -1,6 +1,8 @@
 //! Every tool, by name. A new tool is a new file in `tools/` plus one line here.
 
-use crate::tools::{Tool, get_call_chain, get_editing_context, get_file_summary, get_repo_outline, get_symbol_source, refs, search_symbols};
+use crate::tools::{
+    Tool, get_call_chain, get_editing_context, get_file_summary, get_repo_outline, get_symbol_source, refs, replace_symbol, search_symbols,
+};
 
 pub struct Registry {
     tools: Vec<Box<dyn Tool>>,
@@ -19,6 +21,7 @@ impl Registry {
                 Box::new(refs::GET_CALLERS),
                 Box::new(get_call_chain::GetCallChain),
                 Box::new(get_editing_context::GetEditingContext),
+                Box::new(replace_symbol::ReplaceSymbol),
             ],
         }
     }
@@ -68,6 +71,7 @@ mod tests {
             "get_callers",
             "get_call_chain",
             "get_editing_context",
+            "replace_symbol",
         ];
         assert_eq!(names, all);
     }

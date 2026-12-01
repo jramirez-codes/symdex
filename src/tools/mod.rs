@@ -12,6 +12,7 @@
 //!   refs.rs                 find_usages and get_callers: references to a symbol
 //!   get_call_chain.rs       what a symbol calls (or what calls it), transitively
 //!   get_editing_context.rs  what you need to edit a symbol
+//!   replace_symbol.rs       write a symbol's new source (through `edit`)
 //! ```
 //!
 //! Every tool takes `limit`, `max_tokens` and `cursor` (see [`Page`](crate::query::Page)). The
@@ -25,6 +26,7 @@ pub mod get_repo_outline;
 pub mod get_symbol_source;
 pub mod refs;
 pub mod registry;
+pub mod replace_symbol;
 pub mod search_symbols;
 pub mod tables;
 
@@ -49,6 +51,12 @@ pub trait Tool: Send + Sync {
     /// The JSON Schema of its arguments (build it with [`schema`]).
     fn schema(&self) -> Value;
     fn run(&self, ctx: &Ctx, args: Args) -> Result<ToolResult>;
+    /// What the dispatcher calls. Read-only tools leave it be (it calls [`run`](Tool::run));
+    /// tools that write files and reindex them (`replace_symbol`) override it, since updating
+    /// the index needs `&mut Ctx`.
+    fn run_mut(&self, ctx: &mut Ctx, args: Args) -> Result<ToolResult> {
+        self.run(ctx, args)
+    }
 }
 
 /// An arguments schema: `properties` (an object of the tool's own properties) plus the shared

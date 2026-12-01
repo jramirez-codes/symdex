@@ -23,6 +23,11 @@ pub enum Error {
     /// about them can't be trusted. The MCP dispatcher updates them and runs the call again.
     #[error("changed since indexed: {}", files.join(", "))]
     Stale { files: Vec<String> },
+    /// An edit refused because `file` on disk is no longer what was indexed: the caller's view
+    /// of it may be out of date, so nothing was written. Unlike `Stale`, the dispatcher does not
+    /// refresh and retry: the caller fetches the symbol again and decides.
+    #[error("{file} changed since it was indexed, so nothing was written: fetch the symbol again (get_symbol_source) and retry")]
+    EditStale { file: String },
     #[error("not found: {0}")]
     NotFound(String),
 }
