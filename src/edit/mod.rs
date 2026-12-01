@@ -143,12 +143,11 @@ pub fn splice(src: &[u8], span: &Span, text: &str) -> Result<Vec<u8>> {
 
 /// Write `bytes` to `path` atomically: to a temporary file beside it, which is then renamed over
 /// it. An existing file's permissions are kept. The rename makes a new file: hard links to the old
-/// one are broken (they keep the old contents), and its owner, group and xattrs aren't kept; a
-/// read-only file is replaced all the same, since only the directory's permissions are checked.
+/// one are broken (they keep the old contents), and its owner, group and xattrs aren't kept. On
+/// Unix a read-only file is replaced all the same, since only the directory's permissions are
+/// checked; on Windows the rename over a read-only file fails.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    let tmp = temp_path(path)?;
-    // `create_new`: a file or link already at the temporary name is never followed or truncated.
-    let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let (tmp, file) = create_temp(path)?;
     let written = fill_and_rename(file, &tmp, path, bytes);
     if written.is_err() {
         // The first error is the one worth reporting.
@@ -158,11 +157,43 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 /// The temporary file [`write_atomic`] writes before renaming it to `path`.
-fn temp_path(path: &Path) -> Result<PathBuf> {
+fn temp_path(path: &Path, attempt: u32) -> Result<PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
     let Some(name) = path.file_name() else {
         return Err(Error::InvalidArgs(format!("{} is not a file path", path.display())));
     };
-    Ok(path.with_file_name(format!(".{}.symdex-{}.tmp", name.to_string_lossy(), std::process::id())))
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+    let unique = format!("{}-{}-{nanos}-{attempt}", std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed));
+    Ok(path.with_file_name(format!(".{}.symdex-{unique}.tmp", name.to_string_lossy())))
+}
+
+/// How many temporary names [`create_temp`] tries before giving up.
+const TEMP_ATTEMPTS: u32 = 16;
+
+/// Create a new temporary file beside `path`. `create_new`: a file or link already at the name is
+/// never followed or truncated; a name left behind by a crash is skipped for the next one. On Unix
+/// it is created owner-only, and gets `path`'s permissions just before the rename.
+fn create_temp(path: &Path) -> Result<(PathBuf, std::fs::File)> {
+    let names = (0..TEMP_ATTEMPTS).map(|attempt| temp_path(path, attempt)).collect::<Result<Vec<_>>>()?;
+    create_first(names)
+}
+
+/// Create the first of `names` that doesn't exist yet (see [`create_temp`]).
+fn create_first(names: Vec<PathBuf>) -> Result<(PathBuf, std::fs::File)> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut last = None;
+    for tmp in names {
+        match options.open(&tmp) {
+            Ok(file) => return Ok((tmp, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = Some(e),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(last.map_or_else(|| Error::InvalidArgs("no temporary file name to try".into()), Error::from))
 }
 
 /// Write `bytes` to the new `file` at `tmp`, give it `path`'s permissions and rename it to `path`.
@@ -429,14 +460,34 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn write_atomic_does_not_follow_a_link_at_the_temp_name() {
+    fn create_first_skips_a_link_or_leftover_at_a_temp_name() {
         let dir = tempfile::tempdir().unwrap();
-        write_files(dir.path(), &[("target.rs", "old"), ("victim", "keep")]);
-        let tmp = dir.path().join(format!(".target.rs.symdex-{}.tmp", std::process::id()));
-        std::os::unix::fs::symlink(dir.path().join("victim"), tmp).unwrap();
-        assert!(write_atomic(&dir.path().join("target.rs"), b"new").is_err());
+        write_files(dir.path(), &[("victim", "keep"), ("leftover.tmp", "crash")]);
+        let names = ["link.tmp", "leftover.tmp", "free.tmp"].map(|n| dir.path().join(n)).to_vec();
+        std::os::unix::fs::symlink(dir.path().join("victim"), &names[0]).unwrap();
+        let (tmp, mut file) = create_first(names.clone()).unwrap();
+        assert_eq!(tmp, names[2]);
+        file.write_all(b"x").unwrap();
         assert_eq!(read(dir.path(), "victim"), "keep");
-        assert_eq!(read(dir.path(), "target.rs"), "old");
+        assert_eq!(read(dir.path(), "leftover.tmp"), "crash");
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&tmp).unwrap().permissions().mode() & 0o777, 0o600);
+        let taken = create_first(names[..2].to_vec());
+        assert!(matches!(taken, Err(Error::Io(ref e)) if e.kind() == std::io::ErrorKind::AlreadyExists), "{taken:?}");
+    }
+
+    #[test]
+    fn leftover_temp_files_do_not_block_a_write() {
+        let dir = tempfile::tempdir().unwrap();
+        write_files(dir.path(), &[("target.rs", "old")]);
+        let pid = std::process::id();
+        for leftover in [format!(".target.rs.symdex-{pid}.tmp"), format!(".target.rs.symdex-{pid}-0-0-0.tmp")] {
+            write_files(dir.path(), &[(leftover.as_str(), "crash")]);
+        }
+        write_atomic(&dir.path().join("target.rs"), b"new").unwrap();
+        write_atomic(&dir.path().join("target.rs"), b"newer").unwrap();
+        assert_eq!(read(dir.path(), "target.rs"), "newer");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
     }
 
     fn span(start_byte: u32, end_byte: u32) -> Span {

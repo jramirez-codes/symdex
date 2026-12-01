@@ -10,13 +10,16 @@ use crate::{Error, Result};
 
 pub struct ReplaceSymbol;
 
-/// Whether `text` ends with the line get_symbol_source puts where it cut a symbol short.
+/// Whether any line of `text` is the line get_symbol_source puts where it cut a symbol short.
+/// Any line, not only the last: an agent may add lines after the marker, and the lines it stands
+/// for would still be lost.
 fn truncated(text: &str) -> bool {
-    text.trim_end()
-        .lines()
-        .last()
-        .and_then(|line| line.trim().strip_prefix("… (")?.strip_suffix(" more lines)"))
-        .is_some_and(|count| !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit()))
+    text.lines().any(|line| {
+        line.trim()
+            .strip_prefix("… (")
+            .and_then(|rest| rest.strip_suffix(" more lines)"))
+            .is_some_and(|count| !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit()))
+    })
 }
 
 impl Tool for ReplaceSymbol {
@@ -32,7 +35,7 @@ impl Tool for ReplaceSymbol {
         let mut props = selector_props();
         props.insert(
             "source".into(),
-            json!({"type": "string", "description": "The symbol's complete new source: exactly the text get_symbol_source returns for it, edited. If that output was cut short (its last line is '… (N more lines)'), fetch it in full first: truncated source is refused."}),
+            json!({"type": "string", "description": "The symbol's complete new source: exactly the text get_symbol_source returns for it, edited. If that output was cut short (it has a line '… (N more lines)'), fetch it in full first: truncated source is refused."}),
         );
         schema(Value::Object(props), &["source"])
     }
@@ -46,7 +49,7 @@ impl Tool for ReplaceSymbol {
         let text = req_str(&args, "source")?;
         if truncated(&text) {
             return Err(Error::InvalidArgs(
-                "source ends with get_symbol_source's truncation marker '… (N more lines)': it is cut short. Fetch the symbol in full (a larger max_tokens) and send all of it, edited".into(),
+                "source holds get_symbol_source's truncation marker '… (N more lines)': it is cut short. Fetch the symbol in full (a larger max_tokens) and send all of it, edited".into(),
             ));
         }
         let selector = selector(ctx.store.root(), &args)?;
@@ -170,7 +173,8 @@ mod tests {
         assert!(!dir.path().join("../x.rs").exists());
     }
 
-    const TRUNCATED: [&str; 2] = ["pub fn one() -> u32 {\n… (2 more lines)", "pub fn one() -> u32 {\n… (12 more lines)\n"];
+    const TRUNCATED: [&str; 3] =
+        ["pub fn one() -> u32 {\n… (2 more lines)", "pub fn one() -> u32 {\n… (12 more lines)\n", "pub fn one() -> u32 {\n    … (2 more lines)\n}\n"];
 
     #[test]
     fn refuses_truncated_source() {
@@ -241,7 +245,7 @@ mod tests {
         }
         assert_eq!(
             schema["properties"]["source"]["description"],
-            "The symbol's complete new source: exactly the text get_symbol_source returns for it, edited. If that output was cut short (its last line is '… (N more lines)'), fetch it in full first: truncated source is refused."
+            "The symbol's complete new source: exactly the text get_symbol_source returns for it, edited. If that output was cut short (it has a line '… (N more lines)'), fetch it in full first: truncated source is refused."
         );
     }
 
