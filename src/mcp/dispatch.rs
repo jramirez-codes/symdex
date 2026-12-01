@@ -130,7 +130,7 @@ fn call_tool(ctx: &mut Ctx, registry: &Registry, params: &Value) -> Result<(Valu
 pub(crate) fn run_fresh(ctx: &mut Ctx, tool: &dyn Tool, arguments: Value) -> crate::Result<ToolResult> {
     let mut refreshed: HashSet<String> = HashSet::new();
     loop {
-        match tool.run(ctx, arguments.clone()) {
+        match tool.run_mut(ctx, arguments.clone()) {
             Err(crate::Error::Stale { files }) => {
                 let new: Vec<String> = files.iter().filter(|f| !refreshed.contains(*f)).cloned().collect();
                 if new.is_empty() {
@@ -297,6 +297,7 @@ pub(crate) mod tests {
             "get_callers",
             "get_call_chain",
             "get_editing_context",
+            "replace_symbol",
         ] {
             assert!(names.contains(&name), "{name}");
         }

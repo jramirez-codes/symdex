@@ -25,8 +25,9 @@ impl Default for Session {
     }
 }
 
-/// Everything a tool call needs. Tools get `&Ctx`; only the dispatcher's savings hook needs
-/// `&mut` (for the ledger).
+/// Everything a tool call needs. Read-only tools get `&Ctx` (`Tool::run`); tools that write
+/// files and reindex them, such as `replace_symbol`, get `&mut Ctx` through `Tool::run_mut`, and
+/// so does the dispatcher's savings hook (for the ledger).
 pub struct Ctx {
     pub store: Box<dyn Store>,
     /// The languages the store is indexed with, for bringing files up to date.

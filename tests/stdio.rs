@@ -111,6 +111,7 @@ fn mcp_handshake_over_stdio() {
         "get_callers",
         "get_call_chain",
         "get_editing_context",
+        "replace_symbol",
     ];
     for name in all {
         assert!(names.iter().any(|n| n == name), "{name} in {names:?}");
