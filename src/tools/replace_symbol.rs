@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use crate::ctx::Ctx;
 use crate::tools::tables::lines;
 use crate::tools::{Args, Tool, req_str, schema, selector, selector_props};
-use crate::wire::{Block, Cell, ColType, Table, ToolResult};
+use crate::wire::{Block, Cell, ColType, Table, TextBlock, ToolResult};
 use crate::{Error, Result};
 
 pub struct ReplaceSymbol;
@@ -23,7 +23,7 @@ impl Tool for ReplaceSymbol {
         let mut props = selector_props();
         props.insert(
             "source".into(),
-            json!({"type": "string", "description": "The symbol's complete new source, from its first line (not its doc comment) to its end."}),
+            json!({"type": "string", "description": "The symbol's complete new source: exactly the text get_symbol_source returns for it, edited."}),
         );
         schema(Value::Object(props), &["source"])
     }
@@ -56,7 +56,11 @@ impl Tool for ReplaceSymbol {
         };
         row.extend([replaced.old.id.into(), lines(&replaced.old.span).into()]);
         table.push(row);
-        Ok(ToolResult { blocks: vec![Block::Table(table)], files: vec![replaced.old.file], ..ToolResult::default() })
+        let mut blocks = vec![Block::Table(table)];
+        if let Some(text) = replaced.note {
+            blocks.push(Block::Text(TextBlock { label: "note".into(), lang: None, text }));
+        }
+        Ok(ToolResult { blocks, files: vec![replaced.old.file], ..ToolResult::default() })
     }
 }
 
@@ -126,6 +130,18 @@ mod tests {
     }
 
     #[test]
+    fn notes_a_write_with_no_symbol_after_it() {
+        let (_dir, mut ctx) = repo_ctx(&[("src/a.rs", A)]);
+        let result = ReplaceSymbol.run_mut(&mut ctx, json!({"id": "src/a.rs::one", "source": "// nothing here"})).unwrap();
+        let [Block::Table(table), Block::Text(note)] = result.blocks.as_slice() else { panic!("{result:?}") };
+        let [row] = table.rows.as_slice() else { panic!("{table:?}") };
+        assert_eq!(row[..4], [Cell::Null, Cell::Null, Cell::Null, Cell::Null]);
+        assert_eq!(row[4], Cell::from("src/a.rs::one"));
+        assert_eq!(note.label, "note");
+        assert!(note.text.contains("src/a.rs was written"), "{}", note.text);
+    }
+
+    #[test]
     fn bad_arguments() {
         let (dir, mut ctx) = repo_ctx(&[("src/a.rs", A)]);
         for args in
@@ -187,6 +203,10 @@ mod tests {
         for key in ["id", "name", "file", "source"] {
             assert!(schema["properties"].get(key).is_some(), "{key}");
         }
+        assert_eq!(
+            schema["properties"]["source"]["description"],
+            "The symbol's complete new source: exactly the text get_symbol_source returns for it, edited."
+        );
     }
 
     #[test]
