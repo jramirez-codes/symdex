@@ -46,7 +46,7 @@ pub struct EditFile {
 pub fn replace_symbol(store: &mut dyn Store, langs: &Languages, selector: &SymbolSelector, text: &str) -> Result<Replaced> {
     let old = match find_symbol(store, selector) {
         Ok(node) => node,
-        Err(err) => return Err(not_found(store, selector, err)),
+        Err(err) => return Err(not_found(store, langs, selector, err)),
     };
     let target = read_for_edit(store, &old.file)?;
     let new_bytes = splice(&target.bytes, &old.span, text)?;
@@ -81,17 +81,18 @@ fn written(old: Node, file: &str, outcome: Result<Option<Node>>) -> Replaced {
 }
 
 /// `err` from [`find_symbol`], made `EditStale` when it is a `NotFound` only because the file the
-/// caller meant isn't as indexed: changed since, or on disk and not indexed.
-fn not_found(store: &dyn Store, selector: &SymbolSelector, err: Error) -> Error {
+/// caller meant isn't as indexed: changed since, or on disk, not indexed, and a file symdex would
+/// index. When both are given, the id's file wins over `file`.
+fn not_found(store: &dyn Store, langs: &Languages, selector: &SymbolSelector, err: Error) -> Error {
     if !matches!(err, Error::NotFound(_)) {
         return err;
     }
-    let from_id = || selector.id.as_deref().and_then(|id| id.split_once("::")).map(|(file, _)| file);
-    let Some(file) = selector.file.as_deref().or_else(from_id) else {
+    let from_id = selector.id.as_deref().and_then(|id| id.split_once("::")).map(|(file, _)| file);
+    let Some(file) = from_id.or(selector.file.as_deref()) else {
         return err;
     };
     let stale = match store.file(file) {
-        Ok(None) => disk_path(store, file).is_file(),
+        Ok(None) => crate::index::walk::source_file_at(store.root(), file, langs).is_some(),
         Ok(Some(_)) => matches!(read_for_edit(store, file), Err(Error::EditStale { .. })),
         Err(_) => false,
     };
@@ -119,26 +120,35 @@ pub fn read_for_edit(store: &dyn Store, file: &str) -> Result<EditFile> {
 
 /// `src` with the bytes of `span` replaced by `text`, which is made to end as the replaced bytes
 /// do: when they don't end with a newline, `text`'s trailing newlines are dropped; when they do
-/// and `text` doesn't, one is added. Empty (or all-whitespace) text is refused.
+/// and `text` doesn't, one is added, `\r\n` when the old span ended so. Empty (or all-whitespace)
+/// text is refused, as is a span whose bytes aren't valid UTF-8.
 pub fn splice(src: &[u8], span: &Span, text: &str) -> Result<Vec<u8>> {
     let (start, end) = (span.start_byte as usize, span.end_byte as usize);
     let Some(old) = src.get(start..end) else {
         return Err(Error::InvalidArgs(format!("span {start}..{end} is outside the file ({} bytes)", src.len())));
     };
+    // Such bytes are shown as U+FFFD, and writing that back would corrupt them.
+    if std::str::from_utf8(old).is_err() {
+        return Err(Error::InvalidArgs(format!("bytes {start}..{end} are not valid UTF-8: replace_symbol only edits UTF-8 source")));
+    }
     let newline = old.ends_with(b"\n");
     let text = if newline { text } else { text.trim_end_matches(['\n', '\r']) };
     if text.trim().is_empty() {
         return Err(Error::InvalidArgs("the new source is empty: replace_symbol does not delete symbols".into()));
     }
-    let added: &[u8] = if newline && !text.ends_with('\n') { b"\n" } else { b"" };
+    let ending: &[u8] = if old.ends_with(b"\r\n") { b"\r\n" } else { b"\n" };
+    let added: &[u8] = if newline && !text.ends_with('\n') { ending } else { b"" };
     Ok([&src[..start], text.as_bytes(), added, &src[end..]].concat())
 }
 
 /// Write `bytes` to `path` atomically: to a temporary file beside it, which is then renamed over
-/// it. An existing file's permissions are kept.
+/// it. An existing file's permissions are kept. The rename makes a new file: hard links to the old
+/// one are broken (they keep the old contents), and its owner, group and xattrs aren't kept; a
+/// read-only file is replaced all the same, since only the directory's permissions are checked.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let tmp = temp_path(path)?;
-    let file = std::fs::File::create(&tmp)?;
+    // `create_new`: a file or link already at the temporary name is never followed or truncated.
+    let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
     let written = fill_and_rename(file, &tmp, path, bytes);
     if written.is_err() {
         // The first error is the one worth reporting.
@@ -306,6 +316,26 @@ mod tests {
     }
 
     #[test]
+    fn a_file_symdex_never_indexes_is_not_found() {
+        let (dir, mut store) = repo(&[("src/a.rs", TWO_FNS)]);
+        write_files(dir.path(), &[("notes.txt", "hello\n")]);
+        let result = replace(&mut store, &by_id("notes.txt::x"), "pub fn uno() {}");
+        assert!(matches!(result, Err(Error::NotFound(_))));
+        assert_eq!(read(dir.path(), "notes.txt"), "hello\n");
+    }
+
+    #[test]
+    fn the_id_file_wins_over_file() {
+        let (dir, mut store) = repo(&[("src/a.rs", TWO_FNS)]);
+        let changed = format!("{TWO_FNS}\npub fn three() {{}}\n");
+        write_files(dir.path(), &[("src/a.rs", &changed)]);
+        let selector = SymbolSelector { id: Some("src/a.rs::three".into()), name: None, file: Some("src/other.rs".into()) };
+        let result = replace(&mut store, &selector, "pub fn uno() {}");
+        assert!(matches!(result, Err(Error::EditStale { file }) if file == "src/a.rs"));
+        assert_eq!(read(dir.path(), "src/a.rs"), changed);
+    }
+
+    #[test]
     fn unknown_id() {
         let (dir, mut store) = repo(&[("src/a.rs", TWO_FNS)]);
         let result = replace(&mut store, &by_id("src/a.rs::nope"), "pub fn uno() {}");
@@ -397,6 +427,18 @@ mod tests {
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_does_not_follow_a_link_at_the_temp_name() {
+        let dir = tempfile::tempdir().unwrap();
+        write_files(dir.path(), &[("target.rs", "old"), ("victim", "keep")]);
+        let tmp = dir.path().join(format!(".target.rs.symdex-{}.tmp", std::process::id()));
+        std::os::unix::fs::symlink(dir.path().join("victim"), tmp).unwrap();
+        assert!(write_atomic(&dir.path().join("target.rs"), b"new").is_err());
+        assert_eq!(read(dir.path(), "victim"), "keep");
+        assert_eq!(read(dir.path(), "target.rs"), "old");
+    }
+
     fn span(start_byte: u32, end_byte: u32) -> Span {
         Span { start_line: 1, end_line: 1, start_byte, end_byte }
     }
@@ -418,6 +460,19 @@ mod tests {
         assert_eq!(splice(b"ab\ncd", &span(0, 3), "x").unwrap(), b"x\ncd");
         assert_eq!(splice(b"ab\ncd", &span(0, 2), "x\n\n").unwrap(), b"x\ncd");
         assert_eq!(splice(b"ab\ncd", &span(0, 2), "x\r\n").unwrap(), b"x\ncd");
+    }
+
+    #[test]
+    fn splice_refuses_non_utf8_old_bytes() {
+        assert!(matches!(splice(b"\xffab\ncd", &span(0, 3), "x"), Err(Error::InvalidArgs(_))));
+        // Only the span's bytes matter.
+        splice(b"ok\xff", &span(0, 2), "x").unwrap();
+    }
+
+    #[test]
+    fn splice_keeps_crlf_when_adding_the_newline() {
+        assert_eq!(splice(b"ab\r\ncd", &span(0, 4), "x").unwrap(), b"x\r\ncd");
+        assert_eq!(splice(b"ab\ncd", &span(0, 3), "x").unwrap(), b"x\ncd");
     }
 
     #[test]
