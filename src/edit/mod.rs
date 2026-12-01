@@ -5,11 +5,14 @@
 //! Every step is its own function, so later edit tools (insert before/after a symbol, delete
 //! one, …) reuse the checks and the write and only change the splice.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use crate::index::extract::content_hash;
 use crate::lang::Languages;
 use crate::model::{Node, Span};
 use crate::query::symbol_source::SymbolSelector;
+use crate::query::{disk_path, find_symbol};
 use crate::store::Store;
 use crate::{Error, Result};
 
@@ -35,31 +38,295 @@ pub struct EditFile {
 
 /// Replace the whole source of the one symbol `selector` names with `text`, write the file and
 /// reindex it.
-pub fn replace_symbol(_store: &mut dyn Store, _langs: &Languages, _selector: &SymbolSelector, _text: &str) -> Result<Replaced> {
-    Err(Error::InvalidArgs("replace_symbol is not built yet".into()))
+pub fn replace_symbol(store: &mut dyn Store, langs: &Languages, selector: &SymbolSelector, text: &str) -> Result<Replaced> {
+    let old = find_symbol(store, selector)?;
+    let target = read_for_edit(store, &old.file)?;
+    let new_bytes = splice(&target.bytes, &old.span, text)?;
+    write_atomic(&target.path, &new_bytes)?;
+    reindex(store, langs, &old.file)?;
+    // `splice` accepted the span, so it lies within the old bytes.
+    let old_len = (old.span.end_byte - old.span.start_byte) as usize;
+    let new_len = new_bytes.len() - (target.bytes.len() - old_len);
+    let new = node_at(&store.nodes_in_file(&old.file)?, old.span.start_byte, old.span.start_byte + new_len as u32);
+    Ok(Replaced { old, new })
 }
 
 /// Read indexed `file` for an edit.
-pub fn read_for_edit(_store: &dyn Store, _file: &str) -> Result<EditFile> {
-    Err(Error::InvalidArgs("read_for_edit is not built yet".into()))
+pub fn read_for_edit(store: &dyn Store, file: &str) -> Result<EditFile> {
+    let Some(record) = store.file(file)? else {
+        return Err(Error::NotFound(format!("file {file} is not indexed")));
+    };
+    // Never `Error::Stale` here: the dispatcher would refresh and retry the write.
+    let stale = || Error::EditStale { file: file.to_string() };
+    let root = std::fs::canonicalize(store.root())?;
+    let path = std::fs::canonicalize(disk_path(store, file)).map_err(|_| stale())?;
+    if !path.starts_with(&root) {
+        return Err(Error::InvalidArgs(format!("{file} is outside the repository {}", store.root().display())));
+    }
+    let bytes = std::fs::read(&path).map_err(|_| stale())?;
+    if bytes.len() as u64 != record.bytes || content_hash(&bytes) != record.hash {
+        return Err(stale());
+    }
+    Ok(EditFile { file: file.to_string(), path, bytes })
 }
 
-/// `src` with the bytes of `span` replaced by `text`.
-pub fn splice(_src: &[u8], _span: &Span, _text: &str) -> Result<Vec<u8>> {
-    Err(Error::InvalidArgs("splice is not built yet".into()))
+/// `src` with the bytes of `span` replaced by `text`. When the replaced bytes don't end with a
+/// newline, `text`'s trailing newlines are dropped. Empty (or all-whitespace) text is refused.
+pub fn splice(src: &[u8], span: &Span, text: &str) -> Result<Vec<u8>> {
+    let (start, end) = (span.start_byte as usize, span.end_byte as usize);
+    let Some(old) = src.get(start..end) else {
+        return Err(Error::InvalidArgs(format!("span {start}..{end} is outside the file ({} bytes)", src.len())));
+    };
+    let text = if old.ends_with(b"\n") { text } else { text.trim_end_matches(['\n', '\r']) };
+    if text.trim().is_empty() {
+        return Err(Error::InvalidArgs("the new source is empty: replace_symbol does not delete symbols".into()));
+    }
+    Ok([&src[..start], text.as_bytes(), &src[end..]].concat())
 }
 
-/// Write `bytes` to `path` atomically.
-pub fn write_atomic(_path: &Path, _bytes: &[u8]) -> Result<()> {
-    Err(Error::InvalidArgs("write_atomic is not built yet".into()))
+/// Write `bytes` to `path` atomically: to a temporary file beside it, which is then renamed over
+/// it. An existing file's permissions are kept.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp = temp_path(path)?;
+    let file = std::fs::File::create(&tmp)?;
+    let written = fill_and_rename(file, &tmp, path, bytes);
+    if written.is_err() {
+        // The first error is the one worth reporting.
+        let _ = std::fs::remove_file(&tmp);
+    }
+    Ok(written?)
+}
+
+/// The temporary file [`write_atomic`] writes before renaming it to `path`.
+fn temp_path(path: &Path) -> Result<PathBuf> {
+    let Some(name) = path.file_name() else {
+        return Err(Error::InvalidArgs(format!("{} is not a file path", path.display())));
+    };
+    Ok(path.with_file_name(format!(".{}.symdex-{}.tmp", name.to_string_lossy(), std::process::id())))
+}
+
+/// Write `bytes` to the new `file` at `tmp`, give it `path`'s permissions and rename it to `path`.
+fn fill_and_rename(mut file: std::fs::File, tmp: &Path, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    match std::fs::metadata(path) {
+        Ok(meta) => std::fs::set_permissions(tmp, meta.permissions())?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    std::fs::rename(tmp, path)
 }
 
 /// Bring the index of `file` up to date.
-pub fn reindex(_store: &mut dyn Store, _langs: &Languages, _file: &str) -> Result<()> {
-    Err(Error::InvalidArgs("reindex is not built yet".into()))
+pub fn reindex(store: &mut dyn Store, langs: &Languages, file: &str) -> Result<()> {
+    let root = store.root().to_path_buf();
+    crate::index::update_files(&root, store, langs, &[file.to_string()])?;
+    Ok(())
 }
 
-/// The symbol in `nodes` that the edit at `start` produced.
-pub fn node_at(_nodes: &[Node], _start: u32, _end: u32) -> Option<Node> {
-    None
+/// The symbol in `nodes` that the edit at `start` produced, its new text ending at `end`: the
+/// outermost one starting at `start`, else (the text began with an attribute or comment) the
+/// largest one inside `start..end`. Of equals, the first.
+pub fn node_at(nodes: &[Node], start: u32, end: u32) -> Option<Node> {
+    // `max_by_key` keeps the last of equals, so both searches run backwards.
+    let at_start = nodes.iter().rev().filter(|n| n.span.start_byte == start).max_by_key(|n| n.span.end_byte);
+    let inside =
+        || nodes.iter().rev().filter(|n| start <= n.span.start_byte && n.span.end_byte <= end).max_by_key(|n| n.span.end_byte - n.span.start_byte);
+    at_start.or_else(inside).cloned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::NodeKind;
+    use crate::query::test_support::{repo, write_files};
+
+    const TWO_FNS: &str = "pub fn one() -> u32 {\n    1\n}\n\npub fn two() -> u32 {\n    2\n}\n";
+
+    fn by_id(id: &str) -> SymbolSelector {
+        SymbolSelector { id: Some(id.into()), name: None, file: None }
+    }
+
+    fn replace(store: &mut dyn Store, selector: &SymbolSelector, text: &str) -> Result<Replaced> {
+        replace_symbol(store, &Languages::all(), selector, text)
+    }
+
+    fn read(dir: &Path, file: &str) -> String {
+        std::fs::read_to_string(dir.join(file)).unwrap()
+    }
+
+    #[test]
+    fn replaces_a_symbol_and_reindexes() {
+        let (dir, mut store) = repo(&[("src/a.rs", TWO_FNS)]);
+        let replaced = replace(&mut store, &by_id("src/a.rs::one"), "pub fn one(x: u32) -> u32 {\n    x\n}\n").unwrap();
+        assert_eq!(read(dir.path(), "src/a.rs"), "pub fn one(x: u32) -> u32 {\n    x\n}\n\npub fn two() -> u32 {\n    2\n}\n");
+        assert_eq!(replaced.old.id, "src/a.rs::one");
+        let new = replaced.new.unwrap();
+        assert_eq!((new.id.as_str(), new.signature.as_str()), ("src/a.rs::one", "pub fn one(x: u32) -> u32"));
+        assert_eq!((new.span.start_line, new.span.end_line), (1, 3));
+        assert_eq!(store.node("src/a.rs::two").unwrap().unwrap().span.start_line, 5);
+        read_for_edit(&store, "src/a.rs").unwrap();
+        let names: Vec<_> = std::fs::read_dir(dir.path().join("src")).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names, ["a.rs"]);
+    }
+
+    #[test]
+    fn renaming_returns_the_new_id() {
+        let (_dir, mut store) = repo(&[("src/a.rs", TWO_FNS)]);
+        let replaced = replace(&mut store, &by_id("src/a.rs::one"), "pub fn uno() {}").unwrap();
+        assert_eq!(replaced.new.unwrap().id, "src/a.rs::uno");
+        assert!(store.node("src/a.rs::one").unwrap().is_none());
+    }
+
+    #[test]
+    fn refuses_a_stale_file() {
+        let (dir, mut store) = repo(&[("src/a.rs", TWO_FNS)]);
+        let is_stale = |r: Result<Replaced>| matches!(r, Err(Error::EditStale { file }) if file == "src/a.rs");
+        let external = "pub fn one() -> u32 {\n    100\n}\n";
+        write_files(dir.path(), &[("src/a.rs", external)]);
+        assert!(is_stale(replace(&mut store, &by_id("src/a.rs::one"), "pub fn uno() {}")));
+        assert_eq!(read(dir.path(), "src/a.rs"), external);
+        // The same length, so only the hash tells.
+        let same_length = TWO_FNS.replace('1', "9");
+        write_files(dir.path(), &[("src/a.rs", &same_length)]);
+        assert!(is_stale(replace(&mut store, &by_id("src/a.rs::one"), "pub fn uno() {}")));
+        assert_eq!(read(dir.path(), "src/a.rs"), same_length);
+        std::fs::remove_file(dir.path().join("src/a.rs")).unwrap();
+        assert!(is_stale(replace(&mut store, &by_id("src/a.rs::one"), "pub fn uno() {}")));
+        assert!(!dir.path().join("src/a.rs").exists());
+    }
+
+    #[test]
+    fn unknown_id() {
+        let (dir, mut store) = repo(&[("src/a.rs", TWO_FNS)]);
+        let result = replace(&mut store, &by_id("src/a.rs::nope"), "pub fn uno() {}");
+        assert!(matches!(result, Err(Error::NotFound(_))));
+        assert_eq!(read(dir.path(), "src/a.rs"), TWO_FNS);
+    }
+
+    #[test]
+    fn ambiguous_name() {
+        let dup = "pub fn dup() {}\n";
+        let (dir, mut store) = repo(&[("src/a.rs", dup), ("src/b.rs", dup)]);
+        let mut selector = SymbolSelector { id: None, name: Some("dup".into()), file: None };
+        let Err(Error::InvalidArgs(msg)) = replace(&mut store, &selector, "pub fn dup() { }") else { panic!() };
+        assert!(msg.contains("src/a.rs::dup") && msg.contains("src/b.rs::dup"), "{msg}");
+        selector.file = Some("src/b.rs".into());
+        replace(&mut store, &selector, "pub fn dup() { }").unwrap();
+        assert_eq!(read(dir.path(), "src/a.rs"), dup);
+        assert_eq!(read(dir.path(), "src/b.rs"), "pub fn dup() { }\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_a_file_outside_the_root() {
+        let outside = tempfile::tempdir().unwrap();
+        let far = "pub fn far() {}\n";
+        write_files(outside.path(), &[("outside.rs", far)]);
+        let (dir, mut store) = repo(&[("src/a.rs", TWO_FNS)]);
+        std::os::unix::fs::symlink(outside.path().join("outside.rs"), dir.path().join("src/link.rs")).unwrap();
+        crate::index::index_repo(dir.path(), &mut store, &Languages::all()).unwrap();
+        if store.file("src/link.rs").unwrap().is_some() {
+            let result = replace(&mut store, &by_id("src/link.rs::far"), "pub fn near() {}");
+            assert!(matches!(result, Err(Error::InvalidArgs(_))));
+            assert!(matches!(read_for_edit(&store, "src/link.rs"), Err(Error::InvalidArgs(_))));
+        } else {
+            assert!(matches!(read_for_edit(&store, "src/link.rs"), Err(Error::NotFound(_))));
+        }
+        assert_eq!(read(outside.path(), "outside.rs"), far);
+    }
+
+    /// A file indexed as a regular file and since swapped for a link out of the repository.
+    #[cfg(unix)]
+    #[test]
+    fn refuses_a_file_swapped_for_a_link_out_of_the_root() {
+        let outside = tempfile::tempdir().unwrap();
+        write_files(outside.path(), &[("outside.rs", TWO_FNS)]);
+        let (dir, mut store) = repo(&[("src/a.rs", TWO_FNS)]);
+        std::fs::remove_file(dir.path().join("src/a.rs")).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("outside.rs"), dir.path().join("src/a.rs")).unwrap();
+        let result = replace(&mut store, &by_id("src/a.rs::one"), "pub fn uno() {}");
+        assert!(matches!(result, Err(Error::InvalidArgs(_))));
+        assert_eq!(read(outside.path(), "outside.rs"), TWO_FNS);
+    }
+
+    #[test]
+    fn edits_a_file_with_syntax_errors() {
+        let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/broken/broken.rs")).unwrap();
+        let (dir, mut store) = repo(&[("broken.rs", &src)]);
+        let old = store.node("broken.rs::before").unwrap().unwrap();
+        let text = "pub fn before() -> u8 {\n    7\n}";
+        let replaced = replace(&mut store, &by_id("broken.rs::before"), text).unwrap();
+        let (start, end) = (old.span.start_byte as usize, old.span.end_byte as usize);
+        assert_eq!(read(dir.path(), "broken.rs"), format!("{}{text}{}", &src[..start], &src[end..]));
+        assert_eq!(replaced.new.unwrap().id, "broken.rs::before");
+        assert!(store.node("broken.rs::After").unwrap().is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_keeps_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("run.sh");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o751)).unwrap();
+        write_atomic(&path, b"new").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o751);
+    }
+
+    #[test]
+    fn write_atomic_removes_the_temp_file_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        // A directory can't be renamed over by a file.
+        let path = dir.path().join("taken");
+        std::fs::create_dir(&path).unwrap();
+        assert!(matches!(write_atomic(&path, b"new"), Err(Error::Io(_))));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    fn span(start_byte: u32, end_byte: u32) -> Span {
+        Span { start_line: 1, end_line: 1, start_byte, end_byte }
+    }
+
+    #[test]
+    fn splice_refuses_bad_spans_and_empty_text() {
+        for bad in [span(0, 4), span(2, 1), span(4, 4)] {
+            assert!(matches!(splice(b"abc", &bad, "x"), Err(Error::InvalidArgs(_))), "{bad:?}");
+        }
+        for empty in ["", "  ", "\n\r\n", " \t\n"] {
+            assert!(matches!(splice(b"abc", &span(0, 1), empty), Err(Error::InvalidArgs(_))), "{empty:?}");
+            assert!(matches!(splice(b"a\nc", &span(0, 2), empty), Err(Error::InvalidArgs(_))), "{empty:?}");
+        }
+    }
+
+    #[test]
+    fn splice_matches_the_old_trailing_newline() {
+        assert_eq!(splice(b"ab\ncd", &span(0, 3), "x\n").unwrap(), b"x\ncd");
+        assert_eq!(splice(b"ab\ncd", &span(0, 2), "x\n\n").unwrap(), b"x\ncd");
+        assert_eq!(splice(b"ab\ncd", &span(0, 2), "x\r\n").unwrap(), b"x\ncd");
+    }
+
+    #[test]
+    fn node_at_prefers_the_exact_start_then_what_is_inside() {
+        let node = |name: &str, start: u32, end: u32| Node {
+            id: name.into(),
+            kind: NodeKind::Function,
+            name: name.into(),
+            qual_name: name.into(),
+            file: "a.rs".into(),
+            span: span(start, end),
+            signature: String::new(),
+            doc: None,
+        };
+        let nodes = [node("before", 0, 5), node("method", 10, 20), node("impl", 10, 40), node("small", 50, 55), node("big", 60, 80)];
+        let found = |start, end| node_at(&nodes, start, end).map(|n| n.id);
+        assert_eq!(found(10, 40).as_deref(), Some("impl"));
+        assert_eq!(found(45, 90).as_deref(), Some("big"));
+        assert_eq!(found(45, 58).as_deref(), Some("small"));
+        assert_eq!(found(81, 90), None);
+        assert_eq!(found(1, 4), None);
+    }
 }
