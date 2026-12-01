@@ -24,6 +24,10 @@ pub struct Replaced {
     /// The symbol found at the edited place after reindexing (see [`node_at`]); `None` when no
     /// symbol starts there any more (the new text isn't one the language's query recognises).
     pub new: Option<Node>,
+    /// Set when the file WAS written but something after the write failed (reindexing it, or
+    /// reading its symbols back): says so, with the error. `new` is then `None`; the next call
+    /// that finds the file stale reindexes it.
+    pub note: Option<String>,
 }
 
 /// A file read for editing: where it is on disk and its bytes, which are what was indexed.
@@ -48,7 +52,7 @@ pub fn replace_symbol(store: &mut dyn Store, langs: &Languages, selector: &Symbo
     let old_len = (old.span.end_byte - old.span.start_byte) as usize;
     let new_len = new_bytes.len() - (target.bytes.len() - old_len);
     let new = node_at(&store.nodes_in_file(&old.file)?, old.span.start_byte, old.span.start_byte + new_len as u32);
-    Ok(Replaced { old, new })
+    Ok(Replaced { old, new, note: None })
 }
 
 /// Read indexed `file` for an edit.
