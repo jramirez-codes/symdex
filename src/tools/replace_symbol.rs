@@ -1,10 +1,11 @@
 //! `replace_symbol`: Replace one symbol's whole source with new text, without reading its file.
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::ctx::Ctx;
-use crate::tools::{Args, Tool, schema, selector_props};
-use crate::wire::ToolResult;
+use crate::tools::tables::lines;
+use crate::tools::{Args, Tool, req_str, schema, selector, selector_props};
+use crate::wire::{Block, Cell, ColType, Table, ToolResult};
 use crate::{Error, Result};
 
 pub struct ReplaceSymbol;
@@ -15,11 +16,16 @@ impl Tool for ReplaceSymbol {
     }
 
     fn description(&self) -> &'static str {
-        "Replace one symbol's whole source with new text, without reading its file."
+        "Replace one symbol's whole source (by id, or name and file) with new text, without reading its file. Refuses if the file changed since it was indexed. Returns the symbol's new id, lines and signature."
     }
 
     fn schema(&self) -> Value {
-        schema(Value::Object(selector_props()), &[])
+        let mut props = selector_props();
+        props.insert(
+            "source".into(),
+            json!({"type": "string", "description": "The symbol's complete new source, from its first line (not its doc comment) to its end."}),
+        );
+        schema(Value::Object(props), &["source"])
     }
 
     /// Writing needs `&mut Ctx`: the dispatcher calls [`run_mut`](Tool::run_mut).
@@ -27,7 +33,164 @@ impl Tool for ReplaceSymbol {
         Err(Error::InvalidArgs("replace_symbol writes files: call it through run_mut".into()))
     }
 
-    fn run_mut(&self, _ctx: &mut Ctx, _args: Args) -> Result<ToolResult> {
-        Err(Error::InvalidArgs("replace_symbol is not built yet".into()))
+    fn run_mut(&self, ctx: &mut Ctx, args: Args) -> Result<ToolResult> {
+        let text = req_str(&args, "source")?;
+        let selector = selector(ctx.store.root(), &args)?;
+        let Ctx { store, langs, .. } = ctx;
+        let replaced = crate::edit::replace_symbol(store.as_mut(), langs, &selector, &text)?;
+
+        let mut table = Table::new(
+            "replaced",
+            &[
+                ("id", ColType::Str),
+                ("kind", ColType::Str),
+                ("lines", ColType::Str),
+                ("signature", ColType::Str),
+                ("old_id", ColType::Str),
+                ("old_lines", ColType::Str),
+            ],
+        );
+        let mut row: Vec<Cell> = match replaced.new {
+            Some(new) => vec![new.id.into(), new.kind.as_str().into(), lines(&new.span).into(), new.signature.into()],
+            None => vec![Cell::Null, Cell::Null, Cell::Null, Cell::Null],
+        };
+        row.extend([replaced.old.id.into(), lines(&replaced.old.span).into()]);
+        table.push(row);
+        Ok(ToolResult { blocks: vec![Block::Table(table)], files: vec![replaced.old.file], ..ToolResult::default() })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::path::Path;
+
+    use crate::mcp::dispatch::handle;
+    use crate::mcp::protocol::Request;
+    use crate::query::test_support::repo_ctx;
+    use crate::tools::registry::Registry;
+
+    const A: &str = "pub fn one() -> u32 {\n    1\n}\n\npub fn two() -> u32 {\n    2\n}\n";
+
+    fn disk(root: &Path, file: &str) -> String {
+        std::fs::read_to_string(root.join(file)).unwrap()
+    }
+
+    /// The result's one table, which must be named `replaced` and hold one row.
+    fn row(result: &ToolResult) -> &[Cell] {
+        let [Block::Table(table)] = result.blocks.as_slice() else { panic!("{result:?}") };
+        assert_eq!(table.name, "replaced");
+        let [row] = table.rows.as_slice() else { panic!("{table:?}") };
+        row
+    }
+
+    #[test]
+    fn replaces_by_id() {
+        let (dir, mut ctx) = repo_ctx(&[("src/a.rs", A)]);
+        let args = json!({"id": "src/a.rs::one", "source": "pub fn one(x: u32) -> u32 {\n    x\n}"});
+        let result = ReplaceSymbol.run_mut(&mut ctx, args).unwrap();
+        let expected: Vec<Cell> = ["src/a.rs::one", "function", "1-3", "pub fn one(x: u32) -> u32", "src/a.rs::one", "1-3"].map(Cell::from).into();
+        assert_eq!(row(&result), expected);
+        assert_eq!(result.files, ["src/a.rs"]);
+        assert_eq!(disk(dir.path(), "src/a.rs"), "pub fn one(x: u32) -> u32 {\n    x\n}\n\npub fn two() -> u32 {\n    2\n}\n");
+    }
+
+    #[test]
+    fn replaces_by_name_and_file() {
+        let (_dir, mut ctx) = repo_ctx(&[("src/a.rs", A)]);
+        let args = json!({"name": "two", "file": "./src/a.rs", "source": "pub fn two() -> u32 { 22 }"});
+        let result = ReplaceSymbol.run_mut(&mut ctx, args).unwrap();
+        let row = row(&result);
+        assert_eq!((&row[0], &row[2]), (&Cell::from("src/a.rs::two"), &Cell::from("5-5")));
+    }
+
+    #[test]
+    fn ambiguous_name() {
+        const DUP: &str = "pub fn dup() {}\n";
+        let (dir, mut ctx) = repo_ctx(&[("src/a.rs", DUP), ("src/b.rs", DUP)]);
+        match ReplaceSymbol.run_mut(&mut ctx, json!({"name": "dup", "source": "pub fn dup() { }"})) {
+            Err(Error::InvalidArgs(msg)) => assert!(msg.contains("src/a.rs::dup"), "{msg}"),
+            other => panic!("{other:?}"),
+        }
+        for file in ["src/a.rs", "src/b.rs"] {
+            assert_eq!(disk(dir.path(), file), DUP, "{file}");
+        }
+    }
+
+    #[test]
+    fn unknown_id() {
+        let (_dir, mut ctx) = repo_ctx(&[("src/a.rs", A)]);
+        let result = ReplaceSymbol.run_mut(&mut ctx, json!({"id": "src/a.rs::nope", "source": "pub fn nope() {}"}));
+        assert!(matches!(result, Err(Error::NotFound(_))), "{result:?}");
+    }
+
+    #[test]
+    fn bad_arguments() {
+        let (dir, mut ctx) = repo_ctx(&[("src/a.rs", A)]);
+        for args in
+            [json!({"id": "src/a.rs::one"}), json!({"id": "src/a.rs::one", "source": 1}), json!({"name": "one", "file": "../x.rs", "source": "x"})]
+        {
+            let result = ReplaceSymbol.run_mut(&mut ctx, args.clone());
+            assert!(matches!(result, Err(Error::InvalidArgs(_))), "{args}: {result:?}");
+        }
+        let result = ReplaceSymbol.run(&ctx, json!({"id": "src/a.rs::one", "source": "x"}));
+        assert!(matches!(result, Err(Error::InvalidArgs(_))), "{result:?}");
+        assert_eq!(disk(dir.path(), "src/a.rs"), A);
+        assert!(!dir.path().join("../x.rs").exists());
+    }
+
+    /// A `replace_symbol` call through the dispatcher: its text and `isError`.
+    fn dispatch(ctx: &mut Ctx, arguments: Value) -> (String, bool) {
+        let params = json!({"name": "replace_symbol", "arguments": arguments});
+        let request = Request { id: Some(json!(1)), method: "tools/call".into(), params };
+        let reply = handle(ctx, &Registry::all(), request).unwrap();
+        let result = &reply["result"];
+        (result["content"][0]["text"].as_str().unwrap().to_string(), result["isError"].as_bool().unwrap())
+    }
+
+    #[test]
+    fn through_the_dispatcher() {
+        let args = json!({"id": "src/a.rs::one", "source": "pub fn one() -> u32 { 1 }"});
+
+        let (dir, mut ctx) = repo_ctx(&[("src/a.rs", A)]);
+        let mut json_args = args.clone();
+        json_args["format"] = json!("json");
+        let (text, is_error) = dispatch(&mut ctx, json_args);
+        assert!(!is_error, "{text}");
+        let reply: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            reply["blocks"][0],
+            json!({"type": "table", "name": "replaced", "rows": [{
+                "id": "src/a.rs::one", "kind": "function", "lines": "1-1", "signature": "pub fn one() -> u32",
+                "old_id": "src/a.rs::one", "old_lines": "1-3"
+            }]})
+        );
+
+        let (text, is_error) = dispatch(&mut ctx, args.clone());
+        assert!(!is_error, "{text}");
+        assert!(text.starts_with("NCX1"), "{text}");
+
+        // Someone else writes the file: the write is refused, not refreshed and retried.
+        let external = "pub fn one() -> u32 {\n    100\n}\n";
+        std::fs::write(dir.path().join("src/a.rs"), external).unwrap();
+        let (text, is_error) = dispatch(&mut ctx, args);
+        assert!(is_error, "{text}");
+        assert!(text.contains("changed since it was indexed"), "{text}");
+        assert_eq!(disk(dir.path(), "src/a.rs"), external);
+    }
+
+    #[test]
+    fn schema_requires_source() {
+        let schema = ReplaceSymbol.schema();
+        assert_eq!(schema["required"], json!(["source"]));
+        for key in ["id", "name", "file", "source"] {
+            assert!(schema["properties"].get(key).is_some(), "{key}");
+        }
+    }
+
+    #[test]
+    fn is_named_replace_symbol() {
+        assert_eq!(ReplaceSymbol.name(), "replace_symbol");
     }
 }
