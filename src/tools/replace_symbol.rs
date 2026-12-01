@@ -10,20 +10,29 @@ use crate::{Error, Result};
 
 pub struct ReplaceSymbol;
 
+/// Whether `text` ends with the line get_symbol_source puts where it cut a symbol short.
+fn truncated(text: &str) -> bool {
+    text.trim_end()
+        .lines()
+        .last()
+        .and_then(|line| line.trim().strip_prefix("… (")?.strip_suffix(" more lines)"))
+        .is_some_and(|count| !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit()))
+}
+
 impl Tool for ReplaceSymbol {
     fn name(&self) -> &'static str {
         "replace_symbol"
     }
 
     fn description(&self) -> &'static str {
-        "Replace one symbol's whole source (by id, or name and file) with new text, without reading its file. Refuses if the file changed since it was indexed. Returns the symbol's new id, lines and signature."
+        "Replace one symbol's whole source (by id, or name and file) with new text, without reading its file. Refuses if the file changed since it was indexed. Returns the symbol's new id, lines and signature. Refuses source cut short by get_symbol_source's '… (N more lines)' marker."
     }
 
     fn schema(&self) -> Value {
         let mut props = selector_props();
         props.insert(
             "source".into(),
-            json!({"type": "string", "description": "The symbol's complete new source: exactly the text get_symbol_source returns for it, edited."}),
+            json!({"type": "string", "description": "The symbol's complete new source: exactly the text get_symbol_source returns for it, edited. If that output was cut short (its last line is '… (N more lines)'), fetch it in full first: truncated source is refused."}),
         );
         schema(Value::Object(props), &["source"])
     }
@@ -35,6 +44,11 @@ impl Tool for ReplaceSymbol {
 
     fn run_mut(&self, ctx: &mut Ctx, args: Args) -> Result<ToolResult> {
         let text = req_str(&args, "source")?;
+        if truncated(&text) {
+            return Err(Error::InvalidArgs(
+                "source ends with get_symbol_source's truncation marker '… (N more lines)': it is cut short. Fetch the symbol in full (a larger max_tokens) and send all of it, edited".into(),
+            ));
+        }
         let selector = selector(ctx.store.root(), &args)?;
         let Ctx { store, langs, .. } = ctx;
         let replaced = crate::edit::replace_symbol(store.as_mut(), langs, &selector, &text)?;
@@ -156,6 +170,28 @@ mod tests {
         assert!(!dir.path().join("../x.rs").exists());
     }
 
+    const TRUNCATED: [&str; 2] = ["pub fn one() -> u32 {\n… (2 more lines)", "pub fn one() -> u32 {\n… (12 more lines)\n"];
+
+    #[test]
+    fn refuses_truncated_source() {
+        let (dir, mut ctx) = repo_ctx(&[("src/a.rs", A)]);
+        for source in TRUNCATED {
+            let result = ReplaceSymbol.run_mut(&mut ctx, json!({"id": "src/a.rs::one", "source": source}));
+            assert!(matches!(result, Err(Error::InvalidArgs(_))), "{source:?}: {result:?}");
+            assert_eq!(disk(dir.path(), "src/a.rs"), A, "{source:?}");
+        }
+    }
+
+    #[test]
+    fn truncated_spots_only_the_marker() {
+        for source in TRUNCATED {
+            assert!(truncated(source), "{source:?}");
+        }
+        for source in ["fn a() {}", "// … (2 more lines) here\nfn a() {}", "… (more lines)", "… (2 lines)"] {
+            assert!(!truncated(source), "{source:?}");
+        }
+    }
+
     /// A `replace_symbol` call through the dispatcher: its text and `isError`.
     fn dispatch(ctx: &mut Ctx, arguments: Value) -> (String, bool) {
         let params = json!({"name": "replace_symbol", "arguments": arguments});
@@ -205,7 +241,7 @@ mod tests {
         }
         assert_eq!(
             schema["properties"]["source"]["description"],
-            "The symbol's complete new source: exactly the text get_symbol_source returns for it, edited."
+            "The symbol's complete new source: exactly the text get_symbol_source returns for it, edited. If that output was cut short (its last line is '… (N more lines)'), fetch it in full first: truncated source is refused."
         );
     }
 
