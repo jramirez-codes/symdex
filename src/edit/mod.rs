@@ -41,18 +41,61 @@ pub struct EditFile {
 }
 
 /// Replace the whole source of the one symbol `selector` names with `text`, write the file and
-/// reindex it.
+/// reindex it. Once the file is written the result is `Ok`: a later failure is in
+/// [`Replaced::note`].
 pub fn replace_symbol(store: &mut dyn Store, langs: &Languages, selector: &SymbolSelector, text: &str) -> Result<Replaced> {
-    let old = find_symbol(store, selector)?;
+    let old = match find_symbol(store, selector) {
+        Ok(node) => node,
+        Err(err) => return Err(not_found(store, selector, err)),
+    };
     let target = read_for_edit(store, &old.file)?;
     let new_bytes = splice(&target.bytes, &old.span, text)?;
     write_atomic(&target.path, &new_bytes)?;
-    reindex(store, langs, &old.file)?;
     // `splice` accepted the span, so it lies within the old bytes.
     let old_len = (old.span.end_byte - old.span.start_byte) as usize;
     let new_len = new_bytes.len() - (target.bytes.len() - old_len);
-    let new = node_at(&store.nodes_in_file(&old.file)?, old.span.start_byte, old.span.start_byte + new_len as u32);
-    Ok(Replaced { old, new, note: None })
+    let outcome = after_write(store, langs, &old, old.span.start_byte + new_len as u32);
+    Ok(written(old, &target.file, outcome))
+}
+
+/// Reindex `old`'s file, now written, and find the symbol whose new source ends at `new_end`.
+fn after_write(store: &mut dyn Store, langs: &Languages, old: &Node, new_end: u32) -> Result<Option<Node>> {
+    reindex(store, langs, &old.file)?;
+    Ok(node_at(&store.nodes_in_file(&old.file)?, old.span.start_byte, new_end))
+}
+
+/// The result of an edit that wrote `file`, noting what went wrong afterwards, if anything.
+fn written(old: Node, file: &str, outcome: Result<Option<Node>>) -> Replaced {
+    let (new, note) = match outcome {
+        Ok(Some(node)) => (Some(node), None),
+        Ok(None) => (
+            None,
+            Some(format!(
+                "{file} was written, but no symbol starts where the new source went: it may not be a symbol the index recognises, \
+                 or the file is no longer indexed (too large, say)"
+            )),
+        ),
+        Err(e) => (None, Some(format!("{file} was written, but reindexing it failed: {e}. The edit is on disk; the next call reindexes the file"))),
+    };
+    Replaced { old, new, note }
+}
+
+/// `err` from [`find_symbol`], made `EditStale` when it is a `NotFound` only because the file the
+/// caller meant isn't as indexed: changed since, or on disk and not indexed.
+fn not_found(store: &dyn Store, selector: &SymbolSelector, err: Error) -> Error {
+    if !matches!(err, Error::NotFound(_)) {
+        return err;
+    }
+    let from_id = || selector.id.as_deref().and_then(|id| id.split_once("::")).map(|(file, _)| file);
+    let Some(file) = selector.file.as_deref().or_else(from_id) else {
+        return err;
+    };
+    let stale = match store.file(file) {
+        Ok(None) => disk_path(store, file).is_file(),
+        Ok(Some(_)) => matches!(read_for_edit(store, file), Err(Error::EditStale { .. })),
+        Err(_) => false,
+    };
+    if stale { Error::EditStale { file: file.to_string() } } else { err }
 }
 
 /// Read indexed `file` for an edit.
@@ -74,18 +117,21 @@ pub fn read_for_edit(store: &dyn Store, file: &str) -> Result<EditFile> {
     Ok(EditFile { file: file.to_string(), path, bytes })
 }
 
-/// `src` with the bytes of `span` replaced by `text`. When the replaced bytes don't end with a
-/// newline, `text`'s trailing newlines are dropped. Empty (or all-whitespace) text is refused.
+/// `src` with the bytes of `span` replaced by `text`, which is made to end as the replaced bytes
+/// do: when they don't end with a newline, `text`'s trailing newlines are dropped; when they do
+/// and `text` doesn't, one is added. Empty (or all-whitespace) text is refused.
 pub fn splice(src: &[u8], span: &Span, text: &str) -> Result<Vec<u8>> {
     let (start, end) = (span.start_byte as usize, span.end_byte as usize);
     let Some(old) = src.get(start..end) else {
         return Err(Error::InvalidArgs(format!("span {start}..{end} is outside the file ({} bytes)", src.len())));
     };
-    let text = if old.ends_with(b"\n") { text } else { text.trim_end_matches(['\n', '\r']) };
+    let newline = old.ends_with(b"\n");
+    let text = if newline { text } else { text.trim_end_matches(['\n', '\r']) };
     if text.trim().is_empty() {
         return Err(Error::InvalidArgs("the new source is empty: replace_symbol does not delete symbols".into()));
     }
-    Ok([&src[..start], text.as_bytes(), &src[end..]].concat())
+    let added: &[u8] = if newline && !text.ends_with('\n') { b"\n" } else { b"" };
+    Ok([&src[..start], text.as_bytes(), added, &src[end..]].concat())
 }
 
 /// Write `bytes` to `path` atomically: to a temporary file beside it, which is then renamed over
@@ -201,11 +247,71 @@ mod tests {
         assert!(!dir.path().join("src/a.rs").exists());
     }
 
+    fn a_node(name: &str, start: u32, end: u32) -> Node {
+        Node {
+            id: name.into(),
+            kind: NodeKind::Function,
+            name: name.into(),
+            qual_name: name.into(),
+            file: "a.rs".into(),
+            span: span(start, end),
+            signature: String::new(),
+            doc: None,
+        }
+    }
+
+    #[test]
+    fn written_reports_a_failed_reindex() {
+        let done = |outcome| written(a_node("old", 0, 1), "src/a.rs", outcome);
+        let failed = done(Err(Error::NotFound("x".into())));
+        let note = failed.note.unwrap();
+        assert!(failed.new.is_none());
+        assert!(note.contains("src/a.rs was written") && note.contains("reindexing it failed"), "{note}");
+        let none = done(Ok(None));
+        assert!(none.new.is_none());
+        assert!(none.note.unwrap().contains("was written"));
+        let found = done(Ok(Some(a_node("new", 0, 1))));
+        assert_eq!((found.new.unwrap().id.as_str(), found.note), ("new", None));
+    }
+
+    #[test]
+    fn replacing_with_no_symbol_notes_it() {
+        let (dir, mut store) = repo(&[("src/a.rs", TWO_FNS)]);
+        let replaced = replace(&mut store, &by_id("src/a.rs::one"), "// nothing here").unwrap();
+        assert!(read(dir.path(), "src/a.rs").contains("// nothing here"));
+        assert!(replaced.new.is_none());
+        let note = replaced.note.unwrap();
+        assert!(note.contains("src/a.rs was written"), "{note}");
+    }
+
+    #[test]
+    fn a_symbol_added_since_indexing_is_stale() {
+        let (dir, mut store) = repo(&[("src/a.rs", TWO_FNS)]);
+        let changed = format!("{TWO_FNS}\npub fn three() {{}}\n");
+        write_files(dir.path(), &[("src/a.rs", &changed)]);
+        let by_name = SymbolSelector { id: None, name: Some("three".into()), file: Some("src/a.rs".into()) };
+        for selector in [by_id("src/a.rs::three"), by_name] {
+            let result = replace(&mut store, &selector, "pub fn uno() {}");
+            assert!(matches!(result, Err(Error::EditStale { file }) if file == "src/a.rs"));
+        }
+        assert_eq!(read(dir.path(), "src/a.rs"), changed);
+    }
+
+    #[test]
+    fn a_new_unindexed_file_is_stale() {
+        let (dir, mut store) = repo(&[("src/a.rs", TWO_FNS)]);
+        write_files(dir.path(), &[("src/new.rs", "pub fn fresh() {}\n")]);
+        let result = replace(&mut store, &by_id("src/new.rs::fresh"), "pub fn uno() {}");
+        assert!(matches!(result, Err(Error::EditStale { file }) if file == "src/new.rs"));
+    }
+
     #[test]
     fn unknown_id() {
         let (dir, mut store) = repo(&[("src/a.rs", TWO_FNS)]);
         let result = replace(&mut store, &by_id("src/a.rs::nope"), "pub fn uno() {}");
         assert!(matches!(result, Err(Error::NotFound(_))));
+        let no_file = replace(&mut store, &by_id("src/none.rs::x"), "pub fn uno() {}");
+        assert!(matches!(no_file, Err(Error::NotFound(_))));
         assert_eq!(read(dir.path(), "src/a.rs"), TWO_FNS);
     }
 
@@ -309,23 +415,14 @@ mod tests {
     #[test]
     fn splice_matches_the_old_trailing_newline() {
         assert_eq!(splice(b"ab\ncd", &span(0, 3), "x\n").unwrap(), b"x\ncd");
+        assert_eq!(splice(b"ab\ncd", &span(0, 3), "x").unwrap(), b"x\ncd");
         assert_eq!(splice(b"ab\ncd", &span(0, 2), "x\n\n").unwrap(), b"x\ncd");
         assert_eq!(splice(b"ab\ncd", &span(0, 2), "x\r\n").unwrap(), b"x\ncd");
     }
 
     #[test]
     fn node_at_prefers_the_exact_start_then_what_is_inside() {
-        let node = |name: &str, start: u32, end: u32| Node {
-            id: name.into(),
-            kind: NodeKind::Function,
-            name: name.into(),
-            qual_name: name.into(),
-            file: "a.rs".into(),
-            span: span(start, end),
-            signature: String::new(),
-            doc: None,
-        };
-        let nodes = [node("before", 0, 5), node("method", 10, 20), node("impl", 10, 40), node("small", 50, 55), node("big", 60, 80)];
+        let nodes = [a_node("before", 0, 5), a_node("method", 10, 20), a_node("impl", 10, 40), a_node("small", 50, 55), a_node("big", 60, 80)];
         let found = |start, end| node_at(&nodes, start, end).map(|n| n.id);
         assert_eq!(found(10, 40).as_deref(), Some("impl"));
         assert_eq!(found(45, 90).as_deref(), Some("big"));
