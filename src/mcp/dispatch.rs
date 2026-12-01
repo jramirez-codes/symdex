@@ -165,7 +165,8 @@ fn tool_result(text: String, is_error: bool) -> Value {
 pub(crate) mod tests {
     use super::*;
     use crate::lang::Languages;
-    use crate::savings::{CallRecord, Credit, FileTokens, Ledger};
+    use crate::savings::ledger::{FileLedger, MAX_FILES_PER_CALL};
+    use crate::savings::{CallRecord, Credit, FileTokens, Ledger, log};
     use crate::store::{SnapshotStore, Store, default_index_path};
     use crate::tools::{Args, Tool, schema};
     use crate::wire::{ColType, Table, ToolResult};
@@ -506,6 +507,35 @@ pub(crate) mod tests {
         let body: Value = serde_json::from_str(&text(&found)).unwrap();
         let texts: Vec<_> = body["blocks"].as_array().unwrap().iter().map(|b| b["text"].as_str().unwrap().to_string()).collect();
         assert_eq!(texts, ["pub fn go() -> u8 {\n    10\n}", "pub fn go() -> u8 {\n    20\n}"]);
+    }
+
+    #[test]
+    fn several_ids_reach_the_ledger_once_per_file() {
+        let files: Vec<(String, String)> = (0..10).map(|i| (format!("f{i:02}.rs"), format!("pub fn f{i}() {{}}\n"))).collect();
+        let refs: Vec<(&str, &str)> = files.iter().map(|(p, s)| (p.as_str(), s.as_str())).collect();
+        let (_dir, mut ctx) = indexed(&refs);
+        let paths: Vec<&str> = refs.iter().map(|(p, _)| *p).collect();
+        let mut ids: Vec<String> = paths.iter().enumerate().map(|(i, p)| format!("{p}::f{i}")).collect();
+        ids.push("nope.rs::x".into());
+        let registry = Registry::all();
+
+        let calls = Calls::default();
+        ctx.ledger = Box::new(Spy { calls: calls.clone(), fail: false });
+        let found = call_on(&mut ctx, &registry, "get_symbol_source", json!({"ids": ids}));
+        assert_eq!(found["isError"], false, "{found}");
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        assert_eq!(calls.lock().unwrap()[0].2, paths);
+
+        let ledger = tempfile::tempdir().unwrap();
+        ctx.ledger = Box::new(FileLedger::new(ledger.path().into()));
+        call_on(&mut ctx, &registry, "get_symbol_source", json!({"ids": ids}));
+        let entries = log::read_file(&log::session_file(ledger.path(), &ctx.session.id));
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].files, paths[..MAX_FILES_PER_CALL]);
+
+        let found = call_on(&mut ctx, &registry, "get_symbol_source", json!({"ids": [ids[0], "nope"], "format": "json"}));
+        let body: Value = serde_json::from_str(&text(&found)).unwrap();
+        assert_eq!(body["blocks"][1], json!({"type": "text", "label": "nope (not found)", "text": "no symbol with id nope"}));
     }
 
     #[test]

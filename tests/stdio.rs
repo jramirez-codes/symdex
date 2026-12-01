@@ -142,6 +142,15 @@ fn mcp_handshake_over_stdio() {
     let text = source["result"]["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("pub fn helper() -> usize"), "{text}");
 
+    // Several ids: a block each, an unknown one saying so.
+    let several = call(json!({"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {
+        "name": "get_symbol_source", "arguments": {"ids": ["src/util.rs::helper", "src/nope.rs::x"]}}}))
+    .unwrap();
+    assert_eq!(several["result"]["isError"], false, "{several}");
+    let text = several["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains(r"text=src/util.rs\k"), "{text}");
+    assert!(text.contains(r"text=src/nope.rs\k\kx\s(not\sfound)"), "{text}");
+
     // Each retrieval tool answers over stdio, with the table it is documented to return.
     let retrieval = [
         ("search_symbols", json!({"pattern": "next_tok"}), "symbols", "Parser::next_token"),

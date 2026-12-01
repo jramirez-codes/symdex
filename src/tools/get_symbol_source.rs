@@ -1,14 +1,14 @@
-//! `get_symbol_source`: The source code of one symbol (function, type, method), by id or name. Read this instead of the whole file.
+//! `get_symbol_source`: The source code of one or more symbols (function, type, method), by id, name, or several ids. Read this instead of the whole file.
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use crate::Result;
 use crate::ctx::Ctx;
 use crate::query::Page;
-use crate::query::symbol_source::{SymbolSource, symbol_source};
+use crate::query::symbol_source::{SourceEntry, SymbolSource, symbol_source, symbol_sources};
 use crate::tools::tables::lines;
-use crate::tools::{Args, Tool, schema, selector, selector_props};
+use crate::tools::{Args, Tool, opt_str_list, schema, selector, selector_props};
 use crate::wire::{Block, TextBlock, ToolResult};
+use crate::{Error, Result};
 
 pub struct GetSymbolSource;
 
@@ -18,38 +18,66 @@ impl Tool for GetSymbolSource {
     }
 
     fn description(&self) -> &'static str {
-        "The source code of one symbol (function, type, method), by id or name. Read this instead of the whole file."
+        "The source code of one or more symbols (function, type, method), by id, name, or several ids. Read this instead of the whole file."
     }
 
     fn schema(&self) -> serde_json::Value {
-        schema(Value::Object(selector_props()), &[])
+        let mut props = selector_props();
+        props.insert(
+            "ids".into(),
+            json!({"type": "array", "items": {"type": "string"}, "description": "Several node ids: one source block each, in order; an unknown id gets a not-found block."}),
+        );
+        schema(Value::Object(props), &[])
     }
 
     fn run(&self, ctx: &Ctx, args: Args) -> Result<ToolResult> {
         let page = Page::from_args(&args)?;
-        let selector = selector(ctx.store.root(), &args)?;
-        let found = symbol_source(ctx.store.as_ref(), ctx.tokenizer.as_ref(), &selector, &page)?;
+        let (found, next_cursor, truncated) = match opt_str_list(&args, "ids")? {
+            Some(ids) => {
+                if ["id", "name", "file"].iter().any(|key| args.get(key).is_some_and(|v| !v.is_null())) {
+                    return Err(Error::InvalidArgs("give ids, or id or name, not both".into()));
+                }
+                let found = symbol_sources(ctx.store.as_ref(), ctx.tokenizer.as_ref(), &ids, &page)?;
+                (found.items, found.next_cursor, found.truncated)
+            }
+            None => {
+                let selector = selector(ctx.store.root(), &args)?;
+                let found = symbol_source(ctx.store.as_ref(), ctx.tokenizer.as_ref(), &selector, &page)?;
+                (found.items.into_iter().map(SourceEntry::Found).collect(), found.next_cursor, found.truncated)
+            }
+        };
         let mut blocks = Vec::new();
         let mut files: Vec<String> = Vec::new();
-        for SymbolSource { node, source, truncated } in found.items {
-            let cut = if truncated { " (truncated)" } else { "" };
-            blocks.push(Block::Text(TextBlock {
-                label: format!("{}:{} {}{cut}", node.file, lines(&node.span), node.qual_name),
-                lang: ctx.store.file(&node.file)?.map(|f| f.lang),
-                text: source,
-            }));
-            if !files.contains(&node.file) {
-                files.push(node.file);
+        for entry in found {
+            match entry {
+                SourceEntry::Found(symbol) => {
+                    if !files.contains(&symbol.node.file) {
+                        files.push(symbol.node.file.clone());
+                    }
+                    blocks.push(source_block(ctx, symbol)?);
+                }
+                SourceEntry::Missing(id) => {
+                    blocks.push(Block::Text(TextBlock { label: format!("{id} (not found)"), lang: None, text: format!("no symbol with id {id}") }))
+                }
             }
         }
-        Ok(ToolResult { blocks, next_cursor: found.next_cursor, truncated: found.truncated, files })
+        Ok(ToolResult { blocks, next_cursor, truncated, files })
     }
+}
+
+/// One symbol's source as a text block, labelled with where it is.
+fn source_block(ctx: &Ctx, SymbolSource { node, source, truncated }: SymbolSource) -> Result<Block> {
+    let cut = if truncated { " (truncated)" } else { "" };
+    Ok(Block::Text(TextBlock {
+        label: format!("{}:{} {}{cut}", node.file, lines(&node.span), node.qual_name),
+        lang: ctx.store.file(&node.file)?.map(|f| f.lang),
+        text: source,
+    }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     use crate::model::{FileIndex, FileRecord, Node, NodeKind, Span};
     use crate::store::{SnapshotStore, Store};
@@ -107,6 +135,37 @@ mod tests {
         assert_eq!(result.blocks, [block("lib/b.rs:1-1 free", "pub fn free() {}"), block("src/a.rs:2-2 free", "pub fn free() -> u32 { 2 }")]);
         assert_eq!(result.files, ["lib/b.rs", "src/a.rs"]);
         assert_eq!((result.next_cursor, result.truncated), (None, false));
+    }
+
+    #[test]
+    fn several_ids_get_a_block_each() {
+        let (_dir, ctx) = ctx();
+        let ids = json!(["src/a.rs::free", "nope", "lib/b.rs::free", "src/a.rs::Thing"]);
+        let result = GetSymbolSource.run(&ctx, json!({"ids": ids})).unwrap();
+        let block = |label: &str, lang: Option<&str>, text: &str| {
+            Block::Text(TextBlock { label: label.into(), lang: lang.map(str::to_string), text: text.into() })
+        };
+        assert_eq!(
+            result.blocks,
+            [
+                block("src/a.rs:2-2 free", Some("rust"), "pub fn free() -> u32 { 2 }"),
+                block("nope (not found)", None, "no symbol with id nope"),
+                block("lib/b.rs:1-1 free", Some("rust"), "pub fn free() {}"),
+                block("src/a.rs:1-1 Thing", Some("rust"), "pub struct Thing;"),
+            ]
+        );
+        assert_eq!(result.files, ["src/a.rs", "lib/b.rs"]);
+        assert_eq!((result.next_cursor, result.truncated), (None, false));
+        for args in [
+            json!({"ids": ids, "name": "free"}),
+            json!({"ids": ids, "id": "src/a.rs::free"}),
+            json!({"ids": ids, "file": "src/a.rs"}),
+            json!({"ids": "x"}),
+            json!({"ids": [1]}),
+        ] {
+            assert!(matches!(GetSymbolSource.run(&ctx, args.clone()), Err(crate::Error::InvalidArgs(_))), "{args}");
+        }
+        assert!(GetSymbolSource.run(&ctx, json!({"ids": ids, "name": null})).is_ok());
     }
 
     #[test]

@@ -34,7 +34,7 @@ To use it from Claude Code, add it as an MCP server run in the repository:
 | --- | --- |
 | `get_repo_outline` | the indexed files: language, lines, symbol count, top-level symbols |
 | `get_file_summary` | one file's symbols: id (`<file>::<qualified name>`, plus `#n` for a repeated name), kind, lines, signature, doc; no bodies |
-| `get_symbol_source` | one symbol's source, by id or (qualified) name |
+| `get_symbol_source` | one symbol's source, by id or (qualified) name; or several at once with `ids`: one source block per id, in order, and a `<id> (not found)` block for an id that matches nothing instead of an error (up to 100 ids; `limit`, `max_tokens` and `cursor` page over them) |
 | `search_symbols` | symbols by name, best match first: exact, prefix, substring, camelCase/snake_case subwords; filter by `kind` and `path` |
 | `find_usages` | every reference to a symbol: line, the enclosing symbol (its id starts with the file) and its signature, most certain first |
 | `get_callers` | the call sites of a function or method, the same way |
@@ -81,7 +81,8 @@ and round-trips exactly; the spec is [`docs/wire-format.md`](docs/wire-format.md
 can't be loaded), on the bytes actually sent.
 
 **The ledger** is honest about what was saved: a call is credited with the whole files it
-stands in for (`get_symbol_source` for a function stands in for its file), each file at most
+stands in for (`get_symbol_source` for a function stands in for its file; with `ids`, each distinct file
+once), each file at most
 once per session and at most 8 files per call, and a call that credits no new file books
 nothing. Each session appends one JSON line per credited call to its own file in
 `$XDG_DATA_HOME/symdex/ledger/` (`~/.local/share/…`; `~/Library/Application Support/…`
