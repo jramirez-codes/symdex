@@ -1,9 +1,9 @@
 //! A symbol's source code, read from the file on disk at the indexed span.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::model::{Node, Span};
-use crate::query::{Budget, Page, Paged, read_indexed};
+use crate::query::{Budget, Page, Paged, read_fresh, read_indexed};
 use crate::savings::Tokenizer;
 use crate::store::Store;
 use crate::{Error, Result};
@@ -20,6 +20,9 @@ pub struct SymbolSelector {
 /// At most this many symbols of one name are considered.
 const MAX_CANDIDATES: usize = 1000;
 
+/// At most this many ids in one call.
+pub const MAX_IDS: usize = 100;
+
 /// A symbol and its source.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SymbolSource {
@@ -27,6 +30,14 @@ pub struct SymbolSource {
     pub source: String,
     /// `source` was cut short to fit the token budget.
     pub truncated: bool,
+}
+
+/// One requested id's answer.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SourceEntry {
+    Found(SymbolSource),
+    /// No symbol has this id.
+    Missing(String),
 }
 
 /// The source of every symbol `selector` matches.
@@ -70,6 +81,58 @@ pub fn symbol_source(store: &dyn Store, tokenizer: &dyn Tokenizer, selector: &Sy
             break;
         }
         items.push(SymbolSource { node, source, truncated: false });
+    }
+    let end = offset.saturating_add(items.len());
+    let next_cursor = (end < total).then(|| Page::cursor_at(end));
+    Ok(Paged { items, next_cursor, truncated })
+}
+
+/// The source of each of `ids`, in order, each id once (a repeated id is answered at its first
+/// place). Pages over the ids: `page.cursor`/`page.limit` pick them, and `page.max_tokens` the
+/// text, the same way as [`symbol_source`].
+pub fn symbol_sources(store: &dyn Store, tokenizer: &dyn Tokenizer, ids: &[String], page: &Page) -> Result<Paged<SourceEntry>> {
+    if ids.is_empty() {
+        return Err(Error::InvalidArgs("ids is empty".into()));
+    }
+    let mut seen = HashSet::new();
+    let unique: Vec<&String> = ids.iter().filter(|id| seen.insert(id.as_str())).collect();
+    let total = unique.len();
+    if total > MAX_IDS {
+        return Err(Error::InvalidArgs(format!("at most {MAX_IDS} ids")));
+    }
+    let offset = page.offset()?;
+    let found = unique.into_iter().skip(offset).take(page.limit).map(|id| Ok((id, store.node(id)?))).collect::<Result<Vec<_>>>()?;
+    let contents = read_fresh(store, found.iter().filter_map(|(_, node)| node.as_ref()).map(|node| node.file.as_str()))?;
+
+    let mut budget = Budget::new(tokenizer, page.max_tokens);
+    let mut items = Vec::new();
+    let mut truncated = false;
+    for (id, node) in &found {
+        let entry = match node {
+            Some(node) => {
+                let source = slice(&contents[&node.file], &node.span);
+                SourceEntry::Found(SymbolSource { node: node.clone(), source, truncated: false })
+            }
+            None => SourceEntry::Missing((*id).clone()),
+        };
+        let text = match &entry {
+            SourceEntry::Found(symbol) => &symbol.source,
+            SourceEntry::Missing(id) => id,
+        };
+        if !budget.take(text) {
+            truncated = true;
+            if items.is_empty() {
+                items.push(match entry {
+                    SourceEntry::Found(symbol) => {
+                        let source = cut(tokenizer, &symbol.source, budget.left());
+                        SourceEntry::Found(SymbolSource { source, truncated: true, ..symbol })
+                    }
+                    missing => missing,
+                });
+            }
+            break;
+        }
+        items.push(entry);
     }
     let end = offset.saturating_add(items.len());
     let next_cursor = (end < total).then(|| Page::cursor_at(end));
@@ -250,6 +313,84 @@ pub fn free() -> u32 { 2 }
         assert!(stale(&store));
         std::fs::remove_file(&a).unwrap();
         assert!(stale(&store));
+    }
+
+    fn run_ids(store: &SnapshotStore, ids: &[&str], page: Page) -> Result<Paged<SourceEntry>> {
+        let ids: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
+        symbol_sources(store, &CharsDiv4, &ids, &page)
+    }
+
+    /// The id each entry answers, and whether it was found.
+    fn answered(found: &Paged<SourceEntry>) -> Vec<(&str, bool)> {
+        found
+            .items
+            .iter()
+            .map(|entry| match entry {
+                SourceEntry::Found(symbol) => (symbol.node.id.as_str(), true),
+                SourceEntry::Missing(id) => (id.as_str(), false),
+            })
+            .collect()
+    }
+
+    const FREE: &str = "pub fn free() -> u32 { 2 }";
+    const FREE_ID: &str = "src/a.rs::free";
+    const OTHER_ID: &str = "lib/b.rs::other";
+
+    #[test]
+    fn several_ids_in_order_with_missing_ones() {
+        let (_dir, store) = fixture();
+        let found = run_ids(&store, &[FREE_ID, "nope", OTHER_ID, FREE_ID], Page::default()).unwrap();
+        assert_eq!(answered(&found), [(FREE_ID, true), ("nope", false), (OTHER_ID, true)]);
+        let SourceEntry::Found(free) = &found.items[0] else { panic!("{found:?}") };
+        assert_eq!((free.source.as_str(), free.truncated), (FREE, false));
+        assert_eq!((found.next_cursor, found.truncated), (None, false));
+    }
+
+    #[test]
+    fn pages_over_ids() {
+        let (_dir, store) = fixture();
+        let ids = [FREE_ID, "nope", OTHER_ID];
+        let first = run_ids(&store, &ids, Page { limit: 1, ..Page::default() }).unwrap();
+        assert_eq!(answered(&first), [(FREE_ID, true)]);
+        assert_eq!(first.next_cursor.as_deref(), Some("1"));
+        let second = run_ids(&store, &ids, Page { limit: 1, cursor: first.next_cursor, ..Page::default() }).unwrap();
+        assert_eq!(answered(&second), [("nope", false)]);
+        assert_eq!(second.next_cursor.as_deref(), Some("2"));
+
+        let full = run_ids(&store, &ids, Page { max_tokens: CharsDiv4.count(FREE), ..Page::default() }).unwrap();
+        assert_eq!(answered(&full), [(FREE_ID, true)]);
+        assert!(full.truncated);
+        assert_eq!(full.next_cursor.as_deref(), Some("1"));
+
+        let short = run_ids(&store, &["src/a.rs::Thing::new"], Page { max_tokens: 1, ..Page::default() }).unwrap();
+        let [SourceEntry::Found(item)] = short.items.as_slice() else { panic!("{short:?}") };
+        assert!(item.truncated && short.truncated);
+        assert!(item.source.ends_with("more lines)"), "{}", item.source);
+        assert_eq!(short.next_cursor, None);
+
+        // A missing id that doesn't fit is still answered when it is first.
+        let missing = run_ids(&store, &["no/such/file.rs::nothing", OTHER_ID], Page { max_tokens: 1, ..Page::default() }).unwrap();
+        assert_eq!(answered(&missing), [("no/such/file.rs::nothing", false)]);
+        assert!(missing.truncated);
+        assert_eq!(missing.next_cursor.as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn ids_errors() {
+        let (dir, store) = fixture();
+        let invalid = |ids: &[&str]| match run_ids(&store, ids, Page::default()) {
+            Err(Error::InvalidArgs(msg)) => msg,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(invalid(&[]), "ids is empty");
+        let many: Vec<String> = (0..=MAX_IDS).map(|i| format!("id{i}")).collect();
+        assert_eq!(invalid(&many.iter().map(String::as_str).collect::<Vec<_>>()), "at most 100 ids");
+        let repeated = run_ids(&store, &[FREE_ID; 150], Page::default()).unwrap();
+        assert_eq!(answered(&repeated), [(FREE_ID, true)]);
+
+        std::fs::write(dir.path().join("src/a.rs"), format!("// moved everything down\n{A}")).unwrap();
+        let stale = run_ids(&store, &[OTHER_ID, FREE_ID], Page::default());
+        assert!(matches!(&stale, Err(Error::Stale { files }) if files == &["src/a.rs"]), "{stale:?}");
     }
 
     #[test]

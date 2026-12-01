@@ -109,6 +109,17 @@ pub fn req_str(args: &Args, key: &str) -> Result<String> {
     opt_str(args, key)?.ok_or_else(|| Error::InvalidArgs(format!("{key} is required")))
 }
 
+/// String-array argument `key`, if present. Anything but an array of strings is an
+/// `InvalidArgs` error.
+pub fn opt_str_list(args: &Args, key: &str) -> Result<Option<Vec<String>>> {
+    let invalid = || Error::InvalidArgs(format!("{key} must be an array of strings"));
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(items)) => items.iter().map(|v| v.as_str().map(str::to_string).ok_or_else(invalid)).collect::<Result<_>>().map(Some),
+        Some(_) => Err(invalid()),
+    }
+}
+
 /// Integer argument `key`, if present. Anything but a non-negative integer is an
 /// `InvalidArgs` error.
 pub fn opt_usize(args: &Args, key: &str) -> Result<Option<usize>> {
@@ -165,6 +176,18 @@ mod tests {
         assert_eq!(opt_str(&args, "b").unwrap(), None);
         assert!(opt_str(&args, "n").is_err());
         assert!(req_str(&args, "b").is_err());
+    }
+
+    #[test]
+    fn string_list_arguments() {
+        let args = json!({"ids": ["a", "b"], "s": "a", "n": [1], "null": null});
+        assert_eq!(opt_str_list(&args, "ids").unwrap(), Some(vec!["a".to_string(), "b".to_string()]));
+        assert_eq!(opt_str_list(&args, "missing").unwrap(), None);
+        assert_eq!(opt_str_list(&args, "null").unwrap(), None);
+        for key in ["s", "n"] {
+            let message = format!("{key} must be an array of strings");
+            assert!(matches!(opt_str_list(&args, key), Err(Error::InvalidArgs(m)) if m == message), "{key}");
+        }
     }
 
     #[test]
