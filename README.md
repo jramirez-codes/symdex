@@ -40,6 +40,7 @@ To use it from Claude Code, add it as an MCP server run in the repository:
 | `get_callers` | the call sites of a function or method, the same way |
 | `get_call_chain` | what a symbol calls (or, `direction: callers`, what calls it) transitively, to `depth` 3 (max 6), as an edge table with cycles marked |
 | `get_editing_context` | what you need to edit a symbol in one call: its source plus the signatures of its callers, callees and the types it uses |
+| `replace_symbol` | writes `source` over one symbol's whole source (by id, or name and `file`) without you reading the file, then reindexes the file; returns the symbol's new id, kind, lines and signature. Refuses when the file changed since it was indexed (fetch the symbol again and retry), when it is outside the repository, or when `source` is empty |
 
 Every tool takes `limit`, `max_tokens` and `cursor` (pass a response's `next_cursor` back for the
 next page) and `format` (NCX1 by default, below; `"format": "json"` for JSON), and says when it
