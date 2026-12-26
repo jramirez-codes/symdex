@@ -1459,16 +1459,40 @@ impl<'s> Code<'s> {
         (empty && self.is_word(close - 1)).then_some([i, close, close + 1, close + 2])
     }
 
-    /// R7: `int count_ GUARDED_BY(mu);`, a macro's call between a field's name and its end.
+    /// R7: `int count_ GUARDED_BY(mu);`, a macro's call between a variable's name and its end.
+    /// Outside a class, `int name FOO(void);` may declare `FOO` with a lowercase word before it,
+    /// so there the arguments must not look like parameters.
     fn after_field(&self, i: usize) -> Option<(usize, usize)> {
-        let name = i.checked_sub(1)?;
-        let before = name.checked_sub(1)?;
+        let mut name = i.checked_sub(1)?;
+        // `int g_[4] GUARDED_BY(mu);`
+        while self.text(name) == b"]" {
+            let open = (name.saturating_sub(MAX_HEAD_TOKENS)..name).rev().find(|&j| self.text(j) == b"[")?;
+            name = open.checked_sub(1)?;
+        }
+        let mut before = name.checked_sub(1)?;
+        // `T* const a_`
+        while matches!(self.text(before), b"const" | b"volatile" | b"restrict") && before > 0 {
+            before -= 1;
+        }
         let typed = matches!(self.text(before), b"*" | b"&" | b">") || self.is_word(before) && !is_qualifier(self.text(before));
-        if !(self.scope[i].class.is_some() && self.is_word(name) && !is_builtin_type(self.text(name)) && typed && self.text(i + 1) == b"(") {
+        let named = self.is_word(name) && !is_builtin_type(self.text(name)) && !is_qualifier(self.text(name)) && self.text(name) != b"operator";
+        if !(self.scope[i].declarations && named && typed && self.text(i + 1) == b"(") {
             return None;
         }
         let end = self.macro_end(i)?;
+        let outside = self.scope[i].class.is_none();
+        if outside && (is_macro(self.text(name)) || self.text(name).starts_with(b"__") || !self.takes_values(i + 1)) {
+            return None;
+        }
         matches!(self.text(end + 1), b";" | b"=" | b"{").then_some((i, end))
+    }
+
+    /// Whether the `(` at `open` holds something, and nothing written like a parameter:
+    /// `name OF((int))` wraps a list of them.
+    fn takes_values(&self, open: usize) -> bool {
+        let Some(close) = self.partner[open] else { return false };
+        let typed = |j: usize| self.is_word(j) && (self.is_word(j - 1) || matches!(self.text(j - 1), b"*" | b"&"));
+        close > open + 1 && !matches!(self.text(open + 1), b"void" | b"(") && !(open + 1..close.min(open + MAX_HEAD_TOKENS)).any(typed)
     }
 
     /// R6: `EXPORT template <class T>`: no type stands before these words. And
@@ -2328,6 +2352,19 @@ mod tests {
             let src = format!("{head} {{\n  void a() REQUIRES(mu);\n  int count_ GUARDED_BY(mu);\n  int *p_ PT_GUARDED_BY(mu) = nullptr;\n}};\n");
             assert_eq!(symbols(&src), ["struct Foo", "method Foo::a"], "{src}");
         }
+    }
+
+    #[test]
+    fn an_annotation_after_a_variable_names_nothing() {
+        let fields = "class A {\n  T* const a_ GUARDED_BY(mu);\n  T* b_ GUARDED_BY(mu);\n  const T* const c_ PT_GUARDED_BY(mu);\n  T* const d_;\n  \
+                      std::map<int, T> e_ GUARDED_BY(mu);\n  int f_ GUARDED_BY(mu) = 0;\n  int g_[4] GUARDED_BY(mu);\n  T& h_ GUARDED_BY(mu);\n  \
+                      mutable int i_ GUARDED_BY(mu){0};\n  int m_[2][3] GUARDED_BY(mu);\n  void z();\n};\n";
+        assert_eq!(symbols(fields), ["class A", "method A::z"]);
+        let file = "static T* const j GUARDED_BY(mu) = 0;\nint k GUARDED_BY(mu);\nint l[4] GUARDED_BY(mu);\n";
+        in_each(file, &["constant j", "variable k", "variable l"]);
+        in_each("local void reset OF((state_t));\n", &["function reset"]);
+        // These declare the function.
+        in_each("int zcall FOO(void);\nint __fast BAR(x);\nlocal int BAZ(int a);\n", &["function FOO", "function BAR", "function BAZ"]);
     }
 
     #[test]
