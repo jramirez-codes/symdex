@@ -8,7 +8,7 @@ use std::sync::{Arc, OnceLock};
 
 use crate::index::resolve::{self, Changes, RESOLVER_VERSION};
 use crate::lang::Languages;
-use crate::model::{Edge, EdgeKind, FileIndex, FileRecord, Node};
+use crate::model::{Edge, EdgeKind, FileIndex, FileRecord, Marks, Node};
 use crate::store::format::Snapshot;
 use crate::store::{NodeEntry, StoreCounts};
 
@@ -30,6 +30,8 @@ pub struct MemIndex {
     out_edges: Positions,
     /// Edge `to` to positions in `snap.edges`, highest confidence first.
     in_edges: Positions,
+    /// Node id to its marks, for the few nodes that have any.
+    marks: HashMap<Arc<str>, Marks>,
     /// The lowercased name and qualified name of each node, in the order of `snap.nodes`;
     /// filled by the first [`MemIndex::scan_nodes`].
     lower: OnceLock<Vec<(Box<str>, Box<str>)>>,
@@ -80,7 +82,8 @@ impl MemIndex {
                 b.confidence.total_cmp(&a.confidence).then_with(|| (&a.from, &a.to).cmp(&(&b.from, &b.to)))
             });
         }
-        MemIndex { snap, by_path, by_id, by_name, by_qual, by_file, out_edges, in_edges, lower: OnceLock::new() }
+        let marks = snap.refs.iter().filter_map(|r| Some((key_of(&by_id, &r.from)?, Marks::from_raw_ref(r)?))).collect();
+        MemIndex { snap, by_path, by_id, by_name, by_qual, by_file, out_edges, in_edges, marks, lower: OnceLock::new() }
     }
 
     pub fn snapshot(&self) -> &Snapshot {
@@ -129,6 +132,10 @@ impl MemIndex {
 
     pub fn node(&self, id: &str) -> Option<Node> {
         self.by_id.get(id).map(|&i| self.snap.nodes[i].clone())
+    }
+
+    pub fn marks(&self, id: &str) -> Marks {
+        self.marks.get(id).copied().unwrap_or_default()
     }
 
     pub fn nodes_named(&self, name: &str, file: Option<&str>, limit: usize) -> Vec<Node> {
@@ -212,6 +219,7 @@ pub fn apply_to(snap: &mut Snapshot, upserts: &[FileIndex], removals: &[String])
 /// modules changed, or another resolver version made them) and marked current.
 pub fn apply_and_resolve_to(snap: &mut Snapshot, root: &Path, upserts: &[FileIndex], removals: &[String], langs: &Languages) {
     let mut changes = changes_of(snap, upserts, removals);
+    changes.full |= resolve::visibility_changed(&snap.refs, upserts, &changes.files, langs);
     apply_to(snap, upserts, removals);
     changes.go_modules = go_modules_of(snap, root);
     if changes.go_modules != snap.go_modules {

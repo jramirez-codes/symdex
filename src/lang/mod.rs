@@ -12,6 +12,7 @@
 //!   ts.rs       TypeScript, TSX, JavaScript (one type, JsLike)
 //!   python.rs   Python
 //!   go.rs       Go
+//!   c.rs        C and C++ (one type, CFamily)
 //!   queries/    the tags queries, one per language
 //! ```
 //!
@@ -28,7 +29,15 @@
 //!
 //! Imports are not in the tags query: the [`Language::imports`] hook reads them from the syntax
 //! tree, and [`Language::module_files`] says which files an import's module is.
+//!
+//! C and C++ declarators nest to any depth (`char *(*f(int))[3]`), which a query can't follow. For
+//! them the query captures whole declarators and expressions, and two more hooks,
+//! [`Language::definitions`] and [`Language::reference`], find the names inside.
+//!
+//! The language is chosen by a file's extension alone. A `.h` file may be either C or C++ and is
+//! parsed as C++, whose grammar reads most C headers too.
 
+pub mod c;
 pub mod common;
 pub mod go;
 pub mod modules;
@@ -36,10 +45,37 @@ pub mod python;
 pub mod rust;
 pub mod ts;
 
+use std::borrow::Cow;
+use std::ops::Range;
 use std::path::Path;
 
-use crate::model::Import;
+use crate::index::extract::definition_name;
+use crate::model::{Import, Marks, NodeKind};
 pub use modules::FileSet;
+
+/// One symbol a definition capture declares (see [`Language::definitions`]).
+pub struct Declared<'t> {
+    pub kind: NodeKind,
+    /// The bare name: `bar` for `void ns::Foo::bar() {}`.
+    pub name: String,
+    /// The bytes of the name, which are then not a reference.
+    pub name_bytes: Range<usize>,
+    /// The whole definition: its span, and what the `signature` and `doc` hooks are given. May be
+    /// wider than the captured node (a C++ template's `template <...>` line).
+    pub node: tree_sitter::Node<'t>,
+    /// See [`Language::receiver`].
+    pub receiver: Option<String>,
+    pub marks: Marks,
+    /// Whether definitions inside its span are named under it.
+    pub is_scope: bool,
+}
+
+/// What a reference capture names (see [`Language::reference`]).
+pub struct Named {
+    pub name: String,
+    pub name_bytes: Range<usize>,
+    pub qualifier: Option<String>,
+}
 
 /// One programming language the indexer understands.
 pub trait Language: Send + Sync {
@@ -72,6 +108,34 @@ pub trait Language: Send + Sync {
     /// `func (p *Parser) Parse()`, so it is `Parser.Parse`, a method. Default: none.
     fn receiver(&self, _def: tree_sitter::Node<'_>, _src: &[u8]) -> Option<String> {
         None
+    }
+
+    /// The source to parse in place of `src`, the same length so that every byte keeps its place
+    /// (names, signatures and docs are still read from `src`). C and C++ blank out macros the
+    /// grammar can't read past. Default: `src` itself.
+    fn prepare<'s>(&self, src: &'s [u8]) -> Cow<'s, [u8]> {
+        Cow::Borrowed(src)
+    }
+
+    /// The symbols that definition node `def`, captured as `kind` with `name` as its name,
+    /// declares: none if it is not a symbol after all, several for C's `int a, b;`. Called once
+    /// for each node and kind. Default: the one the query says.
+    fn definitions<'t>(&self, def: tree_sitter::Node<'t>, name: tree_sitter::Node<'t>, kind: NodeKind, src: &[u8]) -> Vec<Declared<'t>> {
+        vec![Declared {
+            kind,
+            name: definition_name(&common::node_text(name, src)),
+            name_bytes: name.byte_range(),
+            node: def,
+            receiver: self.receiver(def, src),
+            marks: Marks::default(),
+            is_scope: true,
+        }]
+    }
+
+    /// What a reference captured as `name`, reached through `qualifier`, names; `None` if it is
+    /// no reference after all. Default: the text of both.
+    fn reference(&self, name: tree_sitter::Node<'_>, qualifier: Option<tree_sitter::Node<'_>>, src: &[u8]) -> Option<Named> {
+        Some(Named { name: common::node_text(name, src), name_bytes: name.byte_range(), qualifier: qualifier.map(|q| common::node_text(q, src)) })
     }
 
     /// Every import in the file whose syntax tree is `root` (see [`Import`] for what each field
@@ -109,6 +173,7 @@ impl Languages {
         langs.extend(ts::languages());
         langs.extend(python::languages());
         langs.extend(go::languages());
+        langs.extend(c::languages());
         Languages { langs }
     }
 

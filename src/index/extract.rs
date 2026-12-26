@@ -10,16 +10,16 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 
 use tree_sitter::StreamingIterator;
 
-use crate::lang::Language;
-use crate::model::{EdgeKind, FileIndex, FileRecord, Node, NodeKind, RawRef, Span, node_id};
+use crate::lang::{Declared, Language};
+use crate::model::{EdgeKind, FileIndex, FileRecord, Marks, Node, NodeKind, RawRef, Span, node_id};
 use crate::savings::Tokenizer;
 use crate::savings::tokenizer::Cl100k;
 use crate::{Error, Result};
 
 /// Bump when extraction changes (this file, the shared hooks in `lang/common.rs`, a language's
-/// `signature`, `doc` or `imports` hook): every file is then extracted again, even unchanged
+/// `signature`, `doc`, `imports`, `prepare`, `definitions` or `reference` hook): every file is then extracted again, even unchanged
 /// ones.
-pub const EXTRACTOR_VERSION: u32 = 3;
+pub const EXTRACTOR_VERSION: u32 = 4;
 
 /// What extracts a file of `lang`: [`EXTRACTOR_VERSION`] and the language's tags query, hashed.
 /// Stored with each file, so a file is extracted again when its language's query changes.
@@ -82,7 +82,7 @@ thread_local! {
 fn parse(rel: &str, src: &[u8], lang: &dyn Language) -> Result<tree_sitter::Tree> {
     PARSER.with_borrow_mut(|parser| {
         parser.set_language(&lang.grammar()).map_err(|e| Error::Query { lang: lang.id(), msg: e.to_string() })?;
-        parser.parse(src, None).ok_or_else(|| Error::Parse { path: rel.into(), msg: "parser returned no tree".into() })
+        parser.parse(lang.prepare(src).as_ref(), None).ok_or_else(|| Error::Parse { path: rel.into(), msg: "parser returned no tree".into() })
     })
 }
 
@@ -119,6 +119,9 @@ struct Definition {
     doc: Option<String>,
     /// The type it is declared on, when not nested inside it (see `Language::receiver`).
     receiver: Option<String>,
+    marks: Marks,
+    /// Whether the definitions inside it are named under it.
+    is_scope: bool,
 }
 
 /// A reference capture, before it is attributed to the definition around it.
@@ -138,8 +141,10 @@ pub fn extract_with_query(rel: &str, src: &[u8], lang: &dyn Language, query: &tr
     let tree = parse(rel, src, lang)?;
 
     let (definitions, references) = captures(&tree, src, lang, query);
+    let marks: Vec<Marks> = definitions.0.iter().map(|(_, d)| d.marks).collect();
     let (nodes, ranges) = nest(rel, definitions.0, lang.scope_separator());
     let mut refs = attribute(rel, references, &definitions.1, &nodes, &ranges);
+    refs.extend(marks.iter().zip(&nodes).filter_map(|(marks, node)| marks.to_raw_ref(node)));
     refs.extend(lang.imports(tree.root_node(), src).iter().map(|import| import.to_raw_ref(rel)));
     refs.sort_by_key(|r| r.line);
     Ok(FileIndex { file: Some(file), nodes, refs })
@@ -151,7 +156,6 @@ type Definitions = (Vec<(Range<usize>, Definition)>, HashSet<Range<usize>>);
 /// Run `query` over `tree` and sort what it captures into definitions and references.
 fn captures(tree: &tree_sitter::Tree, src: &[u8], lang: &dyn Language, query: &tree_sitter::Query) -> (Definitions, Vec<Reference>) {
     let names = query.capture_names();
-    let text = |node: tree_sitter::Node<'_>| String::from_utf8_lossy(&src[node.byte_range()]).into_owned();
     let mut definitions = Vec::new();
     let mut name_ranges = HashSet::new();
     let mut seen = HashSet::new();
@@ -176,30 +180,35 @@ fn captures(tree: &tree_sitter::Tree, src: &[u8], lang: &dyn Language, query: &t
             if !seen.insert((node.byte_range(), kind)) {
                 continue;
             }
-            let full = text(name);
-            name_ranges.insert(name.byte_range());
-            let definition = Definition {
-                kind,
-                name: definition_name(&full),
-                name_bytes: name.byte_range(),
-                span: Span {
-                    start_line: node.start_position().row as u32 + 1,
-                    end_line: node.end_position().row as u32 + 1,
-                    start_byte: node.start_byte() as u32,
-                    end_byte: node.end_byte() as u32,
-                },
-                signature: lang.signature(node, src),
-                doc: lang.doc(node, src),
-                receiver: lang.receiver(node, src),
-            };
-            definitions.push((node.byte_range(), definition));
-        } else if let Some(kind) = EdgeKind::from_capture(tag) {
+            for Declared { kind, name, name_bytes, node, receiver, marks, is_scope } in lang.definitions(node, name, kind, src) {
+                name_ranges.insert(name_bytes.clone());
+                let definition = Definition {
+                    kind,
+                    name,
+                    name_bytes,
+                    span: Span {
+                        start_line: node.start_position().row as u32 + 1,
+                        end_line: node.end_position().row as u32 + 1,
+                        start_byte: node.start_byte() as u32,
+                        end_byte: node.end_byte() as u32,
+                    },
+                    signature: lang.signature(node, src),
+                    doc: lang.doc(node, src),
+                    receiver,
+                    marks,
+                    is_scope,
+                };
+                definitions.push((node.byte_range(), definition));
+            }
+        } else if let Some(kind) = EdgeKind::from_capture(tag)
+            && let Some(named) = lang.reference(name, qualifier, src)
+        {
             references.push(Reference {
                 kind,
-                name: text(name),
-                qualifier: qualifier.map(text),
+                name: named.name,
+                qualifier: named.qualifier,
                 bytes: node.byte_range(),
-                name_bytes: name.byte_range(),
+                name_bytes: named.name_bytes,
                 line: name.start_position().row as u32 + 1,
             });
         }
@@ -231,19 +240,22 @@ fn nest(rel: &str, definitions: Vec<(Range<usize>, Definition)>, separator: &str
         }
         let parent = stack.last().map(|&i| &nodes[i]);
         let qual_name = match (parent, &d.receiver) {
-            (Some(p), _) => format!("{}{separator}{}", p.qual_name, d.name),
+            (Some(p), Some(receiver)) => format!("{}{separator}{receiver}{separator}{}", p.qual_name, d.name),
+            (Some(p), None) => format!("{}{separator}{}", p.qual_name, d.name),
             (None, Some(receiver)) => format!("{receiver}{separator}{}", d.name),
             (None, None) => d.name.clone(),
         };
         let kind = match parent {
             Some(p) if d.kind == NodeKind::Function && p.kind.is_container() && p.kind != NodeKind::Module => NodeKind::Method,
-            None if d.kind == NodeKind::Function && d.receiver.is_some() => NodeKind::Method,
+            _ if d.kind == NodeKind::Function && d.receiver.is_some() => NodeKind::Method,
             _ => d.kind,
         };
         let n = seen.entry(qual_name.clone()).or_insert(0);
         let id = node_id(rel, &qual_name, *n);
         *n += 1;
-        stack.push(nodes.len());
+        if d.is_scope {
+            stack.push(nodes.len());
+        }
         ranges.push(range);
         nodes.push(Node { id, kind, name: d.name, qual_name, file: rel.to_string(), span: d.span, signature: d.signature, doc: d.doc });
     }
