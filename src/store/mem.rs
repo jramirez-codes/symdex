@@ -4,11 +4,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use crate::index::resolve::{self, Changes, RESOLVER_VERSION};
 use crate::lang::Languages;
-use crate::model::{Edge, EdgeKind, FileIndex, FileRecord, Marks, Node};
+use crate::model::{Edge, EdgeKind, FileIndex, FileRecord, Import, Marks, Node};
 use crate::store::format::Snapshot;
 use crate::store::{NodeEntry, StoreCounts};
 
@@ -35,6 +36,8 @@ pub struct MemIndex {
     /// The lowercased name and qualified name of each node, in the order of `snap.nodes`;
     /// filled by the first [`MemIndex::scan_nodes`].
     lower: OnceLock<Vec<(Box<str>, Box<str>)>>,
+    /// How many files' includes pairing has walked: what tests of speed count.
+    walked: AtomicUsize,
 }
 
 /// A key to positions in one of the snapshot's lists.
@@ -83,7 +86,7 @@ impl MemIndex {
             });
         }
         let marks = snap.refs.iter().filter_map(|r| Some((key_of(&by_id, &r.from)?, Marks::from_raw_ref(r)?))).collect();
-        MemIndex { snap, by_path, by_id, by_name, by_qual, by_file, out_edges, in_edges, marks, lower: OnceLock::new() }
+        MemIndex { snap, by_path, by_id, by_name, by_qual, by_file, out_edges, in_edges, marks, lower: OnceLock::new(), walked: AtomicUsize::new(0) }
     }
 
     pub fn snapshot(&self) -> &Snapshot {
@@ -137,19 +140,22 @@ impl MemIndex {
     /// The qualified name each out-of-line C or C++ definition among `nodes` defines, by node
     /// id, where it isn't the node's own (`index::resolve::pairings`).
     pub fn pairings(&self, nodes: &[&Node]) -> HashMap<String, String> {
-        // What pairing them reads: every node of their names, and of the names of their scopes.
+        let named = |name: &str| self.by_name.get(name).into_iter().flatten().map(|&i| &self.snap.nodes[i]);
+        // Only `nodes` are paired, and the types they are written inside.
+        let mut only: HashSet<&str> = nodes.iter().map(|n| n.id.as_str()).collect();
         let mut names: HashSet<&str> = nodes.iter().map(|n| n.name.as_str()).collect();
-        let named = |names: &HashSet<&str>| -> Vec<&Node> {
-            names.iter().filter_map(|&name| self.by_name.get(name)).flatten().map(|&i| &self.snap.nodes[i]).collect()
-        };
-        let scopes: Vec<&str> = named(&names).iter().flat_map(|n| n.qual_name.split("::")).collect();
-        names.extend(scopes);
-        let marked: Vec<(&Node, Marks)> = named(&names).into_iter().map(|n| (n, self.marks(&n.id))).collect();
-        if marked.iter().all(|(_, marks)| marks.written == 0) {
+        let scopes: HashSet<&str> = nodes.iter().flat_map(|n| n.qual_name.split("::")).collect();
+        only.extend(scopes.iter().flat_map(|s| named(s)).filter(|n| n.kind.is_type()).map(|n| n.id.as_str()));
+        if only.iter().all(|id| self.marks(id).written == 0) {
             return HashMap::new();
         }
+        // What pairing them reads: every node of their names, and of the names of their scopes.
+        names.extend(scopes);
+        let marked: Vec<(&Node, Marks)> = names.iter().flat_map(|name| named(name)).map(|n| (n, self.marks(&n.id))).collect();
         let c_files = resolve::c_family_files(self.snap.files.iter().map(|f| f.path.as_str()));
-        resolve::pairings(&marked, self.snap.refs.iter(), &c_files)
+        let (paired, walked) = resolve::pairings(&marked, &only, self.snap.refs.iter(), &c_files);
+        self.walked.fetch_add(walked, Ordering::Relaxed);
+        paired
     }
 
     pub fn marks(&self, id: &str) -> Marks {
@@ -168,6 +174,20 @@ impl MemIndex {
         if let Some((_, last)) = name.rsplit_once("::") {
             let is_c = |file: &str| self.by_path.get(file).is_some_and(|&i| matches!(self.snap.files[i].lang.as_str(), "c" | "cpp"));
             let called: Vec<&Node> = self.by_name.get(last).into_iter().flatten().map(|&i| &self.snap.nodes[i]).filter(|n| is_c(&n.file)).collect();
+            // Only a node written in the scope the name ends in can be paired to it, or one in an
+            // alias of that scope.
+            let scope = |qual_name: &str| qual_name.rsplit("::").nth(1).map(str::to_string);
+            let wanted = scope(name);
+            let aliases: HashSet<(&str, &str)> = self
+                .snap
+                .refs
+                .iter()
+                .filter(|r| r.kind == EdgeKind::Imports && r.name != Import::GLOB)
+                .filter(|r| r.qualifier.as_deref().is_some_and(|q| !q.contains('\t')))
+                .map(|r| (r.file.as_str(), r.name.as_str()))
+                .collect();
+            let aliased = |n: &Node| scope(&n.qual_name).is_some_and(|s| aliases.contains(&(n.file.as_str(), s.as_str())));
+            let called: Vec<&Node> = called.into_iter().filter(|n| scope(&n.qual_name) == wanted || aliased(n)).collect();
             let paired = self.pairings(&called);
             // An out-of-line definition goes by the name it was paired to, too.
             found.extend(called.iter().copied().filter(|n| in_file(n) && paired.get(&n.id).is_some_and(|p| p == name)));
@@ -321,7 +341,9 @@ pub fn replace_edges_in(snap: &mut Snapshot, edges: &[Edge]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::index::index_repo;
     use crate::model::{NodeKind, RawRef, Span, node_id};
+    use crate::store::snapshot::SnapshotStore;
 
     fn node(file: &str, qual: &str, kind: NodeKind, start: u32) -> Node {
         let name = qual.rsplit("::").next().unwrap().to_string();
@@ -554,5 +576,30 @@ mod tests {
         s.scan_nodes(&mut |e| panic!("a node in an empty index: {:?}", e.node));
         assert!(s.edges_to("a", None, 10).is_empty());
         assert!(s.edges_from("a", None, 10).is_empty());
+    }
+
+    #[test]
+    fn a_qualified_lookup_pairs_only_what_it_can_mean() {
+        let walked = |classes: usize| {
+            let dir = tempfile::tempdir().unwrap();
+            let mut all = String::new();
+            for i in 0..classes {
+                let header = format!("namespace ns {{ class C{i} {{ public: int get(); }}; }}\n");
+                let source = format!("#include \"all.h\"\nusing namespace ns;\nint C{i}::get() {{ return 1; }}\n");
+                std::fs::write(dir.path().join(format!("c{i}.h")), header).unwrap();
+                std::fs::write(dir.path().join(format!("c{i}.cpp")), source).unwrap();
+                all += &format!("#include \"c{i}.h\"\n");
+            }
+            std::fs::write(dir.path().join("all.h"), all).unwrap();
+            let mut store = SnapshotStore::open_in_memory(dir.path()).unwrap();
+            index_repo(dir.path(), &mut store, &Languages::all()).unwrap();
+            store.read(|index| {
+                let found = index.nodes_named("ns::C1::get", None, 10);
+                assert_eq!(found.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(), ["c1.cpp::C1::get", "c1.h::ns::C1::get"]);
+                index.walked.load(Ordering::Relaxed)
+            })
+        };
+        // The one definition that can be `ns::C1::get`, however many are called `get`.
+        assert_eq!((walked(20).unwrap(), walked(40).unwrap()), (1, 1));
     }
 }

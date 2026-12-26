@@ -90,7 +90,7 @@ impl SnapshotStore {
     }
 
     /// Run `f` on the loaded index. No I/O: see [`Store::sync`].
-    fn read<T>(&self, f: impl FnOnce(&MemIndex) -> T) -> Result<T> {
+    pub(super) fn read<T>(&self, f: impl FnOnce(&MemIndex) -> T) -> Result<T> {
         Ok(f(&self.state.borrow().index))
     }
 
