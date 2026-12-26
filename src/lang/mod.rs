@@ -219,4 +219,15 @@ mod tests {
         assert!(langs.for_path(Path::new("README.md")).is_none());
         assert!(langs.for_path(Path::new("Makefile")).is_none());
     }
+
+    #[test]
+    fn c_and_cpp_take_all_their_extensions() {
+        let langs = Languages::all();
+        let all = |id: &str| langs.get(id).unwrap().extensions().to_vec();
+        assert_eq!(all("c"), ["c"]);
+        assert_eq!(all("cpp"), ["cc", "cpp", "cxx", "c++", "hh", "hpp", "hxx", "h++", "h", "ipp", "tpp", "inl"]);
+        for (id, ext) in [("c", "c"), ("cpp", "h")].into_iter().chain(all("cpp").into_iter().map(|ext| ("cpp", ext))) {
+            assert_eq!(langs.for_path(Path::new(&format!("a.{ext}"))).map(|l| l.id()), Some(id), "{ext}");
+        }
+    }
 }

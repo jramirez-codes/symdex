@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use crate::index::extract::content_hash;
 use crate::lang::Languages;
-use crate::model::{Node, Span};
+use crate::model::{Node, NodeKind, Span};
 use crate::query::symbol_source::SymbolSelector;
 use crate::query::{disk_path, find_symbol};
 use crate::store::Store;
@@ -24,6 +24,10 @@ pub struct Replaced {
     /// The symbol found at the edited place after reindexing (see [`node_at`]); `None` when no
     /// symbol starts there any more (the new text isn't one the language's query recognises).
     pub new: Option<Node>,
+    /// The qualified names of the other symbols the replaced source held (`b`, replacing `a` of
+    /// `int a, b;`) that the file no longer has there. Symbols nested in the replaced one don't
+    /// count. The edit did what was asked; this is not a failure.
+    pub removed: Vec<String>,
     /// Set when the file WAS written but something after the write failed (reindexing it, or
     /// reading its symbols back): says so, with the error. `new` is then `None`; the next call
     /// that finds the file stale reindexes it.
@@ -50,12 +54,48 @@ pub fn replace_symbol(store: &mut dyn Store, langs: &Languages, selector: &Symbo
     };
     let target = read_for_edit(store, &old.file)?;
     let new_bytes = splice(&target.bytes, &old.span, text)?;
+    let held = held_beside(store, langs, &old)?;
     write_atomic(&target.path, &new_bytes)?;
     // `splice` accepted the span, so it lies within the old bytes.
     let old_len = (old.span.end_byte - old.span.start_byte) as usize;
     let new_len = new_bytes.len() - (target.bytes.len() - old_len);
-    let outcome = after_write(store, langs, &old, old.span.start_byte + new_len as u32);
-    Ok(written(old, &target.file, outcome))
+    let new_end = old.span.start_byte + new_len as u32;
+    let outcome = after_write(store, langs, &old, new_end);
+    // A failed reindex leaves nothing to compare with; `note` says that it failed.
+    let removed = if outcome.is_ok() { gone(store, &old, new_end, held)? } else { Vec::new() };
+    Ok(Replaced { removed, ..written(old, &target.file, outcome) })
+}
+
+/// The symbols within `old`'s range that are not nested in it, outermost only: those sharing
+/// its declaration.
+fn held_beside(store: &dyn Store, langs: &Languages, old: &Node) -> Result<Vec<Node>> {
+    let lang = langs.for_path(Path::new(&old.file));
+    let separator = lang.map_or("::", |l| l.scope_separator());
+    let child = |n: &Node, of: &Node| n.qual_name.strip_prefix(&of.qual_name).is_some_and(|rest| rest.starts_with(separator));
+    // In C and C++ a variable or alias holds the type declared with it: `S` of `struct S {} s;`.
+    let declares = lang.is_some_and(|l| matches!(l.id(), "c" | "cpp"))
+        && matches!(old.kind, NodeKind::Variable | NodeKind::Constant | NodeKind::Static | NodeKind::TypeAlias);
+    let whole = (old.span.start_byte, old.span.end_byte);
+    let mut held = store.nodes_in_file(&old.file)?;
+    held.retain(|n| {
+        let inside = whole.0 <= n.span.start_byte && n.span.end_byte <= whole.1;
+        let same = (n.span.start_byte, n.span.end_byte) == whole;
+        n.id != old.id && inside && (same || declares) && !child(n, old)
+    });
+    let outer: Vec<Node> = held.iter().filter(|n| !held.iter().any(|of| child(n, of))).cloned().collect();
+    Ok(outer)
+}
+
+/// The names of the `held` symbols that the reindexed file no longer has between `old`'s start
+/// and `new_end`. None when the file is no longer indexed: nothing is known of it then.
+fn gone(store: &dyn Store, old: &Node, new_end: u32, held: Vec<Node>) -> Result<Vec<String>> {
+    if held.is_empty() || store.file(&old.file)?.is_none() {
+        return Ok(Vec::new());
+    }
+    let mut new = store.nodes_in_file(&old.file)?;
+    new.retain(|n| old.span.start_byte <= n.span.start_byte && n.span.end_byte <= new_end);
+    let kept = |was: &Node| new.iter().any(|n| n.qual_name == was.qual_name && n.kind.is_type() == was.kind.is_type());
+    Ok(held.into_iter().filter(|n| !kept(n)).map(|n| n.qual_name).collect())
 }
 
 /// Reindex `old`'s file, now written, and find the symbol whose new source ends at `new_end`.
@@ -77,7 +117,7 @@ fn written(old: Node, file: &str, outcome: Result<Option<Node>>) -> Replaced {
         ),
         Err(e) => (None, Some(format!("{file} was written, but reindexing it failed: {e}. The edit is on disk; the next call reindexes the file"))),
     };
-    Replaced { old, new, note }
+    Replaced { old, new, removed: Vec::new(), note }
 }
 
 /// `err` from [`find_symbol`], made `EditStale` when it is a `NotFound` only because the file the

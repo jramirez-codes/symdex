@@ -242,7 +242,10 @@ fn module_file(from: &str, module: &str, files: &FileSet) -> Option<String> {
         return None;
     }
     let base = join(parent(from), module)?;
-    let mut candidates = vec![base.clone()];
+    // As written, unless that is C or C++: `./x.c` beside a script is not a module of its.
+    let c_family = [crate::lang::c::C, crate::lang::c::CPP];
+    let is_c = base.rsplit_once('.').is_some_and(|(_, ext)| c_family.iter().any(|l| l.extensions().contains(&ext)));
+    let mut candidates = if is_c { Vec::new() } else { vec![base.clone()] };
     for (js, ts) in [(".js", ".ts"), (".jsx", ".tsx"), (".mjs", ".mts"), (".cjs", ".cts")] {
         if let Some(stripped) = base.strip_suffix(js) {
             candidates.push(format!("{stripped}{ts}"));

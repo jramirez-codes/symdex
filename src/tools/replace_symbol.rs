@@ -74,7 +74,13 @@ impl Tool for ReplaceSymbol {
         row.extend([replaced.old.id.into(), lines(&replaced.old.span).into()]);
         table.push(row);
         let mut blocks = vec![Block::Table(table)];
-        if let Some(text) = replaced.note {
+        let removed = (!replaced.removed.is_empty()).then(|| {
+            let names = replaced.removed.join(", ");
+            format!("the replaced source also held these symbols, which the new source left out: {names}")
+        });
+        let notes: Vec<String> = [replaced.note, removed].into_iter().flatten().collect();
+        if !notes.is_empty() {
+            let text = notes.join("\n");
             blocks.push(Block::Text(TextBlock { label: "note".into(), lang: None, text }));
         }
         Ok(ToolResult { blocks, files: vec![replaced.old.file], ..ToolResult::default() })

@@ -229,8 +229,9 @@ pub struct Import {
     /// for Python's `import os.path`. [`Import::GLOB`] for an import of everything a module
     /// exports (`use util::*;`, `from m import *`, Go's `import . "m"`).
     pub local: String,
-    /// The module as the import writes it, quotes removed: `crate::util`, `./util`, `..pkg.util`,
-    /// `example.com/m/util`. The language's [`module_files`](crate::lang::Language::module_files)
+    /// The module as the import writes it: `crate::util`, `./util`, `..pkg.util`,
+    /// `example.com/m/util`, without a string's quotes; a C or C++ include keeps its `"…"` or
+    /// `<…>`, which say where it is looked for. The language's [`module_files`](crate::lang::Language::module_files)
     /// hook turns it into files.
     pub module: String,
     /// The name imported from the module: `helper` for `use util::helper as h;`, `default` for
