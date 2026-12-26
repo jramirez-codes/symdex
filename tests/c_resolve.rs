@@ -5,7 +5,7 @@ use std::path::Path;
 
 use symdex::index::index_repo;
 use symdex::lang::Languages;
-use symdex::model::EdgeKind;
+use symdex::model::{EdgeKind, NodeKind};
 use symdex::query::find_symbol;
 use symdex::query::symbol_source::SymbolSelector;
 use symdex::store::Store;
@@ -60,11 +60,12 @@ fn fresh(root: &Path) -> SnapshotStore {
     store
 }
 
-/// Every edge, as text.
+/// Every edge, and every symbol's kind, as text.
 fn edges(store: &SnapshotStore) -> Vec<String> {
     let mut all = Vec::new();
     for file in store.files(None, 0, 1000).unwrap() {
         for node in store.nodes_in_file(&file.path).unwrap() {
+            all.push(format!("{} {:?}", node.id, node.kind));
             all.extend(store.edges_from(&node.id, None, 100).unwrap().iter().map(|e| format!("{e:?}")));
         }
     }
@@ -194,10 +195,26 @@ fn a_test_is_inside_its_fixture() {
     assert!(repo.calls("t.cpp::n::TEST(DBTest, Plain)").is_empty());
     // Its own names come first.
     repo.edit("u.cpp", "TEST_F(Env, One) { struct State {}; State s; }\nTEST_F(Env, Two) { struct State {}; State s; }\nstruct Env {};\n");
-    let uses = edges(&repo.store).into_iter().filter(|e| e.contains("One") && e.contains("State")).count();
+    let uses = edges(&repo.store).into_iter().filter(|e| e.starts_with("Edge") && e.contains("One") && e.contains("State")).count();
     assert_eq!(uses, 1);
     repo.edit("fixture.h", &fixture.replace("DBTest", "Other"));
     assert!(repo.calls(test).is_empty());
     repo.edit("fixture.h", fixture);
     assert_eq!(repo.calls(test), both);
+}
+
+/// Only the header says that `ns` is a namespace and `Foo` a class.
+#[test]
+fn a_function_of_a_namespace_is_no_method() {
+    let header = "namespace out { namespace ns { void f(); class Foo { void g(); }; } }\n";
+    let mut repo = Repo::new(&[("a.h", header), ("a.cpp", "#include \"a.h\"\nvoid out::ns::f() {}\nvoid out::ns::Foo::g() {}\n")]);
+    repo.edit("b.cpp", "using namespace out;\nvoid ns::h() {}\n");
+    let kind = |repo: &Repo, id: &str| repo.store.node(id).unwrap().unwrap().kind;
+    let kinds = |repo: &Repo| ["a.cpp::out::ns::f", "a.cpp::out::ns::Foo::g", "b.cpp::ns::h"].map(|id| kind(repo, id));
+    assert_eq!(kinds(&repo), [NodeKind::Function, NodeKind::Method, NodeKind::Function]);
+    // The sources aren't touched when the header changes.
+    repo.edit("a.h", "namespace out { class ns { void f(); void h(); class Foo { void g(); }; }; }\n");
+    assert_eq!(kinds(&repo), [NodeKind::Method, NodeKind::Method, NodeKind::Method]);
+    repo.edit("a.h", header);
+    assert_eq!(kinds(&repo), [NodeKind::Function, NodeKind::Method, NodeKind::Function]);
 }

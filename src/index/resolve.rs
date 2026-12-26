@@ -146,6 +146,8 @@ pub fn pairings<'a>(nodes: &[(&'a Node, Marks)], refs: impl Iterator<Item = &'a 
     c::pairings(&keys, refs, c_files)
 }
 
+pub use c::settle_kinds;
+
 /// The paths among `files` that are C or C++: an `#include` may name one with no symbols.
 pub fn c_family_files<'a>(files: impl IntoIterator<Item = &'a str>) -> Vec<String> {
     files.into_iter().filter(|f| c::is_c_file(f)).map(str::to_string).collect()

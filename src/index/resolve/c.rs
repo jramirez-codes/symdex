@@ -39,7 +39,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
-pub use pair::{Includes, is_c_file, pairings};
+pub use pair::{Includes, is_c_file, pairings, settle_kinds};
 use pair::{class, join};
 
 use super::{
