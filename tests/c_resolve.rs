@@ -1,0 +1,181 @@
+//! C and C++ resolution from real source: out-of-line definitions, using-declarations, method
+//! calls and includes.
+
+use std::path::Path;
+
+use symdex::index::index_repo;
+use symdex::lang::Languages;
+use symdex::model::EdgeKind;
+use symdex::query::find_symbol;
+use symdex::query::symbol_source::SymbolSelector;
+use symdex::store::Store;
+use symdex::store::snapshot::SnapshotStore;
+
+/// A repository of `files`, and its index.
+struct Repo {
+    dir: tempfile::TempDir,
+    store: SnapshotStore,
+}
+
+impl Repo {
+    fn new(files: &[(&str, &str)]) -> Repo {
+        let dir = tempfile::tempdir().unwrap();
+        for (path, text) in files {
+            write(dir.path(), path, text);
+        }
+        let store = fresh(dir.path());
+        Repo { dir, store }
+    }
+
+    /// Write `text` to `path`, index again, and check every edge against a fresh index.
+    fn edit(&mut self, path: &str, text: &str) {
+        write(self.dir.path(), path, text);
+        index_repo(self.dir.path(), &mut self.store, &Languages::all()).unwrap();
+        let fresh = fresh(self.dir.path());
+        assert_eq!(edges(&self.store), edges(&fresh), "after writing {path}: {text}");
+    }
+
+    /// Where the calls from `from` go.
+    fn calls(&self, from: &str) -> Vec<String> {
+        let mut to: Vec<String> = self.store.edges_from(from, Some(EdgeKind::Calls), 100).unwrap().into_iter().map(|e| e.to).collect();
+        to.sort();
+        to
+    }
+
+    fn find(&self, name: &str) -> String {
+        let selector = SymbolSelector { id: None, name: Some(name.into()), file: None };
+        find_symbol(&self.store, &selector).map_or_else(|e| e.to_string(), |n| n.id)
+    }
+}
+
+fn write(root: &Path, path: &str, text: &str) {
+    let path = root.join(path);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+fn fresh(root: &Path) -> SnapshotStore {
+    let mut store = SnapshotStore::open_in_memory(root).unwrap();
+    index_repo(root, &mut store, &Languages::all()).unwrap();
+    store
+}
+
+/// Every edge, as text.
+fn edges(store: &SnapshotStore) -> Vec<String> {
+    let mut all = Vec::new();
+    for file in store.files(None, 0, 1000).unwrap() {
+        for node in store.nodes_in_file(&file.path).unwrap() {
+            all.extend(store.edges_from(&node.id, None, 100).unwrap().iter().map(|e| format!("{e:?}")));
+        }
+    }
+    all.sort();
+    all
+}
+
+const HEADER: &str = "namespace ns {\nclass Foo {\n public:\n  Foo();\n  ~Foo();\n  void bar();\n  bool operator==(const Foo& o) const;\n  static int count;\n  class Inner;\n};\nvoid loose();\n}\n";
+const MAIN: &str = "#include \"foo.h\"\nvoid go() { ns::Foo::bar(); }\n";
+
+#[test]
+fn a_definition_pairs_with_its_declaration_however_it_reaches_the_namespace() {
+    for (opening, scope) in [("using namespace ns;", "Foo"), ("using ns::Foo;", "Foo"), ("namespace L = ns;", "L::Foo")] {
+        let source = format!("#include \"foo.h\"\n{opening}\nvoid {scope}::bar() {{}}\n");
+        let repo = Repo::new(&[("foo.h", HEADER), ("foo.cpp", &source), ("main.cpp", MAIN)]);
+        let definition = format!("foo.cpp::{scope}::bar");
+        assert_eq!(repo.calls("main.cpp::go"), [definition.as_str()], "{opening}");
+        for name in ["ns::Foo::bar".to_string(), format!("{scope}::bar"), "bar".to_string()] {
+            assert_eq!(repo.find(&name), definition, "{opening} {name}");
+        }
+    }
+}
+
+#[test]
+fn members_of_every_kind_pair() {
+    let source = "#include \"foo.h\"\nusing namespace ns;\nFoo::Foo() {}\nFoo::~Foo() {}\n\
+                  bool Foo::operator==(const Foo& o) const { return true; }\nint Foo::count = 0;\n\
+                  class Foo::Inner { public: void poke(); };\nvoid Foo::Inner::poke() {}\nvoid loose() {}\n";
+    let repo = Repo::new(&[("foo.h", HEADER), ("foo.cpp", source)]);
+    assert_eq!(repo.find("ns::Foo::Foo"), "foo.cpp::Foo::Foo");
+    assert_eq!(repo.find("ns::Foo::~Foo"), "foo.cpp::Foo::~Foo");
+    assert_eq!(repo.find("ns::Foo::operator=="), "foo.cpp::Foo::operator==");
+    assert_eq!(repo.find("ns::Foo::count"), "foo.cpp::Foo::count");
+    assert_eq!(repo.find("ns::Foo::Inner"), "foo.cpp::Foo::Inner");
+    // The second of its name: the class body declares it first.
+    assert_eq!(repo.find("ns::Foo::Inner::poke"), "foo.cpp::Foo::Inner::poke#2");
+    // Written without a qualifier, it is a new `::loose`.
+    assert_eq!(repo.find("ns::loose"), "foo.h::ns::loose");
+}
+
+#[test]
+fn a_definition_that_could_be_two_things_is_not_paired() {
+    let header = "namespace a { void f(); struct S { void g(); }; }\nnamespace b { struct S { void g(); }; }\n";
+    let source = "#include \"h.h\"\nusing namespace a;\nusing namespace b;\nvoid S::g() {}\n";
+    let repo = Repo::new(&[("h.h", header), ("s.cpp", source), ("m.cpp", "#include \"h.h\"\nvoid go() { a::S::g(); }\n")]);
+    assert_eq!(repo.calls("m.cpp::go"), ["h.h::a::S::g"]);
+    // Nor one whose declaration the file doesn't see.
+    let repo = Repo::new(&[("h.h", header), ("s.cpp", "using namespace a;\nvoid S::g() {}\n")]);
+    assert_eq!(repo.find("a::S::g"), "h.h::a::S::g");
+}
+
+#[test]
+fn pairing_follows_edits() {
+    let source = "#include \"foo.h\"\nusing namespace ns;\nvoid Foo::bar() { loose(); }\n";
+    let mut repo = Repo::new(&[("foo.h", HEADER), ("foo.cpp", source), ("main.cpp", MAIN), ("l.cpp", "namespace other { void loose() {} }\n")]);
+    assert_eq!(repo.calls("main.cpp::go"), ["foo.cpp::Foo::bar"]);
+    // The `using` line.
+    repo.edit("foo.cpp", "#include \"foo.h\"\nvoid Foo::bar() { loose(); }\n");
+    assert_eq!(repo.calls("main.cpp::go"), ["foo.h::ns::Foo::bar"]);
+    repo.edit("foo.cpp", source);
+    assert_eq!(repo.calls("main.cpp::go"), ["foo.cpp::Foo::bar"]);
+    // The header's declaration.
+    repo.edit("foo.h", &HEADER.replace("  void bar();\n", ""));
+    assert!(repo.calls("main.cpp::go").is_empty());
+    repo.edit("foo.h", HEADER);
+    assert_eq!(repo.calls("main.cpp::go"), ["foo.cpp::Foo::bar"]);
+    // The definition.
+    repo.edit("foo.cpp", "#include \"foo.h\"\nusing namespace ns;\nvoid Foo::baz() { loose(); }\n");
+    assert_eq!(repo.calls("main.cpp::go"), ["foo.h::ns::Foo::bar"]);
+    repo.edit("foo.cpp", source);
+    assert_eq!(repo.calls("main.cpp::go"), ["foo.cpp::Foo::bar"]);
+}
+
+#[test]
+fn a_using_declaration_of_something_unindexed_means_nothing_else() {
+    let source = "using std::swap;\nusing std::string;\nnamespace my { class string {}; void swap(int, int) {} }\n\
+                  void go() { int a, b; swap(a, b); string s; }\n";
+    let repo = Repo::new(&[("a.cpp", source)]);
+    assert!(repo.store.edges_from("a.cpp::go", None, 100).unwrap().is_empty(), "{:?}", edges(&repo.store));
+}
+
+#[test]
+fn a_bare_call_means_a_method_only_inside_a_class() {
+    let db = "namespace lib { class Db { public: void close(int); }; }\n";
+    let run = "namespace app { void run(int fd) { close(fd); } }\n";
+    let repo = Repo::new(&[("db.h", db), ("run.cpp", run)]);
+    assert!(repo.calls("run.cpp::app::run").is_empty());
+    // The class is declared in another file than the method that calls.
+    let mut repo = Repo::new(&[("db.h", db), ("foo.h", "class Foo { void go(); };\n"), ("foo.cpp", "void Foo::go() { close(1); }\n")]);
+    assert_eq!(repo.calls("foo.cpp::Foo::go"), ["db.h::lib::Db::close"]);
+    repo.edit("foo.h", "void Foo_go();\n");
+    assert!(repo.calls("foo.cpp::Foo::go").is_empty());
+}
+
+#[test]
+fn a_header_with_no_symbols_is_still_the_one_included() {
+    let other = "static int helper(void) { return 1; }\n";
+    let main = "#include \"defs.h\"\nint go(void) { return helper(); }\n";
+    let mut repo = Repo::new(&[("a/defs.h", "enum { A, B };\n"), ("b/defs.h", other), ("a/main.c", main)]);
+    assert!(repo.calls("a/main.c::go").is_empty(), "{:?}", repo.calls("a/main.c::go"));
+    // Gone, the other one is what is left; back, it isn't.
+    std::fs::remove_file(repo.dir.path().join("a/defs.h")).unwrap();
+    repo.edit("b/defs.h", other);
+    assert_eq!(repo.calls("a/main.c::go"), ["b/defs.h::helper"]);
+    repo.edit("a/defs.h", "\n");
+    assert!(repo.calls("a/main.c::go").is_empty());
+}
+
+#[test]
+fn an_include_of_a_file_that_is_not_c_is_not_followed() {
+    let definitions = "namespace ns { void f() {} }\nnamespace other { void f() {} }\n";
+    let mut repo = Repo::new(&[("f.cpp", definitions), ("m.cpp", "#include \"gen.py\"\nvoid go() { f(); }\n"), ("gen.py", "x = 1\n")]);
+    repo.edit("gen.py", "from ns import *\n");
+}

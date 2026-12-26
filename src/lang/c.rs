@@ -159,6 +159,11 @@ impl Language for CFamily {
     }
 }
 
+/// How many scopes a name is written with (see [`Marks::written`]).
+fn written_scopes(receiver: Option<&str>) -> u8 {
+    receiver.map_or(0, |r| r.split("::").count().try_into().unwrap_or(u8::MAX))
+}
+
 /// A symbol with no receiver or marks of its own, which nothing is named under.
 fn declared<'t>(kind: NodeKind, name: String, name_bytes: Range<usize>, node: Node<'t>) -> Declared<'t> {
     Declared {
@@ -369,6 +374,7 @@ fn declarators<'t>(def: Node<'t>, src: &[u8], ancestry: &Ancestry<'t>) -> Vec<De
             declaration: if d.function { !definition && child.kind() != "init_declarator" } else { external && child.kind() != "init_declarator" },
             internal: anonymous || is_static && member_of.is_none(),
             constructor,
+            written: written_scopes(receiver.as_deref()),
         };
         let on_namespace = receiver.as_deref().and_then(|r| r.rsplit("::").next()).is_some_and(|r| ancestry.is_namespace(r));
         found.push(Declared {
@@ -449,8 +455,9 @@ fn tag<'t>(def: Node<'t>, name: Node<'t>, kind: NodeKind, src: &[u8], ancestry: 
     }
     let Name { receiver, name, bytes } = split_name(name, src);
     let mut symbol = declared(kind, name, bytes, outermost(def, ancestry));
+    let written = written_scopes(receiver.as_deref());
     symbol.receiver = receiver;
-    symbol.marks = Marks { declaration: !body, internal: ancestry.in_anonymous_namespace(def), constructor: false };
+    symbol.marks = Marks { declaration: !body, internal: ancestry.in_anonymous_namespace(def), constructor: false, written };
     symbol.is_scope = true;
     vec![symbol]
 }

@@ -252,6 +252,10 @@ impl Store for SnapshotStore {
         self.read(|m| m.marks(id))
     }
 
+    fn pairings(&self, nodes: &[Node]) -> Result<HashMap<String, String>> {
+        self.read(|index| index.pairings(&nodes.iter().collect::<Vec<_>>()))
+    }
+
     fn nodes_named(&self, name: &str, file: Option<&str>, limit: usize) -> Result<Vec<Node>> {
         self.read(|m| m.nodes_named(name, file, limit))
     }
