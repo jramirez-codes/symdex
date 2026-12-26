@@ -136,3 +136,27 @@ fn a_define_in_a_body_is_not_at_the_outlines_top_level() {
         assert!(files.iter().all(|f| !f.top_level.iter().any(|t| t == name)), "{name}: {:?}", files[1].top_level);
     }
 }
+
+#[test]
+fn search_lists_the_definition_a_lookup_by_name_finds() {
+    let header = "namespace ns { namespace in { class Foo { public: void bar(); }; } }\n";
+    let ways = [
+        ("using namespace ns::in;\n", "void Foo::bar() {}"),
+        ("using ns::in::Foo;\n", "void Foo::bar() {}"),
+        ("namespace L = ns::in;\n", "void L::Foo::bar() {}"),
+        ("namespace ns {\n", "void in::Foo::bar() {}\n}"),
+    ];
+    for (using, definition) in ways {
+        let (_dir, store) = indexed(&[("foo.h", header), ("foo.cpp", &format!("#include \"foo.h\"\n{using}{definition}\n"))]);
+        let found = find_symbol(&store, &SymbolSelector { id: None, name: Some("ns::in::Foo::bar".into()), file: None }).unwrap();
+        assert_eq!(found.file, "foo.cpp", "{using}{definition}");
+        for pattern in ["ns::in::Foo::bar", "in::Foo::bar", "Foo::bar", "bar"] {
+            let page = search(&store, &CharsDiv4, pattern, None, None, &Page::default()).unwrap();
+            let ids: Vec<_> = page.items.iter().map(|n| n.id.as_str()).collect();
+            assert!(ids.contains(&found.id.as_str()), "{using}{definition}: {pattern}: {ids:?}");
+        }
+        // The kind and path filters still hold.
+        let only = search(&store, &CharsDiv4, "ns::in::Foo::bar", None, Some("foo.h"), &Page::default()).unwrap();
+        assert!(only.items.iter().all(|n| n.file == "foo.h"));
+    }
+}
