@@ -18,7 +18,7 @@ tokens** than reading the files they are in.
 - **Find usages, callers and call graphs:** references are resolved across files through imports,
   each with a confidence score.
 - **Symbol-level editing:** replace a whole function without the agent reading its file.
-- **Rust, TypeScript, JavaScript, Python and Go**, in one index.
+- **Rust, TypeScript, JavaScript, Python, Go, C and C++**, in one index.
 - **Fast and incremental:** 363 files indexed in 0.4 s; later runs redo only changed files.
 - **Local:** the index is one file inside your repository. No embeddings, API key or database server.
 - **Measured savings:** `symdex savings` shows the tokens and dollars saved.
@@ -131,6 +131,12 @@ code, which both formats send nearly as is.
 | TypeScript, TSX, JavaScript | `.ts` `.mts` `.cts` `.tsx` `.js` `.mjs` `.cjs` `.jsx` | functions (including arrow functions bound to a name), classes, methods, interfaces, type aliases, enums, module-level consts and variables | `import` (default, named, namespace) and `require`, for relative paths |
 | Python | `.py` `.pyi` | functions, classes, methods, module-level constants, variables and type aliases | `import` and `from … import`, absolute and relative |
 | Go | `.go` | functions, methods (named `Type.Method` by their receiver), structs, interfaces and their methods, type aliases, consts, package-level vars | package imports, by the directory the import path ends in |
+| C | `.c` | functions, prototypes, structs, unions, enums, typedefs, file-scope variables and constants, `#define`s | `#include`, relative to the file, else by the path's trailing components |
+| C++ | `.cc` `.cpp` `.cxx` `.c++` `.hh` `.hpp` `.hxx` `.h++` `.ipp` `.tpp` `.inl` and `.h` | all of C's, classes, methods (in the class and out of line), constructors, destructors, operators, namespaces, templates, `using` aliases, concepts | `#include`, `using namespace`, `using` declarations, namespace aliases |
+
+A header's language can't be told from its extension, so every `.h` is read with the C++ grammar,
+which reads most C headers too. Include guards, enumerators and data members are not symbols, and
+an anonymous namespace adds nothing to the names in it.
 
 Signatures never include bodies; docs are the language's own (Rust `///`, JSDoc, Python
 docstrings, Go doc comments). A file with syntax errors still gives the symbols that parse.
@@ -142,8 +148,19 @@ import, 0.8 the same module (a Go package), 0.75 a module named by the qualifier
 symbol of that name. A name imported from a module outside the repository (`os`, `fmt`,
 `react`) makes no edge; one a repository module re-exports from another (a TS barrel, a
 package's `__init__.py`) falls through to the steps after the import. Names never resolve across
-languages (TypeScript, TSX and JavaScript count as one). A name still ambiguous across modules
+languages (TypeScript, TSX and JavaScript count as one, and so do C and C++). A name still ambiguous across modules
 is recorded at low confidence: an edge to each of up to five candidates, sharing 0.4.
+
+**C and C++** have no build configuration here, so an `#include` makes everything in the files it
+matches (and in what they include) visible, and a system header resolves to nothing. A name is
+looked up as C++ does: in the enclosing classes and namespaces from the inside out, then through
+`using`. A qualified name that is found is 1.0 when it is visible and 0.95 when not; a bare name or
+a method call on a value is 0.9 in the same file, 0.85 when visible, else 0.6. When a function,
+method, type or variable is both declared and defined, references mean the definition: a call
+in `main.c` to `foo()`, declared in `foo.h`, is one edge to the `foo` in `foo.c`, and
+`get_symbol_source` by name returns that one too (give `file` to get the prototype). Another
+file's `static` function is never meant. Overloads stay ambiguous, a method call on a value goes by the
+method's name (the value's type isn't worked out), and calls inside a `#define` aren't seen.
 
 ## Command-line usage
 
