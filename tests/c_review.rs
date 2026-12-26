@@ -123,3 +123,16 @@ fn c_files_do_not_change_go_or_typescript_imports() {
     let files = symdex::lang::modules::FileSet::new(["web/a.ts", "web/x.c"]);
     assert!(ts.module_files("web/a.ts", "./x.c", &files).is_empty());
 }
+
+#[test]
+fn a_define_in_a_body_is_not_at_the_outlines_top_level() {
+    let (_dir, store) = indexed(&[
+        ("a.c", "int f(void) {\n#define IN_F 1\n    return IN_F;\n}\n#define TOP 2\n"),
+        ("b.cpp", "namespace n {\nstruct S { void g() {\n#define IN_G 1\n} };\n}\nTEST(Foo, Bar) {\n#define IN_TEST 1\n}\n"),
+    ]);
+    let files = outline(&store, &CharsDiv4, None, &Page::default()).unwrap().items;
+    assert_eq!(files[0].top_level, ["f", "TOP"]);
+    for name in ["IN_F", "IN_G", "IN_TEST"] {
+        assert!(files.iter().all(|f| !f.top_level.iter().any(|t| t == name)), "{name}: {:?}", files[1].top_level);
+    }
+}
