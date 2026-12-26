@@ -1,36 +1,45 @@
-# symdex
+# symdex: a code-intelligence MCP server for Claude Code and AI coding agents
 
-A code-intelligence MCP server that saves agents tokens. It indexes a repository into symbols
-and the references between them, and serves exactly the code an agent asks for (one symbol's
-source, a file's signatures, an outline of the repository) instead of whole files.
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](https://rustup.rs)
+[![MCP server](https://img.shields.io/badge/MCP-server-6f42c1.svg)](https://modelcontextprotocol.io)
 
-```sh
-symdex index [ROOT]                 # index ROOT; later runs redo only changed files
-symdex serve [--root ROOT]          # serve MCP on stdin/stdout, indexing on the first call
-symdex outline [ROOT] [--prefix P]  # the files and their top-level symbols (NCX1; --format json for JSON)
-symdex symbol NAME [--root ROOT] [--file F]   # one symbol's source
-symdex savings [--verbose] [--json] [--model M] [--utc] [--reset]   # tokens saved
-symdex setup [--no-guard] [--remove]   # set up Claude Code (below)
-```
+**symdex cuts the tokens AI coding agents spend reading code.** It is a local
+[Model Context Protocol](https://modelcontextprotocol.io) (MCP) server, written in Rust, that uses
+[tree-sitter](https://tree-sitter.github.io) to index a repository into symbols and the references
+between them. Claude Code, or any other MCP client, can then fetch one function's source, a file's
+signatures or a call graph instead of reading whole files.
 
-ROOT defaults to the git work tree you are in (else the current directory). The index lives in
-`ROOT/.symdex/index.snap` (`--db PATH` to put it elsewhere); the directory ignores itself, so
-it never shows in `git status`. Files `.gitignore` hides are not indexed. A file edited or
-deleted while `serve` runs is brought up to date the moment a tool reads or lists it, so answers
-always match the files on disk. A file created while it runs is indexed when a tool asks for it
-by path; until then it is missing from the outline and from searches by name (the next `serve`
-or `symdex index` picks it up). A corrupt index, or one of an older format, is rebuilt.
-`serve` started outside any git repository without `--root` indexes nothing and answers every
-tool call with an error saying so. `file` arguments may be repository-relative or absolute.
+In [the benchmark](#benchmark-token-savings), fetching functions with symdex took **95.8% fewer
+tokens** than reading the files they are in.
 
-## Set up Claude Code
+- **Symbol-level code search:** find functions, classes, methods and types by name, and fetch only
+  their source.
+- **Find usages, callers and call graphs:** references are resolved across files through imports,
+  each with a confidence score.
+- **Symbol-level editing:** replace a whole function without the agent reading its file.
+- **Rust, TypeScript, JavaScript, Python and Go**, in one index.
+- **Fast and incremental:** 363 files indexed in 0.4 s; later runs redo only changed files.
+- **Local:** the index is one file inside your repository. No embeddings, API key or database server.
+- **Measured savings:** `symdex savings` shows the tokens and dollars saved.
+
+**Contents:** [Quick start](#quick-start-claude-code) ·
+[Other MCP clients](#use-with-other-mcp-clients) ·
+[MCP tools](#mcp-tools) ·
+[Benchmark](#benchmark-token-savings) ·
+[Languages](#supported-languages) ·
+[CLI](#command-line-usage) ·
+[Token savings](#how-symdex-saves-tokens) ·
+[Index](#how-the-code-index-works) ·
+[FAQ](#faq) ·
+[Contributing](#project-layout-and-contributing)
+
+## Quick start: Claude Code
 
 With [Rust](https://rustup.rs) 1.88 or later and Claude Code installed:
 
 ```sh
-git clone https://github.com/jramirez-codes/symdex
-cd symdex
-cargo install --locked --path .
+cargo install --locked --git https://github.com/jramirez-codes/symdex
 symdex setup
 ```
 
@@ -44,7 +53,9 @@ open as this user on this machine:
 Running it again is safe. `symdex setup --no-guard` leaves the hook out, and
 `symdex setup --remove` undoes both. `CLAUDE_CONFIG_DIR` is respected.
 
-**The guard.** Claude tends to read code with `cat` and `grep` even when symdex is there. The
+### The guard hook
+
+Claude tends to read code with `cat` and `grep` even when symdex is there. The
 guard refuses `cat`, `sed`, `grep`, `rg`, `head` and the like on source files, and `Read` of a
 whole source file, and tells Claude which symdex tool to use instead. These still pass:
 
@@ -58,13 +69,20 @@ whole source file, and tells Claude which symdex tool to use instead. These stil
 It is a nudge, not a security boundary. To turn it off for a session, start Claude Code with
 `SYMDEX_GUARD=off`.
 
-**By hand**, or for another MCP client, run the server in the repository:
+## Use with other MCP clients
+
+symdex speaks MCP over stdin/stdout, so it works with coding agents and editors that can launch a
+local (stdio) MCP server. Install it as above, skip `symdex setup`, and have the client run
+`symdex serve` in the repository. Many clients take this form:
 
 ```json
 { "mcpServers": { "symdex": { "command": "symdex", "args": ["serve"] } } }
 ```
 
-## Tools
+If your client starts servers somewhere other than the repository, name it:
+`"args": ["serve", "--root", "/path/to/repo"]`.
+
+## MCP tools
 
 | Tool | Returns |
 | --- | --- |
@@ -85,7 +103,27 @@ symbol accept its `id` (from another tool) or a `name`, narrowed by `file`; a na
 several symbols is an error listing their ids. Answers are signatures and lines, never other
 symbols' bodies. The outline's cursor holds its place while files are reindexed between pages.
 
-## Languages
+## Benchmark: token savings
+
+`./bench.sh [ROOT]` indexes ROOT (default: this repository) and counts cl100k tokens for 20 files and 60 of
+their functions. Results on the nex repository (363 files, 6,311 symbols, indexed in 0.4 s):
+
+| Instead of reading whole files | Whole files | Tool output | Saved |
+| --- | ---: | ---: | ---: |
+| `get_file_summary`, per file | 80,129 | 31,493 | 60.7% |
+| `get_symbol_source`, per function | 240,387 | 10,130 | 95.8% |
+
+| Tool | Calls | JSON | Compact | Saved |
+| --- | ---: | ---: | ---: | ---: |
+| `get_repo_outline` | 1 | 2,107 | 1,552 | 26.3% |
+| `get_file_summary` | 20 | 41,960 | 31,493 | 24.9% |
+| `get_symbol_source` | 60 | 11,082 | 10,130 | 8.6% |
+| all | 81 | 55,149 | 43,175 | 21.7% |
+
+`get_symbol_source` gains least from the compact format because its output is mostly source
+code, which both formats send nearly as is.
+
+## Supported languages
 
 | Language | Files | Symbols | Imports resolved |
 | --- | --- | --- | --- |
@@ -107,7 +145,28 @@ package's `__init__.py`) falls through to the steps after the import. Names neve
 languages (TypeScript, TSX and JavaScript count as one). A name still ambiguous across modules
 is recorded at low confidence: an edge to each of up to five candidates, sharing 0.4.
 
-## Saving tokens
+## Command-line usage
+
+```sh
+symdex index [ROOT]                 # index ROOT; later runs redo only changed files
+symdex serve [--root ROOT]          # serve MCP on stdin/stdout, indexing on the first call
+symdex outline [ROOT] [--prefix P]  # the files and their top-level symbols (NCX1; --format json for JSON)
+symdex symbol NAME [--root ROOT] [--file F]   # one symbol's source
+symdex savings [--verbose] [--json] [--model M] [--utc] [--reset]   # tokens saved
+symdex setup [--no-guard] [--remove]   # set up Claude Code (below)
+```
+
+ROOT defaults to the git work tree you are in (else the current directory). The index lives in
+`ROOT/.symdex/index.snap` (`--db PATH` to put it elsewhere); the directory ignores itself, so
+it never shows in `git status`. Files `.gitignore` hides are not indexed. A file edited or
+deleted while `serve` runs is brought up to date the moment a tool reads or lists it, so answers
+always match the files on disk. A file created while it runs is indexed when a tool asks for it
+by path; until then it is missing from the outline and from searches by name (the next `serve`
+or `symdex index` picks it up). A corrupt index, or one of an older format, is rebuilt.
+`serve` started outside any git repository without `--root` indexes nothing and answers every
+tool call with an error saying so. `file` arguments may be repository-relative or absolute.
+
+## How symdex saves tokens
 
 **Wire format.** Responses are sent as NCX1: each table a header line
 (`NCX1 tool=get_file_summary table=symbols rows=28 fields=id,kind,lines,signature,doc`) followed by
@@ -132,27 +191,7 @@ concurrent servers never step on each other; lines that can't be read are skippe
 `--verbose` breaks each bucket down by tool, `--json` prints the same as JSON (a stable shape:
 `nex-host savings` passes through to it), `--reset` clears the ledger.
 
-## Benchmark
-
-`./bench.sh [ROOT]` indexes ROOT (default: this repository) and counts cl100k tokens for 20 files and 60 of
-their functions. Results on the nex repository (363 files, 6,311 symbols, indexed in 0.4 s):
-
-| Instead of reading whole files | Whole files | Tool output | Saved |
-| --- | ---: | ---: | ---: |
-| `get_file_summary`, per file | 80,129 | 31,493 | 60.7% |
-| `get_symbol_source`, per function | 240,387 | 10,130 | 95.8% |
-
-| Tool | Calls | JSON | Compact | Saved |
-| --- | ---: | ---: | ---: | ---: |
-| `get_repo_outline` | 1 | 2,107 | 1,552 | 26.3% |
-| `get_file_summary` | 20 | 41,960 | 31,493 | 24.9% |
-| `get_symbol_source` | 60 | 11,082 | 10,130 | 8.6% |
-| all | 81 | 55,149 | 43,175 | 21.7% |
-
-`get_symbol_source` gains least from the compact format because its output is mostly source
-code, which both formats send nearly as is.
-
-## The index
+## How the code index works
 
 The index is one snapshot file: a header (magic, format version, payload length, blake3 of the
 payload) and the whole index, postcard-encoded: every file's record with its content hash, the
@@ -177,8 +216,50 @@ takes 0.27 s, a run with nothing changed 19 ms; the snapshot is 8 MiB and loads 
 into about 24 MiB. Measure it with
 `SYMDEX_BENCH_ROOT=ROOT cargo test --release --lib -- --ignored --nocapture bench_index_this_repo`.
 
-## Layout
+## FAQ
+
+### How do I reduce Claude Code token usage on a large codebase?
+
+Much of an agent's context goes to files it reads for one function. symdex gives Claude Code tools
+that return just that function, or just a file's signatures, and its [guard hook](#the-guard-hook)
+steers Claude to them when it reaches for `cat` or `grep`. How much you save depends on your
+repository and tasks; `symdex savings` reports it.
+
+### How is this different from grep or reading files?
+
+`grep` matches text; symdex knows symbols. It returns a function's exact source, tells a call from
+a mention of the same name, and follows callers and callees across files. For Markdown,
+configuration and languages it doesn't index, `grep` is still the right tool.
+
+### Is it semantic search or RAG?
+
+No. There are no embeddings and no vector database. symdex parses code with tree-sitter and looks
+symbols up by name and reference, so results are exact source from the files on disk.
+
+### Does my code leave my machine?
+
+symdex runs locally and doesn't upload your code. What its tools return goes to your MCP client,
+which sends it to whichever model you use, as with any file the agent reads.
+
+### Do I have to re-index after editing code?
+
+No. Edited and deleted files are brought up to date when a tool reads them. A file created while the
+server runs is picked up when a tool asks for it by path, or at the next `serve` or `symdex index`.
+
+## Project layout and contributing
 
 See the module map at the top of [`src/lib.rs`](src/lib.rs). Languages are tree-sitter tags
 queries (`src/lang/queries/*.scm`) plus a small `Language` implementation; tools, languages and
 encoders each register from their own file.
+
+Issues and pull requests are welcome. CI runs these on Linux and Windows (formatting on Linux only):
+
+```sh
+cargo fmt --all --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+```
+
+## License
+
+[MIT](LICENSE)
