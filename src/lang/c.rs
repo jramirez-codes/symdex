@@ -1136,7 +1136,15 @@ impl<'s> Code<'s> {
             return None;
         }
         let end = self.macro_end(i + 1)?;
-        let name = end + 1;
+        let mut name = end + 1;
+        // `class API [[nodiscard]] Foo {`
+        while self.text(name) == b"[" && self.text(name + 1) == b"[" && name < end + MAX_HEAD_TOKENS {
+            name += 2;
+            while !matches!(self.text(name), b"]" | b"") && name < end + MAX_HEAD_TOKENS {
+                name += 1;
+            }
+            name += 2;
+        }
         let next = self.text(name + 1);
         let opens = next == b"{" || next == b"final" || next == b":" && self.text(name + 2) != b":";
         // `struct STAT st;` declares a variable, so a forward declaration must show itself:
@@ -1439,6 +1447,18 @@ impl<'s> Code<'s> {
         found
     }
 
+    /// `void (*hook)() = NULL;`: with nothing in the last parentheses the C++ grammar takes the
+    /// line for an expression. Without all three pairs it is a pointer of the same name. The
+    /// tokens to blank.
+    fn empty_pointer(&self, i: usize) -> Option<[usize; 4]> {
+        if !(self.scope[i].declarations && self.text(i) == b"(" && self.text(i + 1) == b"*" && self.is_word(i.checked_sub(1)?)) {
+            return None;
+        }
+        let close = self.partner[i]?;
+        let empty = self.text(close + 1) == b"(" && self.text(close + 2) == b")" && self.text(close + 3) == b"=";
+        (empty && self.is_word(close - 1)).then_some([i, close, close + 1, close + 2])
+    }
+
     /// R7: `int count_ GUARDED_BY(mu);`, a macro's call between a field's name and its end.
     fn after_field(&self, i: usize) -> Option<(usize, usize)> {
         let name = i.checked_sub(1)?;
@@ -1602,6 +1622,9 @@ fn blank_macros(src: &[u8]) -> Cow<'_, [u8]> {
             tokens(first, last);
         }
         for at in code.before_constructor(i) {
+            tokens(at, at);
+        }
+        for at in code.empty_pointer(i).into_iter().flatten() {
             tokens(at, at);
         }
         if let Some(close) = code.around_type(i) {
@@ -2269,8 +2292,9 @@ mod tests {
     #[test]
     fn a_function_pointer_after_a_macro_is_named_by_itself() {
         let src = "JEM_EXPORT\nvoid (*hook)() = NULL;\nJEM_EXPORT void (*hook2)(void) = NULL;\nAPI_X\nchar (*hook3)(int);\n";
-        // Only as C: without any macro the C++ grammar takes `void (*f)() = NULL;` for an expression.
-        assert_eq!(symbols_in("a.c", src), ["variable hook", "variable hook2", "variable hook3"]);
+        in_each(src, &["variable hook", "variable hook2", "variable hook3"]);
+        in_each("void (*hook)() = NULL;\nint (**deep)() = 0;\n", &["variable hook", "variable deep"]);
+        assert_eq!(signatures("void (*hook)() = NULL;\n"), ["void (*hook)() = NULL"]);
     }
 
     #[test]
@@ -2354,5 +2378,14 @@ mod tests {
         in_each("void g(void) {\n  TAIL return;\n}\n", &["function g"]);
         assert_eq!(symbols("int RUN_ALL() MUST_USE;\n"), ["function RUN_ALL"]);
         assert_eq!(symbols("inline ns::json LITERAL_OPERATOR(_json)(const char *s) { return 0; }\n"), ["function LITERAL_OPERATOR"]);
+    }
+
+    #[test]
+    fn a_class_with_an_attribute_after_its_export_macro_closes_no_namespace() {
+        for head in ["class API_ [[nodiscard]] Foo {", "struct API_ [[nodiscard]] [[deprecated(\"x\")]] Foo : public Base {"] {
+            let src = format!("namespace n {{\n{head}\n public:\n  void a();\n}};\nstruct After {{}};\n}}\n");
+            let found = symbols(&src);
+            assert!(found.ends_with(&["method n::Foo::a".to_string(), "struct n::After".to_string()]), "{found:?}");
+        }
     }
 }
