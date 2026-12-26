@@ -60,6 +60,18 @@ pub fn source_file_at(root: &Path, rel: &str, langs: &Languages) -> Option<Sourc
     source_file(root, &found, langs)
 }
 
+/// Whether [`walk`] would index any file under the directory `rel` (as in [`source_file_at`]; ""
+/// for `root` itself). It stops at the first one.
+pub fn has_source_under(root: &Path, rel: &str, langs: &Languages) -> bool {
+    let target = rel.split('/').filter(|part| !part.is_empty()).fold(root.to_path_buf(), |p, part| p.join(part));
+    let dir = target.clone();
+    walker(root)
+        .filter_entry(move |entry| dir.starts_with(entry.path()) || entry.path().starts_with(&dir))
+        .build()
+        .filter_map(|entry| entry.ok())
+        .any(|entry| entry.path().starts_with(&target) && source_file(root, &entry, langs).is_some())
+}
+
 /// `entry` as a file to index, if it is one.
 fn source_file(root: &Path, entry: &ignore::DirEntry, langs: &Languages) -> Option<SourceFile> {
     if !entry.file_type()?.is_file() {
@@ -122,6 +134,9 @@ mod tests {
         assert_eq!(source_file_at(root, "a/b.rs", &langs).map(|f| f.rel), Some("a/b.rs".into()));
         for path in ["ignored/x.rs", ".hidden/y.rs", "README.md", "a/missing.rs", "a/../a/b.rs", "./a/b.rs", "a//b.rs"] {
             assert!(source_file_at(root, path, &langs).is_none(), "{path}");
+        }
+        for (path, found) in [("", true), ("a", true), ("ignored", false), (".hidden", false), ("missing", false)] {
+            assert_eq!(has_source_under(root, path, &langs), found, "{path}");
         }
     }
 }

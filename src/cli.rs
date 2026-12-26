@@ -6,6 +6,8 @@
 //! symdex outline [ROOT] [--prefix P] [--format F]   print the repository outline
 //! symdex symbol NAME [--root ROOT] [--file F] [--format F]   print a symbol's source
 //! symdex savings [--verbose] [--json] [--model M] [--utc] [--reset]   the token-savings dashboard
+//! symdex setup [--no-guard] [--remove]        set up Claude Code: the MCP server and the guard hook
+//! symdex guard                                the guard hook itself (reads the call on stdin)
 //! symdex --version | --help
 //! ```
 //!
@@ -19,6 +21,7 @@ use std::process::ExitCode;
 
 use serde_json::{Map, Value};
 
+use crate::claude::{ConfigPaths, guard, setup};
 use crate::ctx::Ctx;
 use crate::index::{IndexStats, index_repo};
 use crate::lang::Languages;
@@ -35,6 +38,8 @@ usage:
   symdex outline [ROOT] [--prefix P] [--format F]   print the repository outline
   symdex symbol NAME [--root ROOT] [--file F] [--format F]   print a symbol's source
   symdex savings [--verbose] [--json] [--model M] [--utc] [--reset]   the token-savings dashboard
+  symdex setup [--no-guard] [--remove]        set up Claude Code: the MCP server and the guard hook
+  symdex guard                                the guard hook itself (reads the call on stdin)
   symdex --version | --help
 
 ROOT defaults to the git work tree you are in (else the current directory).
@@ -52,6 +57,8 @@ pub enum Command {
     Outline { root: Option<PathBuf>, db: Option<PathBuf>, prefix: Option<String>, format: String },
     Symbol { root: Option<PathBuf>, db: Option<PathBuf>, name: String, file: Option<String>, format: String },
     Savings(dashboard::Options),
+    Setup(setup::Options),
+    Guard,
 }
 
 /// The flags and positionals after the command name.
@@ -67,6 +74,8 @@ struct Rest {
     verbose: bool,
     utc: bool,
     reset: bool,
+    no_guard: bool,
+    remove: bool,
     positionals: Vec<String>,
 }
 
@@ -92,6 +101,8 @@ impl Rest {
                 "--verbose" => Some(&mut rest.verbose),
                 "--utc" => Some(&mut rest.utc),
                 "--reset" => Some(&mut rest.reset),
+                "--no-guard" => Some(&mut rest.no_guard),
+                "--remove" => Some(&mut rest.remove),
                 _ => None,
             };
             if let Some(switch) = switch {
@@ -150,6 +161,11 @@ pub fn parse(args: &[String]) -> std::result::Result<Command, String> {
             let rest = Rest::read(command, args, &["--verbose", "--json", "--model", "--utc", "--reset"], 0)?;
             Ok(Command::Savings(dashboard::Options { verbose: rest.verbose, json: rest.json, model: rest.model, utc: rest.utc, reset: rest.reset }))
         }
+        "setup" => {
+            let rest = Rest::read(command, args, &["--no-guard", "--remove"], 0)?;
+            Ok(Command::Setup(setup::Options { no_guard: rest.no_guard, remove: rest.remove }))
+        }
+        "guard" => Rest::read(command, args, &[], 0).map(|_| Command::Guard),
         _ => Err(format!("unknown command {command}")),
     }
 }
@@ -216,6 +232,11 @@ pub fn execute(cmd: Command, out: &mut dyn Write, err: &mut dyn Write) -> crate:
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
             dashboard::run(&opts, savings::log::ledger_dir().as_deref(), now, out)?;
         }
+        Command::Setup(opts) => {
+            let config = ConfigPaths::from_env().ok_or_else(|| Error::NotFound("the home directory".into()))?;
+            setup::run(&opts, &config, &std::env::current_exe()?, out)?;
+        }
+        Command::Guard => guard::run(&mut std::io::stdin().lock(), out)?,
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -369,6 +390,13 @@ mod tests {
     }
 
     #[test]
+    fn setup_and_guard() {
+        assert_eq!(parsed("setup"), Ok(Command::Setup(setup::Options::default())));
+        assert_eq!(parsed("setup --no-guard --remove"), Ok(Command::Setup(setup::Options { no_guard: true, remove: true })));
+        assert_eq!(parsed("guard"), Ok(Command::Guard));
+    }
+
+    #[test]
     fn usage_errors() {
         assert_eq!(parsed("symbol"), Err("symbol needs a NAME".into()));
         assert_eq!(parsed("symbol --root repo"), Err("symbol needs a NAME".into()));
@@ -397,6 +425,8 @@ mod tests {
             ("symbol x --json", "--json"),
             ("savings --db i.db", "--db"),
             ("savings --format json", "--format"),
+            ("setup extra", "extra"),
+            ("guard --remove", "--remove"),
             ("outline --verbose", "--verbose"),
             ("symbol x --model m", "--model"),
         ] {

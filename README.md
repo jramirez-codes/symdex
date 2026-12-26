@@ -10,6 +10,7 @@ symdex serve [--root ROOT]          # serve MCP on stdin/stdout, indexing on the
 symdex outline [ROOT] [--prefix P]  # the files and their top-level symbols (NCX1; --format json for JSON)
 symdex symbol NAME [--root ROOT] [--file F]   # one symbol's source
 symdex savings [--verbose] [--json] [--model M] [--utc] [--reset]   # tokens saved
+symdex setup [--no-guard] [--remove]   # set up Claude Code (below)
 ```
 
 ROOT defaults to the git work tree you are in (else the current directory). The index lives in
@@ -22,7 +23,42 @@ or `symdex index` picks it up). A corrupt index, or one of an older format, is r
 `serve` started outside any git repository without `--root` indexes nothing and answers every
 tool call with an error saying so. `file` arguments may be repository-relative or absolute.
 
-To use it from Claude Code, add it as an MCP server run in the repository:
+## Set up Claude Code
+
+With [Rust](https://rustup.rs) 1.88 or later and Claude Code installed:
+
+```sh
+git clone https://github.com/jramirez-codes/symdex
+cd symdex
+cargo install --locked --path .
+symdex setup
+```
+
+Then restart any open Claude Code session. `symdex setup` does two things, for every project you
+open as this user on this machine:
+
+- registers the MCP server at user scope (`claude mcp add --scope user symdex -- … serve`);
+- adds a `PreToolUse` hook, `symdex guard`, to `~/.claude/settings.json` (the previous file is kept
+  beside it as `settings.json.before-symdex`).
+
+Running it again is safe. `symdex setup --no-guard` leaves the hook out, and
+`symdex setup --remove` undoes both. `CLAUDE_CONFIG_DIR` is respected.
+
+**The guard.** Claude tends to read code with `cat` and `grep` even when symdex is there. The
+guard refuses `cat`, `sed`, `grep`, `rg`, `head` and the like on source files, and `Read` of a
+whole source file, and tells Claude which symdex tool to use instead. These still pass:
+
+- `Read` with `offset` and `limit` (the lines around an edit), `sed -i`, `git grep`, and readers
+  fed by a pipe (`cargo test | tail`);
+- files symdex doesn't index: other languages, Markdown and configuration, ignored or hidden
+  files, and anything outside the project's repository;
+- everything, in a project that isn't a git repository or where the symdex server isn't
+  configured or is disabled.
+
+It is a nudge, not a security boundary. To turn it off for a session, start Claude Code with
+`SYMDEX_GUARD=off`.
+
+**By hand**, or for another MCP client, run the server in the repository:
 
 ```json
 { "mcpServers": { "symdex": { "command": "symdex", "args": ["serve"] } } }

@@ -16,11 +16,13 @@
 //!   wire/     ToolResult (typed tables + text blocks) and the encoders that render it
 //!   mcp/      the stdio JSON-RPC MCP server: dispatch → tool → encoder → savings hook
 //!   savings/  Tokenizer and Ledger: what each response costs and saves
-//!   cli.rs    index | serve | outline | symbol | savings
+//!   claude/   Claude Code integration: `setup`, and the `guard` hook it installs
+//!   cli.rs    index | serve | outline | symbol | savings | setup | guard
 //!   ctx.rs    Ctx: everything a tool call needs, passed explicitly (no global state)
 //!   error.rs  the library's Error
 //! ```
 
+pub mod claude;
 pub mod cli;
 pub mod ctx;
 pub mod edit;
