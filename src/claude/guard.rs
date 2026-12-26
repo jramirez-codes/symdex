@@ -241,6 +241,10 @@ mod tests {
                 ("repo/gen/g.rs", ""),
                 ("repo/docs/d.md", ""),
                 ("repo/app/Main.kt", ""),
+                ("repo/src/m.c", "int m;\n"),
+                ("repo/src/m.h", "extern int m;\n"),
+                ("repo/src/n.cpp", "int n;\n"),
+                ("repo/src/o.c++", "int o;\n"),
                 ("other/src/b.rs", ""),
             ] {
                 let path = dir.path().join(path);
@@ -322,6 +326,28 @@ mod tests {
             "ls src",
         ] {
             assert!(!f.bash(command), "{command}");
+        }
+    }
+
+    #[test]
+    fn shell_reads_of_c_and_cpp_are_refused() {
+        let f = Fixture::new();
+        for command in [
+            "cat src/m.h",
+            "sed -n '1,20p' src/n.cpp",
+            "cat src/*.h",
+            "cat src/*.c++",
+            "grep -r --include=*.c++ x .",
+            "grep -r --include=*.h++ x .",
+            "grep -r --include=*.{c,h} x .",
+            "rg -t c foo",
+            "rg -tcpp foo",
+            "rg --type=cpp foo",
+            "rg --type c foo",
+            "ag --cpp foo",
+            "ag --cc foo",
+        ] {
+            assert!(f.bash(command), "{command}");
         }
     }
 

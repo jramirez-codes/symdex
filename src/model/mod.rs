@@ -155,6 +155,9 @@ pub enum EdgeKind {
     /// Only on a raw reference, never an edge: an import (see [`Import`]), which the resolver
     /// uses to resolve the other references in its file.
     Imports,
+    /// Only on a raw reference, never an edge: what a definition is besides its kind (see
+    /// [`Marks`]).
+    Marks,
 }
 
 impl EdgeKind {
@@ -164,11 +167,18 @@ impl EdgeKind {
             EdgeKind::References => "references",
             EdgeKind::Implements => "implements",
             EdgeKind::Imports => "imports",
+            EdgeKind::Marks => "marks",
         }
     }
 
     pub fn parse(s: &str) -> Option<EdgeKind> {
-        [EdgeKind::Calls, EdgeKind::References, EdgeKind::Implements, EdgeKind::Imports].into_iter().find(|k| k.as_str() == s)
+        [EdgeKind::Calls, EdgeKind::References, EdgeKind::Implements, EdgeKind::Imports, EdgeKind::Marks].into_iter().find(|k| k.as_str() == s)
+    }
+
+    /// Whether a raw reference of this kind names a symbol and so resolves to edges, unlike the
+    /// two that only carry facts for the resolver.
+    pub fn is_reference(self) -> bool {
+        !matches!(self, EdgeKind::Imports | EdgeKind::Marks)
     }
 
     /// The kind a tags-query capture names: `"reference.call"` → `Calls`,
@@ -297,6 +307,49 @@ pub struct FileIndex {
     pub file: Option<FileRecord>,
     pub nodes: Vec<Node>,
     pub refs: Vec<RawRef>,
+}
+
+/// What a C or C++ definition is besides its kind (every other language leaves it empty).
+///
+/// Stored as a [`RawRef`] of kind [`EdgeKind::Marks`] beside the file's references, like an
+/// [`Import`], so the resolver and the store get it back with the rest.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Marks {
+    /// It only declares: a prototype, a forward-declared type, an `extern` variable. References
+    /// mean the definition instead when the index has it.
+    pub declaration: bool,
+    /// Only its own file (and files that include it) can name it: a `static` function or
+    /// variable at file or namespace scope, or anything in an anonymous namespace.
+    pub internal: bool,
+    /// A constructor. It shares its class's name, and `Foo` means the class.
+    pub constructor: bool,
+}
+
+impl Marks {
+    /// The raw reference that stores these marks of `node`; none when nothing is marked.
+    pub fn to_raw_ref(self, node: &Node) -> Option<RawRef> {
+        let set: Vec<&str> = [(self.declaration, "declaration"), (self.internal, "internal"), (self.constructor, "constructor")]
+            .into_iter()
+            .filter_map(|(on, word)| on.then_some(word))
+            .collect();
+        (!set.is_empty()).then(|| RawRef {
+            kind: EdgeKind::Marks,
+            from: node.id.clone(),
+            name: node.name.clone(),
+            qualifier: Some(set.join(" ")),
+            file: node.file.clone(),
+            line: node.span.start_line,
+        })
+    }
+
+    /// The marks a raw reference stores (of the node its `from` names), if it stores any.
+    pub fn from_raw_ref(r: &RawRef) -> Option<Marks> {
+        if r.kind != EdgeKind::Marks {
+            return None;
+        }
+        let has = |word: &str| r.qualifier.as_deref().unwrap_or_default().split(' ').any(|w| w == word);
+        Some(Marks { declaration: has("declaration"), internal: has("internal"), constructor: has("constructor") })
+    }
 }
 
 /// The fields of a node the resolver needs, for the whole index at once.

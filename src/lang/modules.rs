@@ -82,6 +82,16 @@ impl FileSet {
         list.iter().filter(|f| exts.iter().any(|ext| matches_suffix(f, &format!("{path}.{ext}")))).cloned().collect()
     }
 
+    /// The files whose path is `path`, extension and all, or ends with `/` and `path`:
+    /// `ending_with("net/sock.h")` finds `include/net/sock.h`, not `subnet/sock.h`. Sorted.
+    pub fn ending_with(&self, path: &str) -> Vec<String> {
+        let path = path.trim_matches('/');
+        let Some(list) = self.by_stem.get(stem(path)) else {
+            return Vec::new();
+        };
+        list.iter().filter(|f| matches_suffix(f, path)).cloned().collect()
+    }
+
     /// The files directly in directory `dir` (`""` for the root) with one of `exts`, sorted.
     pub fn in_dir(&self, dir: &str, exts: &[&str]) -> Vec<String> {
         let Some(list) = self.by_dir.get(dir.trim_matches('/')) else {
@@ -176,6 +186,15 @@ mod tests {
         assert_eq!(s.with_suffix("a", &["ts", "js"]), ["a.ts"]);
         assert!(s.with_suffix("a", &["js"]).is_empty());
         assert!(s.with_suffix("nope", &["py"]).is_empty());
+    }
+
+    #[test]
+    fn whole_file_names_match_by_their_trailing_components() {
+        let set = FileSet::new(["include/net/sock.h", "subnet/sock.h", "gen/y.tab.h", "sock.h"]);
+        assert_eq!(set.ending_with("net/sock.h"), ["include/net/sock.h"]);
+        assert_eq!(set.ending_with("sock.h"), ["include/net/sock.h", "sock.h", "subnet/sock.h"]);
+        assert_eq!(set.ending_with("y.tab.h"), ["gen/y.tab.h"]);
+        assert!(set.ending_with("tab.h").is_empty());
     }
 
     #[test]

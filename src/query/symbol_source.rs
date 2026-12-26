@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::model::{Node, Span};
-use crate::query::{Budget, Page, Paged, read_fresh, read_indexed};
+use crate::query::{Budget, MAX_EDGES, Page, Paged, drop_stand_ins, read_fresh, read_indexed};
 use crate::savings::Tokenizer;
 use crate::store::Store;
 use crate::{Error, Result};
@@ -139,7 +139,7 @@ pub fn symbol_sources(store: &dyn Store, tokenizer: &dyn Tokenizer, ids: &[Strin
     Ok(Paged { items, next_cursor, truncated })
 }
 
-/// The nodes `selector` matches; never empty.
+/// The nodes `selector` matches, without stand-ins ([`drop_stand_ins`]); never empty.
 fn candidates(store: &dyn Store, selector: &SymbolSelector) -> Result<Vec<Node>> {
     if let Some(id) = &selector.id {
         let node = store.node(id)?.ok_or_else(|| Error::NotFound(format!("no symbol with id {id}")))?;
@@ -148,7 +148,7 @@ fn candidates(store: &dyn Store, selector: &SymbolSelector) -> Result<Vec<Node>>
     let Some(name) = &selector.name else {
         return Err(Error::InvalidArgs("give id or name".into()));
     };
-    let nodes = store.nodes_named(name, selector.file.as_deref(), MAX_CANDIDATES)?;
+    let nodes = store.nodes_named(name, selector.file.as_deref(), MAX_EDGES)?;
     if nodes.is_empty() {
         // A file asked for by name that isn't indexed but is on disk was created since.
         if let Some(file) = &selector.file
@@ -160,6 +160,8 @@ fn candidates(store: &dyn Store, selector: &SymbolSelector) -> Result<Vec<Node>>
         let place = selector.file.as_ref().map(|f| format!(" in {f}")).unwrap_or_default();
         return Err(Error::NotFound(format!("no symbol named {name}{place}")));
     }
+    let mut nodes = drop_stand_ins(store, name, nodes)?;
+    nodes.truncate(MAX_CANDIDATES);
     Ok(nodes)
 }
 
@@ -196,7 +198,7 @@ fn cut(tokenizer: &dyn Tokenizer, source: &str, left: usize) -> String {
 mod tests {
     use super::*;
     use crate::Error;
-    use crate::model::{FileIndex, FileRecord, NodeKind, node_id};
+    use crate::model::{FileIndex, FileRecord, Marks, NodeKind, node_id};
     use crate::query::test_support::{file_index, node, write_files};
     use crate::savings::tokenizer::CharsDiv4;
     use crate::store::SnapshotStore;
@@ -424,5 +426,42 @@ pub fn free() -> u32 { 2 }
         store.apply(&[FileIndex { file: Some(record), nodes: vec![node], refs: vec![] }], &[]).unwrap();
         let found = run(&store, &by_name("after", None), Page::default()).unwrap();
         assert_eq!(found.items[0].source, "fn after() {}");
+    }
+
+    #[test]
+    fn by_name_returns_definitions_not_prototypes() {
+        let header = format!("{}void two(int);\n", "void run();\n".repeat(MAX_CANDIDATES + 1));
+        let source = "void run() {}\nvoid two(int a) {}\nvoid two(char b) {}\n";
+        let dir = tempfile::tempdir().unwrap();
+        write_files(dir.path(), &[("a.h", &header), ("z.c", source)]);
+
+        // The prototypes are all in the header, whose ids sort before the source's.
+        let mut declared = Vec::new();
+        let mut at = 0;
+        for (i, line) in header.lines().enumerate() {
+            let (qual, n) = if i <= MAX_CANDIDATES { ("run", i) } else { ("two", 0) };
+            let mut proto = node("a.h", line, NodeKind::Function, qual, n, "void", ";", None);
+            let number = i as u32 + 1;
+            proto.span = Span { start_line: number, end_line: number, start_byte: at, end_byte: at + line.len() as u32 };
+            at += line.len() as u32 + 1;
+            declared.push(proto);
+        }
+        let marks = Marks { declaration: true, ..Marks::default() };
+        let refs = declared.iter().filter_map(|n| marks.to_raw_ref(n)).collect();
+        let defined = vec![
+            node("z.c", source, NodeKind::Function, "run", 0, "void run()", "}", None),
+            node("z.c", source, NodeKind::Function, "two", 0, "void two(int a)", "}", None),
+            node("z.c", source, NodeKind::Function, "two", 1, "void two(char b)", "}", None),
+        ];
+        let mut store = SnapshotStore::open_in_memory(dir.path()).unwrap();
+        let header_index = FileIndex { refs, ..file_index("a.h", &header, declared) };
+        store.apply(&[header_index, file_index("z.c", source, defined)], &[]).unwrap();
+
+        let ids = |name: &str| -> Vec<String> {
+            let found = run(&store, &by_name(name, None), Page::default()).unwrap();
+            found.items.into_iter().map(|s| s.node.id).collect()
+        };
+        assert_eq!(ids("run"), ["z.c::run"]);
+        assert_eq!(ids("two"), ["z.c::two", "z.c::two#2"]);
     }
 }

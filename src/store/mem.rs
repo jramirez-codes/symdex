@@ -8,7 +8,7 @@ use std::sync::{Arc, OnceLock};
 
 use crate::index::resolve::{self, Changes, RESOLVER_VERSION};
 use crate::lang::Languages;
-use crate::model::{Edge, EdgeKind, FileIndex, FileRecord, Node};
+use crate::model::{Edge, EdgeKind, FileIndex, FileRecord, Marks, Node};
 use crate::store::format::Snapshot;
 use crate::store::{NodeEntry, StoreCounts};
 
@@ -30,6 +30,8 @@ pub struct MemIndex {
     out_edges: Positions,
     /// Edge `to` to positions in `snap.edges`, highest confidence first.
     in_edges: Positions,
+    /// Node id to its marks, for the few nodes that have any.
+    marks: HashMap<Arc<str>, Marks>,
     /// The lowercased name and qualified name of each node, in the order of `snap.nodes`;
     /// filled by the first [`MemIndex::scan_nodes`].
     lower: OnceLock<Vec<(Box<str>, Box<str>)>>,
@@ -80,7 +82,8 @@ impl MemIndex {
                 b.confidence.total_cmp(&a.confidence).then_with(|| (&a.from, &a.to).cmp(&(&b.from, &b.to)))
             });
         }
-        MemIndex { snap, by_path, by_id, by_name, by_qual, by_file, out_edges, in_edges, lower: OnceLock::new() }
+        let marks = snap.refs.iter().filter_map(|r| Some((key_of(&by_id, &r.from)?, Marks::from_raw_ref(r)?))).collect();
+        MemIndex { snap, by_path, by_id, by_name, by_qual, by_file, out_edges, in_edges, marks, lower: OnceLock::new() }
     }
 
     pub fn snapshot(&self) -> &Snapshot {
@@ -131,6 +134,10 @@ impl MemIndex {
         self.by_id.get(id).map(|&i| self.snap.nodes[i].clone())
     }
 
+    pub fn marks(&self, id: &str) -> Marks {
+        self.marks.get(id).copied().unwrap_or_default()
+    }
+
     pub fn nodes_named(&self, name: &str, file: Option<&str>, limit: usize) -> Vec<Node> {
         let mut found: Vec<&Node> = [&self.by_name, &self.by_qual]
             .into_iter()
@@ -139,6 +146,21 @@ impl MemIndex {
             .map(|&i| &self.snap.nodes[i])
             .filter(|n| file.is_none_or(|f| n.file == f))
             .collect();
+        // C and C++ qualified names start at the outermost namespace, which code mostly leaves out.
+        if found.is_empty()
+            && let Some((_, last)) = name.rsplit_once("::")
+        {
+            let is_c = |file: &str| self.by_path.get(file).is_some_and(|&i| matches!(self.snap.files[i].lang.as_str(), "c" | "cpp"));
+            let suffix = format!("::{}", name.trim_start_matches("::"));
+            found.extend(
+                self.by_name
+                    .get(last)
+                    .into_iter()
+                    .flatten()
+                    .map(|&i| &self.snap.nodes[i])
+                    .filter(|n| n.qual_name.ends_with(&suffix) && file.is_none_or(|f| n.file == f) && is_c(&n.file)),
+            );
+        }
         found.sort_by(|a, b| a.id.cmp(&b.id));
         // A node whose name and qualified name are both `name` is in both lists.
         found.dedup_by(|a, b| a.id == b.id);
@@ -212,6 +234,7 @@ pub fn apply_to(snap: &mut Snapshot, upserts: &[FileIndex], removals: &[String])
 /// modules changed, or another resolver version made them) and marked current.
 pub fn apply_and_resolve_to(snap: &mut Snapshot, root: &Path, upserts: &[FileIndex], removals: &[String], langs: &Languages) {
     let mut changes = changes_of(snap, upserts, removals);
+    changes.full |= resolve::visibility_changed(&snap.refs, upserts, &changes.files, langs);
     apply_to(snap, upserts, removals);
     changes.go_modules = go_modules_of(snap, root);
     if changes.go_modules != snap.go_modules {

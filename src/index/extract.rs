@@ -10,16 +10,17 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 
 use tree_sitter::StreamingIterator;
 
-use crate::lang::Language;
-use crate::model::{EdgeKind, FileIndex, FileRecord, Node, NodeKind, RawRef, Span, node_id};
+use crate::lang::common::cap_signature;
+use crate::lang::{Declared, Language};
+use crate::model::{EdgeKind, FileIndex, FileRecord, Marks, Node, NodeKind, RawRef, Span, node_id};
 use crate::savings::Tokenizer;
 use crate::savings::tokenizer::Cl100k;
 use crate::{Error, Result};
 
 /// Bump when extraction changes (this file, the shared hooks in `lang/common.rs`, a language's
-/// `signature`, `doc` or `imports` hook): every file is then extracted again, even unchanged
+/// `signature`, `doc`, `imports`, `prepare`, `definitions` or `reference` hook): every file is then extracted again, even unchanged
 /// ones.
-pub const EXTRACTOR_VERSION: u32 = 3;
+pub const EXTRACTOR_VERSION: u32 = 4;
 
 /// What extracts a file of `lang`: [`EXTRACTOR_VERSION`] and the language's tags query, hashed.
 /// Stored with each file, so a file is extracted again when its language's query changes.
@@ -78,7 +79,7 @@ thread_local! {
     static PARSER: RefCell<tree_sitter::Parser> = RefCell::new(tree_sitter::Parser::new());
 }
 
-/// Parse `src`, the contents of `rel`, with `lang`'s grammar.
+/// Parse `src`, the (prepared) contents of `rel`, with `lang`'s grammar.
 fn parse(rel: &str, src: &[u8], lang: &dyn Language) -> Result<tree_sitter::Tree> {
     PARSER.with_borrow_mut(|parser| {
         parser.set_language(&lang.grammar()).map_err(|e| Error::Query { lang: lang.id(), msg: e.to_string() })?;
@@ -119,6 +120,9 @@ struct Definition {
     doc: Option<String>,
     /// The type it is declared on, when not nested inside it (see `Language::receiver`).
     receiver: Option<String>,
+    marks: Marks,
+    /// Whether the definitions inside it are named under it.
+    is_scope: bool,
 }
 
 /// A reference capture, before it is attributed to the definition around it.
@@ -135,11 +139,14 @@ struct Reference {
 /// [`extract`] with `lang`'s tags query already compiled, for runs over many files.
 pub fn extract_with_query(rel: &str, src: &[u8], lang: &dyn Language, query: &tree_sitter::Query) -> Result<FileIndex> {
     let file = file_record(rel, src, lang);
-    let tree = parse(rel, src, lang)?;
+    let prepared = lang.prepare(src);
+    let tree = parse(rel, &prepared, lang)?;
 
-    let (definitions, references) = captures(&tree, src, lang, query);
+    let (definitions, references) = captures(&tree, src, &prepared, lang, query);
+    let marks: Vec<Marks> = definitions.0.iter().map(|(_, d)| d.marks).collect();
     let (nodes, ranges) = nest(rel, definitions.0, lang.scope_separator());
     let mut refs = attribute(rel, references, &definitions.1, &nodes, &ranges);
+    refs.extend(marks.iter().zip(&nodes).filter_map(|(marks, node)| marks.to_raw_ref(node)));
     refs.extend(lang.imports(tree.root_node(), src).iter().map(|import| import.to_raw_ref(rel)));
     refs.sort_by_key(|r| r.line);
     Ok(FileIndex { file: Some(file), nodes, refs })
@@ -148,10 +155,46 @@ pub fn extract_with_query(rel: &str, src: &[u8], lang: &dyn Language, query: &tr
 /// The definitions, in source order (outer before inner), with the byte ranges of their names.
 type Definitions = (Vec<(Range<usize>, Definition)>, HashSet<Range<usize>>);
 
-/// Run `query` over `tree` and sort what it captures into definitions and references.
-fn captures(tree: &tree_sitter::Tree, src: &[u8], lang: &dyn Language, query: &tree_sitter::Query) -> (Definitions, Vec<Reference>) {
+/// The bytes of definition node `node`, in a file parsed from `prepared`.
+///
+/// What was blanked out right before it on its line is part of it (`EXPORT int f(void)`), or its
+/// source would start in the middle. The C grammars end a `#define` after its newline, which is
+/// not: a replacement for it would join the next line.
+fn definition_range(node: tree_sitter::Node<'_>, src: &[u8], prepared: &[u8]) -> Range<usize> {
+    let mut range = node.byte_range();
+    for at in (0..range.start).rev() {
+        if !matches!(prepared[at], b' ' | b'\t') {
+            break;
+        }
+        if src[at] != prepared[at] {
+            range.start = at;
+        }
+    }
+    if node.kind().starts_with("preproc_") && src[range.clone()].ends_with(b"\n") {
+        range.end -= 1;
+        if src[range.clone()].ends_with(b"\r") {
+            range.end -= 1;
+        }
+    }
+    range
+}
+
+/// The signature of `node`, whose definition is `range`: the hook's, after whatever of the
+/// definition comes before the node.
+fn whole_signature(range: &Range<usize>, node: tree_sitter::Node<'_>, src: &[u8], lang: &dyn Language) -> String {
+    let signature = lang.signature(node, src);
+    if range.start == node.start_byte() {
+        return signature;
+    }
+    let before = String::from_utf8_lossy(&src[range.start..node.start_byte()]).into_owned();
+    let mut whole = format!("{before}{signature}").split_whitespace().collect::<Vec<_>>().join(" ");
+    cap_signature(&mut whole);
+    whole
+}
+
+/// Run `query` over `tree`, parsed from `prepared`, and sort what it captures into definitions and references.
+fn captures(tree: &tree_sitter::Tree, src: &[u8], prepared: &[u8], lang: &dyn Language, query: &tree_sitter::Query) -> (Definitions, Vec<Reference>) {
     let names = query.capture_names();
-    let text = |node: tree_sitter::Node<'_>| String::from_utf8_lossy(&src[node.byte_range()]).into_owned();
     let mut definitions = Vec::new();
     let mut name_ranges = HashSet::new();
     let mut seen = HashSet::new();
@@ -176,30 +219,36 @@ fn captures(tree: &tree_sitter::Tree, src: &[u8], lang: &dyn Language, query: &t
             if !seen.insert((node.byte_range(), kind)) {
                 continue;
             }
-            let full = text(name);
-            name_ranges.insert(name.byte_range());
-            let definition = Definition {
-                kind,
-                name: definition_name(&full),
-                name_bytes: name.byte_range(),
-                span: Span {
-                    start_line: node.start_position().row as u32 + 1,
-                    end_line: node.end_position().row as u32 + 1,
-                    start_byte: node.start_byte() as u32,
-                    end_byte: node.end_byte() as u32,
-                },
-                signature: lang.signature(node, src),
-                doc: lang.doc(node, src),
-                receiver: lang.receiver(node, src),
-            };
-            definitions.push((node.byte_range(), definition));
-        } else if let Some(kind) = EdgeKind::from_capture(tag) {
+            for Declared { kind, name, name_bytes, node, receiver, marks, is_scope } in lang.definitions(node, name, kind, src) {
+                name_ranges.insert(name_bytes.clone());
+                let range = definition_range(node, src, prepared);
+                let definition = Definition {
+                    kind,
+                    name,
+                    name_bytes,
+                    span: Span {
+                        start_line: node.start_position().row as u32 + 1,
+                        end_line: node.end_position().row as u32 + 1 - u32::from(range.end < node.end_byte()),
+                        start_byte: range.start as u32,
+                        end_byte: range.end as u32,
+                    },
+                    signature: whole_signature(&range, node, src, lang),
+                    doc: lang.doc(node, src),
+                    receiver,
+                    marks,
+                    is_scope,
+                };
+                definitions.push((range, definition));
+            }
+        } else if let Some(kind) = EdgeKind::from_capture(tag)
+            && let Some(named) = lang.reference(name, qualifier, src)
+        {
             references.push(Reference {
                 kind,
-                name: text(name),
-                qualifier: qualifier.map(text),
+                name: named.name,
+                qualifier: named.qualifier,
                 bytes: node.byte_range(),
-                name_bytes: name.byte_range(),
+                name_bytes: named.name_bytes,
                 line: name.start_position().row as u32 + 1,
             });
         }
@@ -224,26 +273,31 @@ fn nest(rel: &str, definitions: Vec<(Range<usize>, Definition)>, separator: &str
     for (range, d) in definitions {
         while let Some(&top) = stack.last() {
             let outer = &ranges[top];
-            if outer.start <= range.start && range.end <= outer.end && *outer != range {
+            // What is no scope itself leaves the one it shares its bytes with open:
+            // `typedef struct { … } Name, *NamePtr;`.
+            if outer.start <= range.start && range.end <= outer.end && (*outer != range || !d.is_scope) {
                 break;
             }
             stack.pop();
         }
-        let parent = stack.last().map(|&i| &nodes[i]);
+        let parent = stack.iter().rev().find(|&&i| ranges[i] != range).map(|&i| &nodes[i]);
         let qual_name = match (parent, &d.receiver) {
-            (Some(p), _) => format!("{}{separator}{}", p.qual_name, d.name),
+            (Some(p), Some(receiver)) => format!("{}{separator}{receiver}{separator}{}", p.qual_name, d.name),
+            (Some(p), None) => format!("{}{separator}{}", p.qual_name, d.name),
             (None, Some(receiver)) => format!("{receiver}{separator}{}", d.name),
             (None, None) => d.name.clone(),
         };
         let kind = match parent {
             Some(p) if d.kind == NodeKind::Function && p.kind.is_container() && p.kind != NodeKind::Module => NodeKind::Method,
-            None if d.kind == NodeKind::Function && d.receiver.is_some() => NodeKind::Method,
+            _ if d.kind == NodeKind::Function && d.receiver.is_some() => NodeKind::Method,
             _ => d.kind,
         };
         let n = seen.entry(qual_name.clone()).or_insert(0);
         let id = node_id(rel, &qual_name, *n);
         *n += 1;
-        stack.push(nodes.len());
+        if d.is_scope {
+            stack.push(nodes.len());
+        }
         ranges.push(range);
         nodes.push(Node { id, kind, name: d.name, qual_name, file: rel.to_string(), span: d.span, signature: d.signature, doc: d.doc });
     }

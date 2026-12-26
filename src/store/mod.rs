@@ -23,7 +23,7 @@ pub use snapshot::SnapshotStore;
 
 use crate::Result;
 use crate::lang::Languages;
-use crate::model::{Edge, EdgeKind, FileIndex, FileRecord, Node};
+use crate::model::{Edge, EdgeKind, FileIndex, FileRecord, Marks, Node};
 
 /// The directory under a repository's root the index goes in by default.
 pub const DEFAULT_DIR: &str = ".symdex";
@@ -102,8 +102,14 @@ pub trait Store: Send {
 
     fn node(&self, id: &str) -> Result<Option<Node>>;
 
+    /// What node `id` is besides its kind (see [`Marks`]); nothing for an unknown id.
+    fn marks(&self, _id: &str) -> Result<Marks> {
+        Ok(Marks::default())
+    }
+
     /// Nodes whose name or qualified name is exactly `name`, only in `file` if given, at most
-    /// `limit`, sorted by id.
+    /// `limit`, sorted by id. If there are none, the C and C++ nodes whose qualified name ends in
+    /// `::` and `name`, a path that leaves out an outer namespace.
     fn nodes_named(&self, name: &str, file: Option<&str>, limit: usize) -> Result<Vec<Node>>;
 
     /// Call `visit` with every node, in no particular order, without copying any.

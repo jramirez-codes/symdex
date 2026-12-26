@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 
 use crate::Result;
 use crate::lang::Languages;
-use crate::model::{Edge, EdgeKind, FileIndex, FileRecord, Node};
+use crate::model::{Edge, EdgeKind, FileIndex, FileRecord, Marks, Node};
 use crate::store::format::{self, FileId, Snapshot};
 use crate::store::mem::{self, MemIndex};
 use crate::store::{DEFAULT_DIR, NodeEntry, Store, StoreCounts};
@@ -246,6 +246,10 @@ impl Store for SnapshotStore {
 
     fn node(&self, id: &str) -> Result<Option<Node>> {
         self.read(|m| m.node(id))
+    }
+
+    fn marks(&self, id: &str) -> Result<Marks> {
+        self.read(|m| m.marks(id))
     }
 
     fn nodes_named(&self, name: &str, file: Option<&str>, limit: usize) -> Result<Vec<Node>> {

@@ -1,0 +1,1356 @@
+//! C and C++: one type, [`CFamily`], over two grammars.
+//!
+//! What the [`imports`](Language::imports) hook makes of a file's lines, for the resolver
+//! (`index::resolve::c`) to read:
+//!
+//! | Line | `local` | `module` | `symbol` |
+//! | --- | --- | --- | --- |
+//! | `#include "a/b.h"` | `*` | `"a/b.h"`, quotes kept | |
+//! | `#include <a/b.h>` | `*` | `<a/b.h>`, brackets kept | |
+//! | `using namespace a::b;` | `*` | `a::b` | |
+//! | `using a::b::f;` | `f` | `a::b` | `f` |
+//! | `namespace fs = a::b;` | `fs` | `a::b` | |
+//!
+//! The quotes and brackets are what tell a file from a namespace:
+//! [`module_files`](Language::module_files) gives files only for the first two.
+
+use std::borrow::Cow;
+use std::ops::Range;
+
+use tree_sitter::Node;
+
+use super::common::{cap_signature, line, named_children, node_text, strip_comment_markers};
+use super::modules::{join, parent};
+use super::{Declared, FileSet, Language, Named};
+use crate::model::{Import, Marks, NodeKind};
+
+/// One of the two languages.
+pub struct CFamily {
+    id: &'static str,
+    extensions: &'static [&'static str],
+    grammar: fn() -> tree_sitter::Language,
+    tags_query: &'static str,
+}
+
+/// C.
+pub const C: CFamily = CFamily { id: "c", extensions: &["c"], grammar: || tree_sitter_c::LANGUAGE.into(), tags_query: include_str!("queries/c.scm") };
+
+/// C++, and `.h` headers: which of the two a header is can't be told from its extension, and this
+/// grammar reads most C headers.
+pub const CPP: CFamily = CFamily {
+    id: "cpp",
+    extensions: &["cc", "cpp", "cxx", "c++", "hh", "hpp", "hxx", "h++", "h", "ipp", "tpp", "inl"],
+    grammar: || tree_sitter_cpp::LANGUAGE.into(),
+    tags_query: include_str!("queries/cpp.scm"),
+};
+
+/// This file's languages, for the registry.
+pub fn languages() -> Vec<Box<dyn Language>> {
+    vec![Box::new(C), Box::new(CPP)]
+}
+
+impl Language for CFamily {
+    fn id(&self) -> &'static str {
+        self.id
+    }
+
+    fn extensions(&self) -> &'static [&'static str] {
+        self.extensions
+    }
+
+    fn grammar(&self) -> tree_sitter::Language {
+        (self.grammar)()
+    }
+
+    fn tags_query(&self) -> &'static str {
+        self.tags_query
+    }
+
+    fn prepare<'s>(&self, src: &'s [u8]) -> Cow<'s, [u8]> {
+        blank_macros(src)
+    }
+
+    fn definitions<'t>(&self, def: Node<'t>, name: Node<'t>, kind: NodeKind, src: &[u8]) -> Vec<Declared<'t>> {
+        match def.kind() {
+            "preproc_def" | "preproc_function_def" => {
+                if in_function(def) || is_include_guard(def, src) {
+                    return Vec::new();
+                }
+                vec![declared(NodeKind::Macro, node_text(name, src), name.byte_range(), def)]
+            }
+            "function_definition" | "declaration" | "field_declaration" => declarators(def, src),
+            "type_definition" => typedef(def, src),
+            "struct_specifier" | "union_specifier" | "enum_specifier" | "class_specifier" => tag(def, name, kind, src),
+            _ => named(def, name, kind, src),
+        }
+    }
+
+    fn reference(&self, name: Node<'_>, _qualifier: Option<Node<'_>>, src: &[u8]) -> Option<Named> {
+        let mut node = name;
+        let mut object = None;
+        loop {
+            node = match node.kind() {
+                "identifier" | "field_identifier" | "type_identifier" | "operator_name" | "destructor_name" => break,
+                "qualified_identifier" | "template_function" | "template_type" | "template_method" => node.child_by_field_name("name")?,
+                "field_expression" => {
+                    object = node.child_by_field_name("argument");
+                    node.child_by_field_name("field")?
+                }
+                "dependent_name" | "parenthesized_expression" => node.named_child(0)?,
+                _ => return None,
+            };
+        }
+        let text = squash(&node_text(node, src));
+        let qualifier = match object {
+            Some(object) => Some(if object.kind() == "this" { "this" } else { "." }.to_string()),
+            None => scopes_around(node, src),
+        };
+        if qualifier.is_none() && is_template_parameter(node, &text, src) {
+            return None;
+        }
+        Some(Named { name: text, name_bytes: node.byte_range(), qualifier })
+    }
+
+    fn signature(&self, def: Node<'_>, src: &[u8]) -> String {
+        signature(def, src)
+    }
+
+    fn doc(&self, def: Node<'_>, src: &[u8]) -> Option<String> {
+        doc(def, src)
+    }
+
+    fn imports(&self, root: Node<'_>, src: &[u8]) -> Vec<Import> {
+        let mut imports = Vec::new();
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            match node.kind() {
+                "preproc_include" | "using_declaration" | "namespace_alias_definition" => imports.extend(import(node, src)),
+                _ => stack.extend(named_children(node).into_iter().rev()),
+            }
+        }
+        imports
+    }
+
+    /// The file a quoted include names from the including file's directory; else, as for an angle
+    /// include, those whose path ends in what is written, nearest to the including file (there
+    /// is no build configuration to say which directories are searched).
+    fn module_files(&self, from: &str, module: &str, files: &FileSet) -> Vec<String> {
+        let quoted = module.strip_prefix('"').and_then(|m| m.strip_suffix('"'));
+        let Some(path) = quoted.or_else(|| module.strip_prefix('<')?.strip_suffix('>')) else {
+            return Vec::new();
+        };
+        if quoted.is_some()
+            && let Some(beside) = join(parent(from), path).filter(|p| files.contains(p))
+        {
+            return vec![beside];
+        }
+        let mut tail = path;
+        while let Some(rest) = tail.strip_prefix("./").or_else(|| tail.strip_prefix("../")) {
+            tail = rest;
+        }
+        let mut found = files.ending_with(tail);
+        let shared = |file: &str| parent(file).split('/').zip(parent(from).split('/')).take_while(|(a, b)| a == b).count();
+        let nearest = found.iter().map(|f| shared(f)).max();
+        found.retain(|f| Some(shared(f)) == nearest);
+        found
+    }
+}
+
+/// A symbol with no receiver or marks of its own, which nothing is named under.
+fn declared<'t>(kind: NodeKind, name: String, name_bytes: Range<usize>, node: Node<'t>) -> Declared<'t> {
+    Declared { kind, name, name_bytes, node, receiver: None, marks: Marks::default(), is_scope: false }
+}
+
+/// The node's ancestors, nearest first.
+fn ancestors(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
+    std::iter::successors(node.parent(), |n| n.parent())
+}
+
+/// Locals are nobody else's to name.
+fn in_function(node: Node<'_>) -> bool {
+    ancestors(node).any(|a| matches!(a.kind(), "compound_statement" | "function_definition"))
+}
+
+fn in_anonymous_namespace(node: Node<'_>) -> bool {
+    ancestors(node).any(|a| a.kind() == "namespace_definition" && a.child_by_field_name("name").is_none())
+}
+
+/// `extern "C" int f(void);`, as opposed to a block of declarations.
+fn is_braceless_linkage(node: Node<'_>) -> bool {
+    node.kind() == "linkage_specification" && node.child_by_field_name("body").is_some_and(|b| b.kind() != "declaration_list")
+}
+
+/// The whole definition: `template <...>` lines and a braceless `extern "C"` are part of it.
+fn outermost(mut node: Node<'_>) -> Node<'_> {
+    while let Some(p) = node.parent().filter(|&p| p.kind() == "template_declaration" || is_braceless_linkage(p)) {
+        node = p;
+    }
+    node
+}
+
+/// The class, struct or union whose member list `node` is directly in.
+fn enclosing_class(node: Node<'_>) -> Option<Node<'_>> {
+    let outer = ancestors(node).find(|a| !matches!(a.kind(), "template_declaration" | "friend_declaration") && !a.kind().starts_with("preproc_"))?;
+    (outer.kind() == "field_declaration_list").then(|| outer.parent())?
+}
+
+/// Whitespace collapsed, and removed where no two words need it: `operator <` is `operator<`.
+fn squash(text: &str) -> String {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut out = String::new();
+    for part in text.split_whitespace() {
+        if out.chars().next_back().is_some_and(word) && part.chars().next().is_some_and(word) {
+            out.push(' ');
+        }
+        out.push_str(part);
+    }
+    out
+}
+
+/// One segment of a scope, without its template arguments.
+fn segment(node: Node<'_>, src: &[u8]) -> String {
+    let node = match node.kind() {
+        "template_type" | "template_function" | "template_method" => node.child_by_field_name("name").unwrap_or(node),
+        _ => node,
+    };
+    squash(&node_text(node, src))
+}
+
+/// A declared name, taken apart: `Foo` and `get` of `Foo<T>::get`.
+struct Name {
+    receiver: Option<String>,
+    name: String,
+    bytes: Range<usize>,
+}
+
+fn split_name(mut node: Node<'_>, src: &[u8]) -> Name {
+    let mut scopes = Vec::new();
+    while node.kind() == "qualified_identifier" {
+        let Some(name) = node.child_by_field_name("name") else { break };
+        scopes.extend(node.child_by_field_name("scope").map(|s| segment(s, src)));
+        node = name;
+    }
+    let receiver = (!scopes.is_empty()).then(|| scopes.join("::"));
+    if node.kind() == "operator_cast" {
+        // The node runs on through `() const`: the name ends where the parameters start.
+        let mut inner = node.child_by_field_name("declarator");
+        while let Some(d) = inner.filter(|d| d.child_by_field_name("parameters").is_none()) {
+            inner = d.child_by_field_name("declarator").or_else(|| d.named_child(0));
+        }
+        let end = inner.and_then(|d| d.child_by_field_name("parameters")).map_or(node.end_byte(), |p| p.start_byte());
+        let text = String::from_utf8_lossy(&src[node.start_byte()..end]);
+        let name = squash(&text);
+        let bytes = node.start_byte()..node.start_byte() + text.trim_end().len();
+        return Name { receiver, name, bytes };
+    }
+    if matches!(node.kind(), "template_type" | "template_function" | "template_method") {
+        node = node.child_by_field_name("name").unwrap_or(node);
+    }
+    Name { receiver, name: squash(&node_text(node, src)), bytes: node.byte_range() }
+}
+
+/// What a declarator declares.
+struct Declarator<'t> {
+    name: Node<'t>,
+    /// The innermost function declarator declares the name itself: `int (*fp)(int)` is a
+    /// pointer, `int (*get(void))(int)` a function.
+    function: bool,
+    /// The pointer or reference nearest the name, which is what a `const` of the variable
+    /// itself would be written on.
+    indirection: Option<Node<'t>>,
+}
+
+fn unwrap_declarator(mut node: Node<'_>) -> Option<Declarator<'_>> {
+    let (mut function, mut indirection) = (false, None);
+    loop {
+        node = match node.kind() {
+            "identifier"
+            | "field_identifier"
+            | "type_identifier"
+            | "primitive_type"
+            | "qualified_identifier"
+            | "destructor_name"
+            | "operator_name"
+            | "template_function" => break,
+            "operator_cast" => {
+                function = true;
+                break;
+            }
+            "function_declarator" => {
+                function = true;
+                node.child_by_field_name("declarator")?
+            }
+            "pointer_declarator" => {
+                (function, indirection) = (false, Some(node));
+                node.child_by_field_name("declarator")?
+            }
+            "reference_declarator" => {
+                (function, indirection) = (false, Some(node));
+                named_children(node).into_iter().rfind(|c| c.kind() != "comment")?
+            }
+            "array_declarator" => {
+                function = false;
+                node.child_by_field_name("declarator")?
+            }
+            "init_declarator" => node.child_by_field_name("declarator")?,
+            "parenthesized_declarator" => named_children(node).into_iter().rfind(|c| c.kind() != "comment")?,
+            "attributed_declarator" => node.named_child(0)?,
+            _ => return None,
+        };
+    }
+    // `Foo::operator bool` keeps its conversion inside the qualified name.
+    let mut last = node;
+    while let Some(name) = last.child_by_field_name("name").filter(|_| last.kind() == "qualified_identifier") {
+        last = name;
+    }
+    function |= last.kind() == "operator_cast";
+    Some(Declarator { name: node, function, indirection })
+}
+
+fn declarators_of(node: Node<'_>) -> Vec<Node<'_>> {
+    let mut cursor = node.walk();
+    node.children_by_field_name("declarator", &mut cursor).collect()
+}
+
+/// Whether `node` has a qualifier or storage class written `word`.
+fn has_word(node: Node<'_>, src: &[u8], words: &[&str]) -> bool {
+    named_children(node)
+        .into_iter()
+        .any(|c| matches!(c.kind(), "type_qualifier" | "storage_class_specifier") && words.contains(&node_text(c, src).as_str()))
+}
+
+/// The symbols of a function definition or a (field) declaration.
+fn declarators<'t>(def: Node<'t>, src: &[u8]) -> Vec<Declared<'t>> {
+    if in_function(def) {
+        return Vec::new();
+    }
+    let definition = def.kind() == "function_definition";
+    let untyped = def.child_by_field_name("type").is_none();
+    // An unnamed struct has members all the same.
+    let member_of = enclosing_class(def);
+    let class = member_of.and_then(|c| c.child_by_field_name("name")).map(|n| split_name(n, src).name);
+    let node = outermost(def);
+    let is_static = has_word(def, src, &["static"]);
+    let anonymous = in_anonymous_namespace(def);
+    let mut found = Vec::new();
+    for child in declarators_of(def) {
+        let Some(d) = unwrap_declarator(child) else { continue };
+        let Name { mut receiver, mut name, bytes } = split_name(d.name, src);
+        let owner = class.as_deref().or_else(|| receiver.as_deref()?.rsplit("::").next());
+        let constructor = d.function && owner == Some(name.as_str());
+        let special = constructor || name.starts_with('~') || name.starts_with("operator");
+        if untyped && !special && is_macro(name.as_bytes()) {
+            if !definition {
+                continue;
+            }
+            // `TEST(Foo, Bar) { ... }`: only the arguments tell these apart.
+            name = node_text(child, src).split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect();
+            receiver = None;
+        }
+        let kind = if d.function {
+            NodeKind::Function
+        } else if member_of.is_some() {
+            continue;
+        } else {
+            let constant = has_word(def, src, &["constexpr"])
+                || match d.indirection {
+                    Some(p) => p.kind() == "pointer_declarator" && has_word(p, src, &["const"]),
+                    None => has_word(def, src, &["const"]),
+                };
+            if constant { NodeKind::Constant } else { NodeKind::Variable }
+        };
+        let external = has_word(def, src, &["extern"]) || def.parent().is_some_and(is_braceless_linkage);
+        let marks = Marks {
+            // `Foo::~Foo() = default;` is a definition too.
+            declaration: if d.function { !definition && child.kind() != "init_declarator" } else { external && child.kind() != "init_declarator" },
+            internal: anonymous || is_static && member_of.is_none(),
+            constructor,
+        };
+        found.push(Declared { kind, name, name_bytes: bytes, node, receiver, marks, is_scope: d.function && definition });
+    }
+    found
+}
+
+/// The symbols of a `typedef`. A body without a name of its own takes the typedef's.
+fn typedef<'t>(def: Node<'t>, src: &[u8]) -> Vec<Declared<'t>> {
+    let Some(ty) = def.child_by_field_name("type") else { return Vec::new() };
+    let tag_kind = match ty.kind() {
+        "struct_specifier" => Some(NodeKind::Struct),
+        "union_specifier" => Some(NodeKind::Union),
+        "enum_specifier" => Some(NodeKind::Enum),
+        "class_specifier" => Some(NodeKind::Class),
+        _ => None,
+    };
+    let body = ty.child_by_field_name("body").is_some();
+    let tag_name = ty.child_by_field_name("name").map(|n| split_name(n, src).name);
+    let local = in_function(def);
+    let marks = Marks { internal: in_anonymous_namespace(def), ..Marks::default() };
+    let node = outermost(def);
+    let mut unnamed = body && tag_name.is_none();
+    let mut found = Vec::new();
+    for child in declarators_of(def) {
+        let Some(d) = unwrap_declarator(child) else { continue };
+        let Name { name, bytes, .. } = split_name(d.name, src);
+        let plain = child == d.name;
+        let mut symbol = declared(NodeKind::TypeAlias, name, bytes, node);
+        symbol.marks = marks;
+        match tag_kind {
+            Some(kind) if unnamed && plain => {
+                unnamed = false;
+                symbol.kind = kind;
+                symbol.is_scope = true;
+            }
+            _ if local => continue,
+            Some(kind) if plain && tag_name.as_deref() == Some(symbol.name.as_str()) => {
+                // The body is a symbol by its own capture.
+                if body {
+                    continue;
+                }
+                symbol.kind = kind;
+                symbol.marks.declaration = true;
+            }
+            _ => {}
+        }
+        found.push(symbol);
+    }
+    found
+}
+
+/// A struct, union, enum or class: a symbol where it has a body or is declared on its own,
+/// not where the type is merely used.
+fn tag<'t>(def: Node<'t>, name: Node<'t>, kind: NodeKind, src: &[u8]) -> Vec<Declared<'t>> {
+    let body = def.child_by_field_name("body").is_some();
+    if !body {
+        let alone = ancestors(def).find(|a| a.kind() != "template_declaration").is_some_and(|p| match p.kind() {
+            "translation_unit" | "declaration_list" | "field_declaration_list" | "linkage_specification" => true,
+            "declaration" | "field_declaration" => p.child_by_field_name("declarator").is_none(),
+            kind => kind.starts_with("preproc_"),
+        });
+        if !alone || in_function(def) {
+            return Vec::new();
+        }
+    }
+    let Name { receiver, name, bytes } = split_name(name, src);
+    let mut symbol = declared(kind, name, bytes, outermost(def));
+    symbol.receiver = receiver;
+    symbol.marks = Marks { declaration: !body, internal: in_anonymous_namespace(def), constructor: false };
+    symbol.is_scope = true;
+    vec![symbol]
+}
+
+/// A namespace, alias or concept.
+fn named<'t>(def: Node<'t>, name: Node<'t>, kind: NodeKind, src: &[u8]) -> Vec<Declared<'t>> {
+    if in_function(def) {
+        return Vec::new();
+    }
+    let mut symbol = if name.kind() == "nested_namespace_specifier" {
+        // `namespace a::b`: `b`, in `a`.
+        let mut parts = named_children(name);
+        parts.retain(|p| p.kind() != "comment");
+        let Some(last) = parts.pop() else { return Vec::new() };
+        let mut symbol = declared(kind, node_text(last, src), last.byte_range(), outermost(def));
+        symbol.receiver = (!parts.is_empty()).then(|| parts.iter().map(|&p| segment(p, src)).collect::<Vec<_>>().join("::"));
+        symbol
+    } else {
+        declared(kind, node_text(name, src), name.byte_range(), outermost(def))
+    };
+    symbol.marks.internal = in_anonymous_namespace(def);
+    symbol.is_scope = kind == NodeKind::Module;
+    vec![symbol]
+}
+
+/// Whether `def` is the `#define X` that only says its header was read.
+fn is_include_guard(def: Node<'_>, src: &[u8]) -> bool {
+    let (Some(block), Some(name)) = (def.parent(), def.child_by_field_name("name")) else { return false };
+    let name = node_text(name, src);
+    let (header, opens) = match block.kind() {
+        "preproc_ifdef" => {
+            let header = block.child_by_field_name("name");
+            let ifndef = block.child(0).is_some_and(|c| c.kind() == "#ifndef");
+            (header, ifndef && header.is_some_and(|h| node_text(h, src) == name))
+        }
+        "preproc_if" => {
+            let header = block.child_by_field_name("condition");
+            let opens = header.is_some_and(|h| {
+                let mut text = node_text(h, src);
+                text.retain(|c| !c.is_whitespace() && c != '(' && c != ')');
+                text.strip_prefix("!defined") == Some(name.as_str())
+            });
+            (header, opens)
+        }
+        _ => return false,
+    };
+    if !opens || block.parent().is_none_or(|p| p.kind() != "translation_unit") {
+        return false;
+    }
+    let preceded = std::iter::successors(block.prev_sibling(), |s| s.prev_sibling())
+        .all(|s| s.kind() == "comment" || s.kind() == "preproc_call" && node_text(s, src).starts_with("#pragma"));
+    let mut items = named_children(block);
+    items.retain(|&i| Some(i) != header && i.kind() != "comment");
+    preceded && items.first() == Some(&def) && items.len() > 1
+}
+
+/// The scopes written before a name: `a::b` of `a::b::g<T>`, `::` of `::f`.
+fn scopes_around(mut node: Node<'_>, src: &[u8]) -> Option<String> {
+    let mut scopes = Vec::new();
+    let mut global = false;
+    while let Some(p) = node.parent().filter(|p| p.child_by_field_name("name") == Some(node)) {
+        match p.kind() {
+            "template_function" | "template_type" | "template_method" => {}
+            "qualified_identifier" => match p.child_by_field_name("scope") {
+                Some(scope) => scopes.push(segment(scope, src)),
+                None => global = true,
+            },
+            _ => break,
+        }
+        node = p;
+    }
+    scopes.reverse();
+    let joined = scopes.join("::");
+    match (global, scopes.is_empty()) {
+        (true, _) => Some(format!("::{joined}")),
+        (false, false) => Some(joined),
+        (false, true) => None,
+    }
+}
+
+/// Whether an enclosing `template <...>` takes a parameter called `name`.
+fn is_template_parameter(node: Node<'_>, name: &str, src: &[u8]) -> bool {
+    ancestors(node)
+        .filter(|a| a.kind() == "template_declaration")
+        .filter_map(|a| a.child_by_field_name("parameters"))
+        .any(|list| named_children(list).into_iter().any(|p| parameter_is(p, name, src)))
+}
+
+fn parameter_is(parameter: Node<'_>, name: &str, src: &[u8]) -> bool {
+    let is = |n: Node<'_>| node_text(n, src) == name;
+    match parameter.kind() {
+        "type_parameter_declaration" | "variadic_type_parameter_declaration" => named_children(parameter).into_iter().any(is),
+        "optional_type_parameter_declaration" => parameter.child_by_field_name("name").is_some_and(is),
+        "template_template_parameter_declaration" => {
+            named_children(parameter).into_iter().filter(|c| c.kind() != "template_parameter_list").any(|c| parameter_is(c, name, src))
+        }
+        _ => {
+            let mut declarator = parameter.child_by_field_name("declarator");
+            if let Some(d) = declarator.filter(|d| d.kind() == "variadic_declarator") {
+                declarator = d.named_child(0);
+            }
+            declarator.and_then(unwrap_declarator).is_some_and(|d| is(d.name))
+        }
+    }
+}
+
+/// The definition inside any `template <...>` or braceless `extern "C"` around it.
+fn unwrapped(mut node: Node<'_>) -> Node<'_> {
+    loop {
+        let inner = match node.kind() {
+            "template_declaration" => named_children(node).into_iter().rfind(|c| c.kind() != "comment"),
+            "linkage_specification" if is_braceless_linkage(node) => node.child_by_field_name("body"),
+            _ => None,
+        };
+        match inner {
+            Some(inner) => node = inner,
+            None => return node,
+        }
+    }
+}
+
+fn signature(def: Node<'_>, src: &[u8]) -> String {
+    let inner = unwrapped(def);
+    let mut end = def.end_byte();
+    let mut cut = None;
+    match inner.kind() {
+        "preproc_function_def" => end = inner.child_by_field_name("parameters").map_or(end, |p| p.end_byte()),
+        // The grammar takes a `//` comment after the value as part of it.
+        "preproc_def" => {
+            if let Some(value) = inner.child_by_field_name("value") {
+                let tokens = lex(&src[value.byte_range()]);
+                let comment = tokens.iter().find(|t| matches!(t.what, Lexeme::LineComment | Lexeme::BlockComment));
+                end = comment.map_or(value.end_byte(), |c| value.start_byte() + c.start);
+            }
+        }
+        "type_definition" | "declaration" | "field_declaration" => {
+            cut = inner.child_by_field_name("type").and_then(|t| t.child_by_field_name("body")).map(|b| b.byte_range());
+            // A table's contents are its body.
+            let list = declarators_of(inner).into_iter().find_map(|d| {
+                let value = d.child_by_field_name("value").filter(|v| v.kind() == "initializer_list")?;
+                let mut cursor = d.walk();
+                let equals = d.children(&mut cursor).find(|c| c.kind() == "=");
+                Some(equals.unwrap_or(value).start_byte())
+            });
+            end = list.unwrap_or(end);
+        }
+        _ => {
+            if let Some(body) = inner.child_by_field_name("body") {
+                let initializers = named_children(inner).into_iter().find(|c| c.kind() == "field_initializer_list");
+                end = initializers.unwrap_or(body).start_byte();
+            }
+        }
+    }
+    let text = |range: Range<usize>| String::from_utf8_lossy(src.get(range).unwrap_or_default()).into_owned();
+    let whole = match cut {
+        Some(body) if body.end <= end => format!("{} {}", text(def.start_byte()..body.start), text(body.end..end)),
+        _ => text(def.start_byte()..end),
+    };
+    let mut sig = whole.split_whitespace().collect::<Vec<_>>().join(" ");
+    sig.truncate(sig.trim_end_matches(['{', ';', ' ']).len());
+    cap_signature(&mut sig);
+    sig
+}
+
+/// [`super::common::comments_above`], leaving out the comments that trail other code: C
+/// puts as many after a declaration as before one.
+fn comments_of(def: Node<'_>, src: &[u8]) -> Option<String> {
+    let last_row = |n: Node<'_>| {
+        let (start, end) = (n.start_position(), n.end_position());
+        if end.column == 0 && end.row > start.row { end.row - 1 } else { end.row }
+    };
+    let mut parts = Vec::new();
+    let mut next_row = def.start_position().row;
+    let mut sibling = def.prev_sibling();
+    while let Some(node) = sibling {
+        if node.kind() == "comment" {
+            let trailing = node.prev_sibling().is_some_and(|p| p.kind() != "comment" && last_row(p) == node.start_position().row);
+            if trailing || last_row(node) + 1 < next_row {
+                break;
+            }
+            let text = node_text(node, src);
+            if !["///<", "//!<", "/**<", "/*!<"].iter().any(|m| text.starts_with(m)) {
+                let text = match text.strip_prefix("/*!") {
+                    Some(rest) => format!("/**{rest}"),
+                    None => text,
+                };
+                parts.push(strip_comment_markers(&text));
+            }
+        } else if !node.kind().contains("attribute") {
+            break;
+        }
+        next_row = node.start_position().row;
+        sibling = node.prev_sibling();
+    }
+    parts.reverse();
+    let doc = parts.join("\n").trim().to_string();
+    (!doc.is_empty()).then_some(doc)
+}
+
+fn doc(def: Node<'_>, src: &[u8]) -> Option<String> {
+    comments_of(def, src).or_else(|| {
+        let p = def.parent()?;
+        let wraps = matches!(p.kind(), "template_declaration" | "declaration" | "field_declaration" | "type_definition") || is_braceless_linkage(p);
+        wraps.then(|| doc(p, src))?
+    })
+}
+
+/// The import an `#include` or `using` line makes, as the table at the top of this file says.
+fn import(node: Node<'_>, src: &[u8]) -> Option<Import> {
+    let glob = |module: String| Import { local: Import::GLOB.to_string(), module, symbol: None, line: line(node) };
+    let mut cursor = node.walk();
+    let words: Vec<&str> = node.children(&mut cursor).map(|c| c.kind()).collect();
+    match node.kind() {
+        "preproc_include" => {
+            let path = node.child_by_field_name("path")?;
+            matches!(path.kind(), "string_literal" | "system_lib_string").then(|| glob(node_text(path, src)))
+        }
+        "namespace_alias_definition" => {
+            let name = node.child_by_field_name("name")?;
+            let target = named_children(node).into_iter().rfind(|&c| c != name && c.kind() != "comment")?;
+            Some(Import { local: node_text(name, src), module: squash(&node_text(target, src)), symbol: None, line: line(node) })
+        }
+        _ if words.contains(&"enum") => None,
+        _ => {
+            let target = named_children(node).into_iter().find(|c| matches!(c.kind(), "identifier" | "qualified_identifier"))?;
+            if words.contains(&"namespace") {
+                return Some(glob(squash(&node_text(target, src))));
+            }
+            let Name { receiver, name, .. } = split_name(target, src);
+            Some(Import { local: name.clone(), module: receiver?, symbol: Some(name), line: line(node) })
+        }
+    }
+}
+
+/// `_*[A-Z][A-Z0-9_]*`, two characters or more: how macros are spelled by convention.
+fn is_macro(word: &[u8]) -> bool {
+    word.len() >= 2
+        && word.iter().find(|&&b| b != b'_').is_some_and(u8::is_ascii_uppercase)
+        && word.iter().all(|&b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Lexeme {
+    Word,
+    Punct,
+    Literal,
+    LineComment,
+    BlockComment,
+    /// A whole preprocessor line, with its continuations.
+    Directive,
+}
+
+#[derive(Clone, Copy)]
+struct Token {
+    what: Lexeme,
+    start: usize,
+    end: usize,
+    line: usize,
+}
+
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || !b.is_ascii()
+}
+
+/// The end of the comment starting at `at`, if one does.
+fn comment_end(src: &[u8], at: usize) -> Option<(usize, Lexeme)> {
+    match src.get(at..at + 2)? {
+        b"//" => Some((line_end(src, at + 2), Lexeme::LineComment)),
+        b"/*" => {
+            let end = src[at + 2..].windows(2).position(|w| w == b"*/").map_or(src.len(), |i| at + 2 + i + 2);
+            Some((end, Lexeme::BlockComment))
+        }
+        _ => None,
+    }
+}
+
+/// Where the logical line ends: the first newline without a `\` before it.
+fn line_end(src: &[u8], mut at: usize) -> usize {
+    while at < src.len() {
+        if src[at] == b'\n' {
+            let before = &src[..at];
+            if !before.strip_suffix(b"\r").unwrap_or(before).ends_with(b"\\") {
+                break;
+            }
+        }
+        at += 1;
+    }
+    at
+}
+
+/// The end of the string or character literal opening at `at`; an unclosed one ends with its line.
+fn literal_end(src: &[u8], at: usize) -> usize {
+    let mut i = at + 1;
+    while i < src.len() && src[i] != b'\n' {
+        if src[i] == b'\\' {
+            i += 1;
+        } else if src[i] == src[at] {
+            return i + 1;
+        }
+        i += 1;
+    }
+    i.min(src.len())
+}
+
+/// The end of the raw string whose opening quote is at `at`: `R"tag( ... )tag"`.
+fn raw_string_end(src: &[u8], at: usize) -> Option<usize> {
+    let tag = src[at + 1..].iter().take(17).position(|&b| b == b'(')?;
+    let close = [b")", &src[at + 1..at + 1 + tag], b"\""].concat();
+    let from = at + tag + 2;
+    Some(src[from..].windows(close.len()).position(|w| w == close).map_or(src.len(), |i| from + i + close.len()))
+}
+
+fn directive_end(src: &[u8], mut at: usize) -> usize {
+    while at < src.len() {
+        if let Some((end, _)) = comment_end(src, at) {
+            at = end;
+            continue;
+        }
+        match src[at] {
+            b'"' | b'\'' => at = literal_end(src, at),
+            b'\n' if line_end(src, at) == at => break,
+            _ => at += 1,
+        }
+    }
+    at
+}
+
+/// Just enough of a lexer to tell code from what only looks like it.
+fn lex(src: &[u8]) -> Vec<Token> {
+    let mut tokens = Vec::new();
+    let (mut at, mut line, mut blank_line) = (0, 0, true);
+    while at < src.len() {
+        let b = src[at];
+        if b.is_ascii_whitespace() || b == b'\\' {
+            if b == b'\n' {
+                (line, blank_line) = (line + 1, true);
+            }
+            at += 1;
+            continue;
+        }
+        let (end, what) = if let Some(comment) = comment_end(src, at) {
+            comment
+        } else if b == b'#' && blank_line {
+            (directive_end(src, at), Lexeme::Directive)
+        } else if b == b'"' || b == b'\'' {
+            (literal_end(src, at), Lexeme::Literal)
+        } else if is_word_byte(b) {
+            // A number's `'` separates digits, it opens nothing.
+            let number = b.is_ascii_digit();
+            let part = |i: usize| {
+                src.get(i)
+                    .is_some_and(|&c| is_word_byte(c) || number && (c == b'.' || c == b'\'' && src.get(i + 1).is_some_and(|&d| is_word_byte(d))))
+            };
+            let end = (at + 1..).find(|&i| !part(i)).unwrap_or(src.len());
+            let raw = matches!(&src[at..end], b"R" | b"u8R" | b"uR" | b"UR" | b"LR") && src.get(end) == Some(&b'"');
+            match raw.then(|| raw_string_end(src, end)).flatten() {
+                Some(end) => (end, Lexeme::Literal),
+                None => (end, Lexeme::Word),
+            }
+        } else {
+            (at + 1, Lexeme::Punct)
+        };
+        tokens.push(Token { what, start: at, end, line });
+        line += src[at..end].iter().filter(|&&b| b == b'\n').count();
+        if !matches!(what, Lexeme::LineComment | Lexeme::BlockComment) {
+            blank_line = false;
+        }
+        at = end;
+    }
+    tokens
+}
+
+/// The code of a file: its tokens without comments and preprocessor lines.
+struct Code<'s> {
+    src: &'s [u8],
+    tokens: Vec<Token>,
+    /// For each `(`, the index of its `)`.
+    closing: Vec<Option<usize>>,
+}
+
+impl<'s> Code<'s> {
+    fn new(src: &'s [u8], all: &[Token]) -> Self {
+        let tokens: Vec<Token> = all.iter().copied().filter(|t| matches!(t.what, Lexeme::Word | Lexeme::Punct | Lexeme::Literal)).collect();
+        let mut closing = vec![None; tokens.len()];
+        let mut open = Vec::new();
+        for (i, t) in tokens.iter().enumerate() {
+            match &src[t.start..t.end] {
+                b"(" => open.push(i),
+                b")" => {
+                    if let Some(o) = open.pop() {
+                        closing[o] = Some(i);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Code { src, tokens, closing }
+    }
+
+    /// The text of token `i`, empty past the end.
+    fn text(&self, i: usize) -> &'s [u8] {
+        self.tokens.get(i).map_or(b"", |t| &self.src[t.start..t.end])
+    }
+
+    fn is_word(&self, i: usize) -> bool {
+        self.tokens.get(i).is_some_and(|t| t.what == Lexeme::Word && !self.src[t.start].is_ascii_digit())
+    }
+
+    fn starts_line(&self, i: usize) -> bool {
+        i == 0 || self.tokens[i - 1].line != self.tokens[i].line
+    }
+
+    /// The last token of the macro use starting at `i`: its name, or the `)` of its arguments.
+    fn macro_end(&self, i: usize) -> Option<usize> {
+        if !is_macro(self.text(i)) {
+            None
+        } else if self.text(i + 1) == b"(" {
+            self.closing[i + 1]
+        } else {
+            Some(i)
+        }
+    }
+
+    /// R1: `class EXPORT Foo {`. The range of tokens to blank.
+    fn after_class_key(&self, i: usize) -> Option<(usize, usize)> {
+        if !matches!(self.text(i), b"class" | b"struct" | b"union" | b"enum") {
+            return None;
+        }
+        let end = self.macro_end(i + 1)?;
+        let name = end + 1;
+        let next = self.text(name + 1);
+        let opens = next == b"{" || next == b"final" || next == b":" && self.text(name + 2) != b":";
+        (self.is_word(name) && self.text(name) != b"final" && opens).then_some((i + 1, end))
+    }
+
+    /// R3: `EXPORT int foo(` or `EXPORT int (foo)(`, at the start of a line. The macro's token,
+    /// and those of any parentheses around the name: without them the C++ grammar takes the
+    /// line for an expression. (`int (foo)(T *x);` with no macro stays one, and gives no symbol:
+    /// here it can't be told from a call.)
+    fn before_type(&self, i: usize) -> Option<(usize, Option<(usize, usize)>)> {
+        if !self.starts_line(i) {
+            return None;
+        }
+        let mut at = i;
+        while matches!(self.text(at), b"static" | b"extern" | b"inline" | b"virtual") {
+            at += 1;
+        }
+        if !is_macro(self.text(at)) || !self.is_word(at + 1) {
+            return None;
+        }
+        let mut name = at + 2;
+        while matches!(self.text(name), b"*" | b"&") {
+            name += 1;
+        }
+        let parenthesized = self.text(name) == b"(" && self.is_word(name + 1) && self.text(name + 2) == b")" && self.text(name + 3) == b"(";
+        if parenthesized { Some((at, Some((name, name + 2)))) } else { self.is_word(name).then_some((at, None)) }
+    }
+
+    /// R4: `EXPORT(type) name(`, at the start of a line. The `)` closing the macro.
+    fn around_type(&self, i: usize) -> Option<usize> {
+        if !self.starts_line(i) || !is_macro(self.text(i)) || self.text(i + 1) != b"(" || !self.is_word(i + 2) {
+            return None;
+        }
+        let close = self.closing[i + 1]?;
+        let in_type = |j: usize| self.is_word(j) || matches!(self.text(j), b"*" | b"&" | b":" | b"<" | b">");
+        ((i + 2..close).all(in_type) && self.is_word(close + 1) && self.text(close + 2) == b"(").then_some(close)
+    }
+
+    /// R5: `) NOEXCEPT {`. The range of tokens to blank.
+    fn before_body(&self, i: usize) -> Option<(usize, usize)> {
+        if self.text(i) != b")" {
+            return None;
+        }
+        let end = self.macro_end(i + 1)?;
+        (self.text(end + 1) == b"{").then_some((i + 1, end))
+    }
+}
+
+/// Overwrite with spaces the macros the grammar can't read past, by the rules R1 to R5 named
+/// on their matchers, so that what is around them still parses. Nothing moves.
+fn blank_macros(src: &[u8]) -> Cow<'_, [u8]> {
+    let all = lex(src);
+    let code = Code::new(src, &all);
+    let mut blank: Vec<Range<usize>> = Vec::new();
+    let mut tokens = |first: usize, last: usize| blank.push(code.tokens[first].start..code.tokens[last].end);
+    for i in 0..code.tokens.len() {
+        if let Some((first, last)) = code.after_class_key(i) {
+            tokens(first, last);
+        }
+        if let Some((at, parentheses)) = code.before_type(i) {
+            tokens(at, at);
+            if let Some((open, close)) = parentheses {
+                tokens(open, open);
+                tokens(close, close);
+            }
+        }
+        if let Some(close) = code.around_type(i) {
+            tokens(i, i + 1);
+            tokens(close, close);
+        }
+        if let Some((first, last)) = code.before_body(i) {
+            tokens(first, last);
+        }
+    }
+    blank.extend(lone_macros(&code, &all));
+    if blank.is_empty() {
+        return Cow::Borrowed(src);
+    }
+    let mut out = src.to_vec();
+    for range in blank {
+        for b in &mut out[range] {
+            if !matches!(*b, b'\n' | b'\r') {
+                *b = b' ';
+            }
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// R2: a line holding only a macro, between two declarations.
+fn lone_macros(code: &Code<'_>, all: &[Token]) -> Vec<Range<usize>> {
+    let src = code.src;
+    let mut found = Vec::new();
+    // The last token not blanked here, and the next of `code`'s tokens.
+    let mut before: Option<Token> = None;
+    let mut i = 0;
+    for &t in all {
+        if !matches!(t.what, Lexeme::Word | Lexeme::Punct | Lexeme::Literal) {
+            before = Some(t);
+            continue;
+        }
+        let alone = is_macro(&src[t.start..t.end]) && code.starts_line(i) && code.tokens.get(i + 1).is_none_or(|next| next.line != t.line);
+        let after_break = before.is_none_or(|p| match p.what {
+            Lexeme::Directive | Lexeme::BlockComment => true,
+            _ => matches!(src[p.end - 1], b';' | b'{' | b'}' | b':'),
+        });
+        let continued = code.text(i + 1).first().is_some_and(|b| b",;})=(+-*/%<>!&|^~?:.[]".contains(b));
+        if alone && after_break && !continued {
+            found.push(t.start..t.end);
+        } else {
+            before = Some(t);
+        }
+        i += 1;
+    }
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::index::extract::extract;
+    use crate::lang::common::test_support::parse;
+    use crate::model::{EdgeKind, FileIndex, RawRef};
+
+    #[test]
+    fn includes_name_files_and_namespaces_do_not() {
+        let files = FileSet::new(["src/a.c", "src/util.h", "include/util.h", "include/net/sock.h", "lib/x/conf.h", "lib/y/conf.h", "ns/f.h"]);
+        let found = |from: &str, module: &str| C.module_files(from, module, &files);
+        assert_eq!(found("src/a.c", "\"util.h\""), ["src/util.h"]);
+        assert_eq!(found("lib/x/b.c", "\"../../include/util.h\""), ["include/util.h"]);
+        assert_eq!(found("src/a.c", "<net/sock.h>"), ["include/net/sock.h"]);
+        assert_eq!(found("src/a.c", "\"../../gone/../net/sock.h\""), Vec::<String>::new());
+        assert_eq!(found("lib/y/z.c", "<conf.h>"), ["lib/y/conf.h"]);
+        assert_eq!(found("src/a.c", "<conf.h>"), ["lib/x/conf.h", "lib/y/conf.h"]);
+        assert!(found("src/a.c", "<stdio.h>").is_empty());
+        assert!(found("src/a.c", "ns").is_empty());
+        assert!(found("src/a.c", "ns::f").is_empty());
+    }
+
+    fn index(file: &str, src: &str) -> FileIndex {
+        let lang = if file.ends_with(".c") { &C } else { &CPP };
+        extract(file, src.as_bytes(), lang).unwrap()
+    }
+
+    /// Each node as `kind qualified_name`, in source order.
+    fn symbols_in(file: &str, src: &str) -> Vec<String> {
+        index(file, src).nodes.iter().map(|n| format!("{} {}", n.kind.as_str(), n.qual_name)).collect()
+    }
+
+    fn symbols(src: &str) -> Vec<String> {
+        symbols_in("a.cpp", src)
+    }
+
+    /// The names marked with `word`.
+    fn marked(src: &str, word: &str) -> Vec<String> {
+        let refs = index("a.cpp", src).refs;
+        let has = |r: &RawRef| Marks::from_raw_ref(r).is_some() && r.qualifier.as_deref().unwrap().split(' ').any(|w| w == word);
+        refs.iter().filter(|r| has(r)).map(|r| r.name.clone()).collect()
+    }
+
+    fn signatures(src: &str) -> Vec<String> {
+        index("a.cpp", src).nodes.into_iter().map(|n| n.signature).collect()
+    }
+
+    /// The references of one kind, as `name` or `qualifier name`.
+    fn refs(src: &str, kind: EdgeKind) -> Vec<String> {
+        let refs = index("a.cpp", src).refs.into_iter().filter(|r| r.kind == kind);
+        refs.map(|r| r.qualifier.map_or(r.name.clone(), |q| format!("{q} {}", r.name))).collect()
+    }
+
+    fn prepared(src: &str) -> String {
+        let out = CPP.prepare(src.as_bytes());
+        assert_eq!(out.len(), src.len());
+        String::from_utf8(out.into_owned()).unwrap()
+    }
+
+    #[test]
+    fn declarators_tell_functions_from_variables() {
+        let src = "int (*fp)(int);\nint (*get(void))(int);\nchar **f(void);\nint a, *b = 0;\nvoid (g)(int x);\n";
+        assert_eq!(symbols(src), ["variable fp", "function get", "function f", "variable a", "variable b", "function g"]);
+        assert_eq!(symbols_in("a.c", "int (lua_gettop)(lua_State *L);\n"), ["function lua_gettop"]);
+        assert_eq!(symbols_in("a.c", "LUA_API int (lua_gettop)(lua_State *L);\n"), ["function lua_gettop"]);
+    }
+
+    #[test]
+    fn names_are_whole_and_qualified_ones_have_a_receiver() {
+        let src = "struct A {\n  ~A();\n  bool operator <(const A&) const;\n  int operator<<(int);\n  void operator()();\n  int operator[](int);\n  operator bool() const;\n};\n\
+                   void* operator new(size_t);\nlong long operator \"\"_kb(unsigned long long);\nvoid ns::Foo<T>::get() {}\n";
+        assert_eq!(
+            symbols(src),
+            [
+                "struct A",
+                "method A::~A",
+                "method A::operator<",
+                "method A::operator<<",
+                "method A::operator()",
+                "method A::operator[]",
+                "method A::operator bool",
+                "function operator new",
+                "function operator\"\"_kb",
+                "method ns::Foo::get",
+            ]
+        );
+    }
+
+    #[test]
+    fn templates_and_braceless_linkage_are_part_of_the_definition() {
+        let src = "template <class T>\nvoid f(T) {}\nextern \"C\" int g(void);\nextern \"C\" { int h(void); }\n";
+        assert_eq!(signatures(src), ["template <class T> void f(T)", "extern \"C\" int g(void)", "int h(void)"]);
+        assert_eq!(index("a.cpp", src).nodes[0].span.start_line, 1);
+    }
+
+    #[test]
+    fn kinds_follow_the_declaration() {
+        let src = "void def() {}\nvoid proto();\nstruct S { S(const S&) = delete; void m(); virtual void v() = 0; };\nunion U { int x; };\n\
+                   enum E { X };\nclass K { class Fwd; friend class Other; };\nstruct Later;\nenum class Sized : int;\n\
+                   struct Used *p;\nstruct Ret make(void);\n";
+        assert_eq!(
+            symbols(src),
+            [
+                "function def",
+                "function proto",
+                "struct S",
+                "method S::S",
+                "method S::m",
+                "method S::v",
+                "union U",
+                "enum E",
+                "class K",
+                "class K::Fwd",
+                "struct Later",
+                "enum Sized",
+                "variable p",
+                "function make",
+            ]
+        );
+        assert_eq!(marked(src, "declaration"), ["proto", "m", "v", "Fwd", "Later", "Sized", "make"]);
+    }
+
+    #[test]
+    fn typedefs_and_aliases() {
+        let src = "typedef struct { int x; } Name, *NameP;\ntypedef struct Foo { int x; } Foo;\ntypedef struct Bar Bar;\n\
+                   typedef enum { A } Mode;\ntypedef unsigned long u64;\ntypedef int (*Fn)(int);\nusing V = int;\n";
+        assert_eq!(
+            symbols(src),
+            ["struct Name", "type_alias NameP", "struct Foo", "struct Bar", "enum Mode", "type_alias u64", "type_alias Fn", "type_alias V"]
+        );
+        assert_eq!(marked(src, "declaration"), ["Bar"]);
+        assert_eq!(signatures(src)[..2], ["typedef struct Name, *NameP", "typedef struct Name, *NameP"]);
+        assert_eq!(signatures("typedef struct {\n  int x;\n} Name;\n"), ["typedef struct Name"]);
+    }
+
+    #[test]
+    fn variables_constants_macros_namespaces_and_concepts() {
+        let src = "const char *p;\nconst char *const q = 0;\nconst int a[] = {1};\nconstexpr auto k = 2;\nextern int e;\nextern int f = 1;\n\
+                   int Foo::count = 0;\n#define N 1\n#define SQ(x) ((x)*(x))\nnamespace a::b { int v; }\ntemplate<class T> concept Big = true;\n";
+        assert_eq!(
+            symbols(src),
+            [
+                "variable p",
+                "constant q",
+                "constant a",
+                "constant k",
+                "variable e",
+                "variable f",
+                "variable Foo::count",
+                "macro N",
+                "macro SQ",
+                "module a::b",
+                "variable a::b::v",
+                "trait Big",
+            ]
+        );
+        assert_eq!(marked(src, "declaration"), ["e"]);
+    }
+
+    #[test]
+    fn internal_linkage() {
+        let src = "static void f() {}\nstatic int v;\nnamespace { struct S { void m(); }; namespace in { int deep; } }\n\
+                   struct T { static void g(); static int s; };\nvoid h() {}\n";
+        assert_eq!(marked(src, "internal"), ["f", "v", "S", "m", "in", "deep"]);
+    }
+
+    #[test]
+    fn a_blanked_macro_is_part_of_the_definition() {
+        for lang in [&C, &CPP] {
+            let src = "int before;\nLUA_API int (lua_gettop) (lua_State *L);\n  JSON(char *) parse(int a) { return 0; }\nSOME_MACRO\nint last;\n";
+            let ix = extract("a.h", src.as_bytes(), lang).unwrap();
+            let found: Vec<_> = ix
+                .nodes
+                .iter()
+                .map(|n| (n.name.as_str(), n.signature.as_str(), &src[n.span.start_byte as usize..n.span.end_byte as usize]))
+                .collect();
+            assert_eq!(
+                found,
+                [
+                    ("before", "int before", "int before;"),
+                    ("lua_gettop", "LUA_API int (lua_gettop) (lua_State *L)", "LUA_API int (lua_gettop) (lua_State *L);"),
+                    ("parse", "JSON(char *) parse(int a)", "JSON(char *) parse(int a) { return 0; }"),
+                    ("last", "int last", "int last;"),
+                ]
+            );
+        }
+        assert_eq!(marked("LUA_API int (lua_gettop) (lua_State *L);\n", "declaration"), ["lua_gettop"]);
+    }
+
+    #[test]
+    fn a_defaulted_member_out_of_line_is_a_definition() {
+        assert_eq!(marked("struct Foo { ~Foo(); };\nFoo::~Foo() = default;\n", "declaration"), ["~Foo"]);
+    }
+
+    #[test]
+    fn a_defines_signature_has_no_comment() {
+        assert_eq!(signatures("#define N 1 /* one */\n#define M 2 // two\n"), ["#define N 1", "#define M 2"]);
+    }
+
+    #[test]
+    fn a_pointer_typedef_leaves_the_struct_a_scope() {
+        assert_eq!(symbols("typedef struct { struct In { int a; } in; } Out, *OutPtr;\n"), ["struct Out", "type_alias OutPtr", "struct Out::In"]);
+    }
+
+    #[test]
+    fn constructors() {
+        let src = "struct Foo { Foo(); ~Foo(); void Bar(); };\nFoo::Foo() {}\nvoid Foo::Baz() {}\nclass URL { URL(); };\n";
+        assert_eq!(marked(src, "constructor"), ["Foo", "Foo", "URL"]);
+    }
+
+    #[test]
+    fn what_is_not_a_symbol() {
+        let src = "struct S { int field; int (*callback)(int); };\nenum E { ENUMERATOR };\nusing ns::x;\n\
+                   void f(int param) { int local; void proto(); struct Fwd; typedef int T; struct In { int y; } in; }\n\
+                   namespace { }\n#ifdef X\nint a;\n#endif\nextern \"C\" { int b; }\n";
+        assert_eq!(symbols(src), ["struct S", "enum E", "function f", "struct f::In", "variable a", "variable b"]);
+    }
+
+    #[test]
+    fn include_guards_are_not_symbols() {
+        let guard = "// c\n#pragma once\n#ifndef G_H\n#define G_H\nint x;\n#endif\n";
+        assert_eq!(symbols(guard), ["variable x"]);
+        for condition in ["#if !defined(G_H)", "#if !defined G_H"] {
+            assert_eq!(symbols(&format!("{condition}\n#define G_H\nint x;\n#endif\n")), ["variable x"]);
+        }
+        assert_eq!(symbols("#ifndef MAX\n#define MAX 10\n#endif\n"), ["macro MAX"]);
+        assert_eq!(symbols("int y;\n#ifndef G\n#define G\nint x;\n#endif\n"), ["variable y", "macro G", "variable x"]);
+        assert_eq!(symbols("#ifdef G\n#define G\nint x;\n#endif\n"), ["macro G", "variable x"]);
+    }
+
+    #[test]
+    fn untyped_definitions_are_macros_or_old_c() {
+        assert_eq!(symbols("TEST(Foo,\n     Bar) { run(); }\n"), ["function TEST(Foo, Bar)"]);
+        assert_eq!(symbols("main() {}\n"), ["function main"]);
+        assert_eq!(symbols("struct S { DECLARE_THINGS(S); };\n"), ["struct S"]);
+        let long = format!("TEST({}, B) {{}}\n", "a".repeat(100));
+        assert_eq!(index("a.cpp", &long).nodes[0].name.chars().count(), 80);
+    }
+
+    #[test]
+    fn references_are_the_final_name_and_its_qualifier() {
+        let src =
+            "void m() {\n  f(); a::b::g<T>(); ::f(); ::a::h(); this->i(); x.j<int>(); p->k(); (*fp)(); make()();\n  new ns::T<int>(); int(1);\n}\n";
+        assert_eq!(refs(src, EdgeKind::Calls), ["f", "a::b g", ":: f", "::a h", "this i", ". j", ". k", "make", "ns T"]);
+        let bases = "struct D : public ns::Base<int>, Other {};\n";
+        assert_eq!(refs(bases, EdgeKind::Implements), ["ns Base", "Other"]);
+        let generic = "template <typename T, class... U, int N, template <class> class C, class D = int>\nstruct S : T { T t; U u; C<int> c; D d; Real r; ns::T q; };\n";
+        assert_eq!(refs(generic, EdgeKind::References), ["Real", "ns T"]);
+        assert!(refs(generic, EdgeKind::Implements).is_empty());
+    }
+
+    #[test]
+    fn signatures_stop_before_the_body() {
+        let src = "struct A : B {\n  A()\n    : x(1) {}\n};\nvoid h() try {} catch (...) {}\nstruct X table[] = {\n  {1},\n};\n\
+                   #define MAX(a, b) \\\n  ((a) > (b) ? (a) : (b))\n#define N 1 // one\nint n = 3;\n";
+        assert_eq!(signatures(src), ["struct A : B", "A()", "void h()", "struct X table[]", "#define MAX(a, b)", "#define N 1", "int n = 3"]);
+    }
+
+    #[test]
+    fn docs_are_the_comments_above_not_beside() {
+        let doc = |src: &str| index("a.cpp", src).nodes.last().unwrap().doc.clone();
+        assert_eq!(doc("/*! Bang. */\nint a;\n").as_deref(), Some("Bang."));
+        assert_eq!(doc("//! One\n//! two\nint a;\n").as_deref(), Some("One\ntwo"));
+        assert_eq!(doc("int a; // trailing\nint b;\n"), None);
+        assert_eq!(doc("///< of a\n//!< more\n/**< and */\nint b;\n"), None);
+        assert_eq!(doc("/// T\ntemplate <class T>\nvoid f();\n").as_deref(), Some("T"));
+        assert_eq!(doc("/// C\nextern \"C\" int f(void);\n").as_deref(), Some("C"));
+        assert_eq!(doc("/// S\ntypedef struct Foo { int x; } Foo;\n").as_deref(), Some("S"));
+        assert_eq!(doc("/// v\nstruct S { int x; } v;\n").as_deref(), Some("v"));
+    }
+
+    #[test]
+    fn includes_and_usings_are_imports() {
+        let src = "#include \"a/b.h\"\n#include <a/b.h>\n#include CONFIG_H\nusing namespace a::b;\nusing a::b::f;\nnamespace fs = a::b;\nusing enum E;\n\
+                   void g() { using x::y; }\n";
+        let tree = parse(&CPP, src);
+        let imports: Vec<_> = CPP.imports(tree.root_node(), src.as_bytes()).into_iter().map(|i| (i.local, i.module, i.symbol, i.line)).collect();
+        let import = |local: &str, module: &str, symbol: Option<&str>, line| (local.to_string(), module.to_string(), symbol.map(String::from), line);
+        assert_eq!(
+            imports,
+            [
+                import("*", "\"a/b.h\"", None, 1),
+                import("*", "<a/b.h>", None, 2),
+                import("*", "a::b", None, 4),
+                import("f", "a::b", Some("f"), 5),
+                import("fs", "a::b", None, 6),
+                import("y", "x", Some("y"), 8),
+            ]
+        );
+    }
+
+    #[test]
+    fn r1_blanks_a_macro_between_class_and_name() {
+        assert_eq!(prepared("class API Foo {};"), "class     Foo {};");
+        assert_eq!(prepared("struct ALIGN(8) S final {};"), "struct          S final {};");
+        for kept in ["class URL final {};", "class URL : public B {};", "struct STAT st;", "enum class E {};"] {
+            assert_eq!(prepared(kept), kept);
+        }
+        assert_eq!(symbols("class EXPORT_API Y {};\n"), ["class Y"]);
+    }
+
+    #[test]
+    fn r2_blanks_a_line_holding_only_a_macro() {
+        assert_eq!(prepared("BEGIN_NS\nint a;\n  Q_OBJECT\nvoid f();"), "        \nint a;\n          \nvoid f();");
+        assert_eq!(prepared("#include <a>\nAPI\nint a;"), "#include <a>\n   \nint a;");
+        assert_eq!(prepared("/* c */\nONE\nTWO\nint a;"), "/* c */\n   \n   \nint a;");
+        let kept = ["enum { A,\nBB\n};", "int x =\nVALUE\n;", "{\nFIRST\n, b }", "{\nCALL\n(1); }", "a = b\nMASK\n| c;", "int\nNAME\n= 1;"];
+        for kept in kept {
+            assert_eq!(prepared(kept), kept);
+        }
+    }
+
+    #[test]
+    fn r3_blanks_a_macro_before_a_type() {
+        assert_eq!(prepared("EXPORT int foo(void);"), "       int foo(void);");
+        assert_eq!(prepared("static API const char *foo(void);"), "static     const char *foo(void);");
+        assert_eq!(prepared("LUA_API int (lua_gettop) (lua_State *L);"), "        int  lua_gettop  (lua_State *L);");
+        for kept in ["FILE *fp;", "BOOL foo(void);", "BOOL foo (void);", "HANDLE h;", "x = A B c;"] {
+            assert_eq!(prepared(kept), kept);
+        }
+    }
+
+    #[test]
+    fn r4_unwraps_a_type_in_a_macro() {
+        assert_eq!(prepared("CJSON_PUBLIC(cJSON *) cJSON_Parse(int x);"), "             cJSON *  cJSON_Parse(int x);");
+        for kept in ["CHECK(a == b) done(1);", "  x = CAST(int) f(1);", "DECLARE(Foo) bar;"] {
+            assert_eq!(prepared(kept), kept);
+        }
+    }
+
+    #[test]
+    fn r5_blanks_a_macro_before_a_body() {
+        assert_eq!(prepared("void f() NOEXCEPT {}"), "void f()          {}");
+        assert_eq!(prepared("void f() REQUIRES(mu) {}"), "void f()              {}");
+        for kept in ["void f() NOEXCEPT;", "void f() override {}"] {
+            assert_eq!(prepared(kept), kept);
+        }
+    }
+
+    #[test]
+    fn prepare_leaves_comments_literals_and_directives_alone() {
+        let src = "// class API Foo {\n/*\nEXPORT int f();\n*/\nchar *s = \"class API Foo {\";\nauto r = R\"x(\n)\"\nEXPORT int f();\n)x\";\n\
+                   #define D \\\n  class API Foo {\nint n = 1'000; char c = '\\'';\n";
+        assert!(matches!(CPP.prepare(src.as_bytes()), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn prepare_takes_linear_time() {
+        let src = "MACRO(".repeat(100_000) + &"\nA B\n".repeat(100_000);
+        assert_eq!(CPP.prepare(src.as_bytes()).len(), src.len());
+    }
+
+    #[test]
+    fn crlf_gives_the_same_names_and_clean_signatures() {
+        let src = "#define N 1\n/// Doc\n/// two\nstruct S {\n  void f();\n};\nAPI\nint g(int a,\n      int b) {}\n";
+        let crlf = src.replace('\n', "\r\n");
+        assert_eq!(symbols(&crlf), symbols(src));
+        assert_eq!(signatures(&crlf), signatures(src));
+        assert_eq!(index("a.cpp", &crlf).nodes[1].doc.as_deref(), Some("Doc\ntwo"));
+    }
+
+    #[test]
+    fn a_syntax_error_in_one_function_leaves_the_others() {
+        let found = symbols("void a() {}\nvoid b() { int = ; ) }\nvoid c() {}\n");
+        assert!(found.contains(&"function a".to_string()) && found.contains(&"function c".to_string()), "{found:?}");
+    }
+
+    #[test]
+    fn a_struct_in_an_alias_or_variable_is_not_named_under_it() {
+        let src = "typedef struct Foo { struct In { int x; } i; } Bar;\nstruct S { struct T { int y; } t; } v;\n";
+        assert_eq!(symbols(src), ["type_alias Bar", "struct Foo", "struct Foo::In", "variable v", "struct S", "struct S::T"]);
+    }
+}
