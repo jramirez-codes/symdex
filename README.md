@@ -135,12 +135,14 @@ code, which both formats send nearly as is.
 | C++ | `.cc` `.cpp` `.cxx` `.c++` `.hh` `.hpp` `.hxx` `.h++` `.ipp` `.tpp` `.inl` and `.h` | all of C's, classes, methods (in the class and out of line), constructors, destructors, operators, namespaces, templates, `using` aliases, concepts | `#include`, `using namespace`, `using` declarations, namespace aliases |
 
 A header's language can't be told from its extension, so every `.h` is read with the C++ grammar,
-which reads most C headers too. Include guards, enumerators and data members are not symbols, and
-an anonymous namespace adds nothing to the names in it. Extensions are matched in lowercase only:
-`FOO.C` or `Main.CPP` is not indexed.
+which reads most C headers too. Include guards, enumerators and data members are not symbols, and an
+anonymous namespace adds nothing to the names in it. A `#define` goes by its bare name wherever it
+is written, and a `friend` function belongs to the namespace, not the class. Extensions are matched
+in lowercase only: `FOO.C` or `Main.CPP` is not indexed.
 
-Signatures never include bodies; docs are the language's own (Rust `///`, JSDoc, Python
-docstrings, Go doc comments, the comments directly above a C or C++ symbol). A file with syntax errors still gives the symbols that parse.
+Signatures never include bodies; docs are the language's own (Rust `///`, JSDoc, Python docstrings,
+Go doc comments, the comments directly above a C or C++ symbol). A file with syntax errors still
+gives the symbols that parse.
 
 References (calls, types named, implementations) are resolved across files through each file's
 imports first. Every edge has a confidence that says how its target was found: 1.0 through an
@@ -155,20 +157,25 @@ is recorded at low confidence: an edge to each of up to five candidates, sharing
 **C and C++** have no build configuration here, so an `#include` makes everything in the files it
 matches (and in what they include) visible. A system header resolves to nothing, unless the
 repository has a file whose path ends in what is written (its own `string.h` is taken for
-`<string.h>`). A name is
-looked up as C++ does: in the enclosing classes and namespaces from the inside out, then through
-`using`. A qualified name that is found is 1.0 when it is visible and 0.95 when not, and 0.75 when
-only the end of a symbol's name matches it (outer namespaces left out); a bare name or
-a method call on a value is 0.9 in the same file, 0.85 when visible, else 0.6. When a function,
-method, type or variable is both declared and defined, references mean the definition: a call
-in `main.c` to `foo()`, declared in `foo.h`, is one edge to the `foo` in `foo.c`, and
-`get_symbol_source` by name returns that one too (give `file` to get the prototype). Another
-file's `static` function is never meant, and a macro named like a declared function gives way to
-it. A qualified name given to a tool may leave out outer namespaces (`Foo::bar` for `ns::Foo::bar`). Overloads stay ambiguous, a method call on a value goes by the
-method's name (the value's type isn't worked out), a base class's static member called through a
-derived class (`Derived::create()`) makes no edge, and calls inside a `#define` aren't seen. Macros
-aren't expanded: the usual export macros are read past, but an `#if` in the middle of a statement
-can cost the symbols around it their namespace, or hide them.
+`<string.h>`). A name is looked up as C++ does: in the enclosing classes and namespaces from the
+inside out, then through `using`. The body of a GoogleTest `TEST_F` is in its fixture class. A
+qualified name that is found is 1.0 when it is visible and 0.95 when not, and 0.75 when only the end
+of a symbol's name matches it (outer namespaces left out); a bare name or a method call on a value
+is 0.9 in the same file, 0.85 when visible, else 0.6.
+
+When a function, method, type or variable is both declared and defined, references mean the
+definition: a call in `main.c` to `foo()`, declared in `foo.h`, is one edge to the `foo` in `foo.c`,
+and `get_symbol_source` by name returns that one too (give `file` to get the prototype). `void
+Foo::bar() {}` under `using namespace ns` is the definition of `ns::Foo::bar`. Another file's
+`static` function is never meant, and a macro named like a declared function gives way to it. A
+qualified name given to a tool may leave out outer namespaces (`Foo::bar` for `ns::Foo::bar`).
+
+What it can't do: overloads stay ambiguous; a method call on a value goes by the method's name (the
+value's type isn't worked out); a base class's static member called through a derived class
+(`Derived::create()`) makes no edge; calls inside a `#define`, and names in the arguments of an
+annotation macro (`GUARDED_BY(mu)`), aren't seen. Macros aren't expanded: the usual export macros
+are read past, but an `#if` in the middle of a statement can cost the symbols around it their
+namespace, or hide them.
 
 ## Command-line usage
 

@@ -13,4 +13,10 @@
 (preproc_function_def name: (_) @name) @definition.macro
 
 (call_expression function: (_) @name) @reference.call
+; `ASSERT(a)` with no `;` and a call after it read as one declaration, `ASSERT(a) f(b);`.
+(macro_type_specifier name: (_) @name) @reference.call
+(compound_statement
+  (declaration
+    type: (macro_type_specifier)
+    declarator: (function_declarator declarator: (identifier) @name) @reference.call))
 (type_identifier) @name @reference.type

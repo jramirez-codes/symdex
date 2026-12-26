@@ -1796,6 +1796,9 @@ mod tests {
         let src = "DEFINE_int32(x, 1, \"h\")\nTEST(Foo, Bar) { run2(); }\nvoid f(int a) {\n  if (a) FOREACH(a, b) { run(2); }\n  ASSERT(a)\n  runx(a);\n}\n";
         assert_eq!(symbols(src), ["function TEST(Foo, Bar)", "function f"]);
         assert_eq!(refs(src, EdgeKind::Calls), ["run2", "FOREACH", "run", "ASSERT", "runx"]);
+        let in_c = index("a.c", "void f(int a) {\n  ASSERT(a)\n  runx(a);\n}\n").refs;
+        let calls: Vec<_> = in_c.iter().filter(|r| r.kind == EdgeKind::Calls).map(|r| r.name.as_str()).collect();
+        assert_eq!(calls, ["ASSERT", "runx"]);
         let above = "void g() {\n  BEGIN(setup())\n  struct T { int x; };\n}\n";
         assert_eq!(prepared(above), above);
     }
