@@ -108,7 +108,8 @@ pub fn append(file: &Path, entry: &Entry) -> std::io::Result<()> {
     line.push('\n');
     // Compaction may delete the file between the open and the lock: then open it again.
     for _ in 0..3 {
-        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(file)?;
+        // `read`: Windows refuses to lock a file opened only for appending.
+        let mut f = std::fs::OpenOptions::new().create(true).read(true).append(true).open(file)?;
         FileExt::lock_exclusive(&f)?;
         if is_at(&f, file) {
             return f.write_all(line.as_bytes());
