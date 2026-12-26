@@ -218,3 +218,15 @@ fn a_function_of_a_namespace_is_no_method() {
     repo.edit("a.h", header);
     assert_eq!(kinds(&repo), [NodeKind::Function, NodeKind::Method, NodeKind::Function]);
 }
+
+/// The class that befriends `a::helper` neither declares it nor takes its calls.
+#[test]
+fn a_qualified_friend_leaves_the_calls_to_the_real_function() {
+    let repo = Repo::new(&[
+        ("a.h", "namespace a { void helper(); }\nnamespace b { class Y { friend void a::helper(); }; }\n"),
+        ("a.cpp", "#include \"a.h\"\nvoid a::helper() {}\n"),
+        ("b.cpp", "#include \"a.h\"\nnamespace b { void go() { a::helper(); } }\n"),
+    ]);
+    assert_eq!(repo.calls("b.cpp::b::go"), ["a.cpp::a::helper"]);
+    assert_eq!(repo.find("helper"), "a.cpp::a::helper");
+}
