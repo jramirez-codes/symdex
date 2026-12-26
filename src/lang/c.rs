@@ -16,6 +16,7 @@
 
 use std::borrow::Cow;
 use std::ops::Range;
+use std::rc::Rc;
 
 use tree_sitter::Node;
 
@@ -124,12 +125,26 @@ impl Language for CFamily {
 
     fn imports(&self, root: Node<'_>, src: &[u8]) -> Vec<Import> {
         let mut imports = Vec::new();
-        let mut stack = vec![root];
-        while let Some(node) = stack.pop() {
+        // Each node with the namespaces and classes around it, and the end of its block.
+        let mut stack: Vec<(Node, Rc<str>, Option<u32>)> = vec![(root, Rc::from(""), None)];
+        while let Some((node, mut scope, mut block)) = stack.pop() {
             match node.kind() {
-                "preproc_include" | "using_declaration" | "namespace_alias_definition" => imports.extend(import(node, src)),
-                _ => stack.extend(named_children(node).into_iter().rev()),
+                "preproc_include" | "using_declaration" | "namespace_alias_definition" => {
+                    imports.extend(import(node, src, &scope, block));
+                    continue;
+                }
+                "namespace_definition" | "class_specifier" | "struct_specifier" | "union_specifier" => {
+                    // An anonymous one is no scope of its own.
+                    if let Some(name) = node.child_by_field_name("name") {
+                        let name = squash(&node_text(name, src));
+                        let name = name.split('<').next().unwrap_or_default();
+                        scope = if scope.is_empty() { Rc::from(name) } else { Rc::from(format!("{scope}::{name}")) };
+                    }
+                }
+                "compound_statement" => block = Some(node.end_position().row as u32 + 1),
+                _ => {}
             }
+            stack.extend(named_children(node).into_iter().rev().map(|child| (child, scope.clone(), block)));
         }
         imports
     }
@@ -690,7 +705,13 @@ fn doc(def: Node<'_>, src: &[u8]) -> Option<String> {
 }
 
 /// The import an `#include` or `using` line makes, as the table at the top of this file says.
-fn import(node: Node<'_>, src: &[u8]) -> Option<Import> {
+fn import(node: Node<'_>, src: &[u8], scope: &str, block: Option<u32>) -> Option<Import> {
+    // Where a `using` or alias holds, written after its module (see `resolve::c`).
+    let placed = |module: String| match block {
+        Some(end) => format!("{module}@#{end}"),
+        None if scope.is_empty() => module,
+        None => format!("{module}@{scope}"),
+    };
     let glob = |module: String| Import { local: Import::GLOB.to_string(), module, symbol: None, line: line(node) };
     let mut cursor = node.walk();
     let words: Vec<&str> = node.children(&mut cursor).map(|c| c.kind()).collect();
@@ -702,16 +723,16 @@ fn import(node: Node<'_>, src: &[u8]) -> Option<Import> {
         "namespace_alias_definition" => {
             let name = node.child_by_field_name("name")?;
             let target = named_children(node).into_iter().rfind(|&c| c != name && c.kind() != "comment")?;
-            Some(Import { local: node_text(name, src), module: squash(&node_text(target, src)), symbol: None, line: line(node) })
+            Some(Import { local: node_text(name, src), module: placed(squash(&node_text(target, src))), symbol: None, line: line(node) })
         }
         _ if words.contains(&"enum") => None,
         _ => {
             let target = named_children(node).into_iter().find(|c| matches!(c.kind(), "identifier" | "qualified_identifier"))?;
             if words.contains(&"namespace") {
-                return Some(glob(squash(&node_text(target, src))));
+                return Some(glob(placed(squash(&node_text(target, src)))));
             }
             let Name { receiver, name, .. } = split_name(target, src);
-            Some(Import { local: name.clone(), module: receiver?, symbol: Some(name), line: line(node) })
+            Some(Import { local: name.clone(), module: placed(receiver?), symbol: Some(name), line: line(node) })
         }
     }
 }
@@ -1661,7 +1682,7 @@ mod tests {
                 import("*", "a::b", None, 4),
                 import("f", "a::b", Some("f"), 5),
                 import("fs", "a::b", None, 6),
-                import("y", "x", Some("y"), 8),
+                import("y", "x@#8", Some("y"), 8),
             ]
         );
     }

@@ -43,6 +43,7 @@ mod c;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{PoisonError, RwLock};
 
 use rayon::prelude::*;
@@ -128,7 +129,7 @@ pub fn go_modules<'f>(root: &Path, files: impl IntoIterator<Item = &'f str>) -> 
 /// [`resolve`] over borrowed nodes: every reference but the imports.
 fn resolve_all(keys: &[Key], refs: &[RawRef], langs: &Languages, go_modules: &[(String, String)], c_files: &[String]) -> Vec<Edge> {
     let selected: Vec<&RawRef> = refs.iter().filter(|r| r.kind.is_reference()).collect();
-    let paired = c::pairings(keys, refs.iter(), c_files);
+    let paired = c::pairings(keys, refs.iter(), c_files, None).0;
     Resolver::new(&renamed(keys, &paired), refs, langs, go_modules, c_files, &paired).edges(&selected)
 }
 
@@ -139,11 +140,18 @@ fn renamed<'a>(keys: &[Key<'a>], paired: &'a HashMap<String, String>) -> Vec<Key
 
 /// The qualified name each out-of-line C or C++ definition among `nodes` (each with its marks)
 /// defines, by node id, where it isn't the node's own: the resolver's pairing, for name
-/// lookups. `refs` holds the imports, and `c_files` lists the indexed C and C++ files.
-pub fn pairings<'a>(nodes: &[(&'a Node, Marks)], refs: impl Iterator<Item = &'a RawRef>, c_files: &'a [String]) -> HashMap<String, String> {
+/// lookups. Only the nodes whose ids are in `only` are paired, among all of `nodes`. `refs` holds
+/// the imports, and `c_files` lists the indexed C and C++ files. Also how many files' includes
+/// were walked.
+pub fn pairings<'a>(
+    nodes: &[(&'a Node, Marks)],
+    only: &HashSet<&str>,
+    refs: impl Iterator<Item = &'a RawRef>,
+    c_files: &'a [String],
+) -> (HashMap<String, String>, usize) {
     let keys: Vec<Key> =
         nodes.iter().map(|&(n, marks)| Key { id: &n.id, kind: n.kind, name: &n.name, qual_name: &n.qual_name, file: &n.file, marks }).collect();
-    c::pairings(&keys, refs, c_files)
+    c::pairings(&keys, refs, c_files, Some(only))
 }
 
 pub use c::settle_kinds;
@@ -214,11 +222,28 @@ pub fn resolve_changed(nodes: &[Node], refs: &[RawRef], old: Vec<Edge>, changes:
         .collect();
     let references = || refs.iter().filter(|r| r.kind.is_reference());
     let current_froms: HashSet<&str> = references().map(|r| r.from.as_str()).collect();
+    let aliases: HashMap<&str, &str> =
+        keys.iter().filter(|k| k.kind == NodeKind::TypeAlias && c::is_c_file(k.file)).map(|k| (k.id, k.name)).collect();
+    let mut leads: HashMap<&str, Vec<&str>> = HashMap::new();
+    for r in refs.iter().filter(|r| r.kind == EdgeKind::References) {
+        if let Some(&alias) = aliases.get(r.from.as_str()) {
+            leads.entry(&r.name).or_default().push(alias);
+        }
+    }
+    let mut names: HashSet<&str> = changes.names.iter().map(String::as_str).collect();
+    let mut queue: Vec<&str> = names.iter().copied().collect();
+    while let Some(name) = queue.pop() {
+        for &alias in leads.get(name).into_iter().flatten() {
+            if names.insert(alias) {
+                queue.push(alias);
+            }
+        }
+    }
     // In C and C++ a changed name can also change what another node is paired to, or whether a
     // reference is inside a class, when it names one of the scopes around that node.
     // (`TEST_F(Fixture, Name)` is in the scope `Fixture`).
     let scoped = |qual_name: &str| {
-        let changed = |s: &str| changes.names.contains(s.trim());
+        let changed = |s: &str| names.contains(s.trim());
         qual_name.split("::").any(|s| changed(s.split('#').next().unwrap_or(s)) || s.contains('(') && s.split(['(', ',', ')']).any(changed))
     };
     let renamed_too: HashSet<&str> = keys.iter().filter(|k| c::is_c_file(k.file) && scoped(k.qual_name)).map(|k| k.name).collect();
@@ -240,7 +265,7 @@ pub fn resolve_changed(nodes: &[Node], refs: &[RawRef], old: Vec<Edge>, changes:
     let mut edges = if selected.is_empty() {
         Vec::new()
     } else {
-        let paired = c::pairings(&keys, refs.iter(), &changes.c_files);
+        let paired = c::pairings(&keys, refs.iter(), &changes.c_files, None).0;
         Resolver::new(&renamed(&keys, &paired), refs, langs, &changes.go_modules, &changes.c_files, &paired).edges(&selected)
     };
     // The kept and the new edges have disjoint `from`s, so they never collide.
@@ -332,6 +357,14 @@ struct Resolver<'a> {
     modules: RwLock<HashMap<(String, String), Vec<String>>>,
     /// C++ out-of-line definitions' paired names, by node id.
     paired: &'a HashMap<String, String>,
+    /// The kind of every C and C++ node, by id.
+    kinds: HashMap<&'a str, NodeKind>,
+    /// What each C and C++ type alias names, by the alias's id.
+    aliased: HashMap<&'a str, Vec<&'a RawRef>>,
+    /// The candidates of each name C and C++ refer to, by reference kind and name.
+    pools: RwLock<HashMap<(&'static str, String), c::SharedPool<'a>>>,
+    /// How many candidates were looked through: what tests of speed count.
+    work: AtomicUsize,
 }
 
 impl<'a> Resolver<'a> {
@@ -372,7 +405,26 @@ impl<'a> Resolver<'a> {
         if !go_modules.is_empty() {
             files = files.with_go_modules(go_modules.to_vec());
         }
-        Resolver { langs, files, file_langs, by_name, by_qual_name, imports, modules: RwLock::default(), paired }
+        let c_nodes = || nodes.iter().filter(|n| file_langs[n.file].1 == Some(c::FAMILY));
+        let kinds: HashMap<&str, NodeKind> = c_nodes().map(|n| (n.id, n.kind)).collect();
+        let mut aliased: HashMap<&str, Vec<&RawRef>> = HashMap::new();
+        for r in refs.iter().filter(|r| r.kind == EdgeKind::References && kinds.get(r.from.as_str()) == Some(&NodeKind::TypeAlias)) {
+            aliased.entry(&r.from).or_default().push(r);
+        }
+        Resolver {
+            langs,
+            files,
+            file_langs,
+            by_name,
+            by_qual_name,
+            imports,
+            modules: RwLock::default(),
+            paired,
+            kinds,
+            aliased,
+            pools: RwLock::default(),
+            work: AtomicUsize::new(0),
+        }
     }
 
     /// The edges `refs` make, resolved in parallel: one per (from, to, kind), in that order, with
@@ -405,6 +457,11 @@ impl<'a> Resolver<'a> {
             edge.1 = edge.1.max(confidence);
         }
         edges.into_iter().map(|((from, to, _), (kind, confidence))| Edge { kind, from: from.to_string(), to: to.to_string(), confidence }).collect()
+    }
+
+    /// Count `n` candidates looked through.
+    fn count(&self, n: usize) {
+        self.work.fetch_add(n, Ordering::Relaxed);
     }
 
     fn lang(&self, file: &str) -> Option<&'a dyn Language> {

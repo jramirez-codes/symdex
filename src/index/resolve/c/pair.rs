@@ -51,6 +51,31 @@ impl<'a> Includes<'a> {
     }
 }
 
+/// Where a `using` or namespace alias holds. The extractor writes it after the module, so that
+/// an import's record keeps its shape: `std@ns::Foo` inside a namespace or class, `std@#12` in a
+/// block that ends on line 12.
+#[derive(Clone, Copy)]
+pub enum Place<'a> {
+    /// In the namespace or class of this qualified name, and all inside it; `""`, the whole file.
+    Scope(&'a str),
+    /// From its line to this one.
+    Block(u32),
+}
+
+/// An import's module, without where it holds.
+pub fn placed(module: &str) -> (&str, Place<'_>) {
+    let Some((module, place)) = module.rsplit_once('@') else { return (module, Place::Scope("")) };
+    match place.strip_prefix('#').and_then(|line| line.parse().ok()) {
+        Some(end) => (module, Place::Block(end)),
+        None => (module, Place::Scope(place)),
+    }
+}
+
+/// Whether `r` is an import that holds in a block only.
+pub fn in_block(r: &RawRef) -> bool {
+    r.qualifier.as_deref().is_some_and(|q| !q.starts_with(['"', '<']) && q.contains("@#"))
+}
+
 /// `name` inside `scope`.
 pub fn join(scope: &str, name: &str) -> String {
     if scope.is_empty() { name.to_string() } else { format!("{scope}::{name}") }
@@ -147,30 +172,45 @@ impl Scope<'_, '_> {
     fn pair(&self, definition: &Key, seen: &HashSet<&str>) -> Option<String> {
         let scope: Vec<&str> = scope_of(definition).split("::").filter(|s| !s.is_empty()).collect();
         let (enclosing, written) = scope.split_at(scope.len().checked_sub(definition.marks.written.into())?);
-        let imports = self.imports.get(definition.file).map_or(&[][..], Vec::as_slice);
-        let aliases = || imports.iter().filter(|i| !i.is_glob() && i.symbol.is_none() && !i.module.starts_with(['"', '<']));
+        // The `using`s and aliases that hold where the definition is written.
+        let around: Vec<String> = (0..=enclosing.len()).map(|depth| enclosing[..depth].join("::")).collect();
+        let imports: Vec<(&Import, &str)> = self
+            .imports
+            .get(definition.file)
+            .into_iter()
+            .flatten()
+            .filter(|i| !i.module.starts_with(['"', '<']))
+            .filter_map(|&i| match placed(&i.module) {
+                (module, Place::Scope(scope)) if around.iter().any(|a| a == scope) => Some((i, module.trim_start_matches("::"))),
+                _ => None,
+            })
+            .collect();
         let mut path = written.join("::");
-        if let Some(alias) = aliases().find(|a| written.first() == Some(&a.local.as_str())) {
-            path = join(alias.module.trim_start_matches("::"), &written[1..].join("::"));
-            path = path.trim_end_matches("::").to_string();
+        if let Some((_, namespace)) = imports.iter().find(|(i, _)| !i.is_glob() && i.symbol.is_none() && written.first() == Some(&i.local.as_str())) {
+            path = join(namespace, &written[1..].join("::")).trim_end_matches("::").to_string();
         }
         let name = join(&path, definition.name);
 
         // The innermost enclosing namespace that declares it wins.
-        for depth in (1..=enclosing.len()).rev() {
-            let inside = join(&enclosing[..depth].join("::"), &name);
+        for scope in around.iter().rev().filter(|s| !s.is_empty()) {
+            let inside = join(scope, &name);
             if self.declares(definition, &inside, seen) {
                 return Some(inside);
             }
         }
 
-        let mut names = BTreeSet::from([name.clone()]);
-        for import in imports {
-            let module = import.module.trim_start_matches("::");
-            if import.is_glob() && !import.module.starts_with(['"', '<']) {
-                names.extend((0..=enclosing.len()).map(|depth| join(&enclosing[..depth].join("::"), &join(module, &name))));
-            } else if import.symbol.is_some() && path.split("::").next() == Some(import.local.as_str()) {
-                names.insert(join(module, &name));
+        // The namespaces whose names are in reach: each `using namespace` may name one inside
+        // another.
+        let used: Vec<&str> = imports.iter().filter(|(i, _)| i.is_glob()).map(|&(_, module)| module).collect();
+        let mut reach: BTreeSet<String> = around.iter().cloned().collect();
+        for _ in 0..used.len().min(3) {
+            let more: Vec<String> = reach.iter().flat_map(|outer| used.iter().map(move |n| join(outer, n))).collect();
+            reach.extend(more);
+        }
+        let mut names: BTreeSet<String> = reach.iter().map(|scope| join(scope, &name)).collect();
+        for (import, module) in &imports {
+            if !import.is_glob() && import.symbol.is_some() && path.split("::").next() == Some(import.local.as_str()) {
+                names.extend(reach.iter().map(|scope| join(scope, &join(module, &name))));
             }
         }
         let mut declared = names.into_iter().filter(|n| self.declares(definition, n, seen));
@@ -180,13 +220,21 @@ impl Scope<'_, '_> {
 }
 
 /// The qualified name each out-of-line definition among `keys` defines, by node id, where it
-/// isn't the node's own. `refs` holds the files' imports (and may hold anything else), and
-/// `files` lists the indexed C and C++ files.
-pub fn pairings<'a>(keys: &[Key<'a>], refs: impl Iterator<Item = &'a RawRef>, files: &'a [String]) -> HashMap<String, String> {
-    let written = |k: &Key| k.marks.written > 0 && !k.marks.declaration && is_c_file(k.file);
-    if !keys.iter().any(written) {
-        return HashMap::new();
+/// isn't the node's own; only of those in `only`, if given. `refs` holds the files' imports (and
+/// may hold anything else), and `files` lists the indexed C and C++ files. Also how many files'
+/// includes were walked.
+pub fn pairings<'a>(
+    keys: &[Key<'a>],
+    refs: impl Iterator<Item = &'a RawRef>,
+    files: &'a [String],
+    only: Option<&HashSet<&str>>,
+) -> (HashMap<String, String>, usize) {
+    let written = |k: &Key| k.marks.written > 0 && !k.marks.declaration && is_c_file(k.file) && only.is_none_or(|o| o.contains(k.id));
+    let mut definitions: Vec<&Key> = keys.iter().filter(|k| written(k)).collect();
+    if definitions.is_empty() {
+        return (HashMap::new(), 0);
     }
+    definitions.sort_by_key(|k| (k.file, k.id));
     let imports: Vec<(&str, Import)> =
         refs.filter(|r| is_c_file(&r.file)).filter_map(|r| Some((r.file.as_str(), Import::from_raw_ref(r)?))).collect();
     let known: HashSet<&str> = keys.iter().map(|k| k.file).chain(imports.iter().map(|(f, _)| *f)).collect();
@@ -200,17 +248,21 @@ pub fn pairings<'a>(keys: &[Key<'a>], refs: impl Iterator<Item = &'a RawRef>, fi
         scope.imports.entry(file).or_default().push(import);
     }
 
-    let mut seen: HashMap<&str, HashSet<&str>> = HashMap::new();
+    let mut walked = 0;
     let mut paired = HashMap::new();
     // The types among them, by file and written name: their members are named under them.
     let mut types: HashMap<(&str, &str), String> = HashMap::new();
-    for key in keys.iter().filter(|k| written(k)) {
-        let seen = seen.entry(key.file).or_insert_with(|| includes.closure(key.file));
-        if let Some(name) = scope.pair(key, seen).filter(|name| name != key.qual_name) {
-            if key.kind.is_type() {
-                types.insert((key.file, key.qual_name), name.clone());
+    // A file at a time, so that only one file's includes are held.
+    for of_file in definitions.chunk_by(|a, b| a.file == b.file) {
+        let seen = includes.closure(of_file[0].file);
+        walked += 1;
+        for key in of_file {
+            if let Some(name) = scope.pair(key, &seen).filter(|name| name != key.qual_name) {
+                if key.kind.is_type() {
+                    types.insert((key.file, key.qual_name), name.clone());
+                }
+                paired.insert(key.id.to_string(), name);
             }
-            paired.insert(key.id.to_string(), name);
         }
     }
     if !types.is_empty() {
@@ -221,5 +273,5 @@ pub fn pairings<'a>(keys: &[Key<'a>], refs: impl Iterator<Item = &'a RawRef>, fi
             }
         }
     }
-    paired
+    (paired, walked)
 }
