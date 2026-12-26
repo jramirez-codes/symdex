@@ -270,7 +270,10 @@ pub fn drop_stand_ins(store: &dyn Store, name: &str, nodes: Vec<Node>) -> Result
         return Ok(nodes);
     }
     let marks = nodes.iter().map(|n| store.marks(&n.id)).collect::<Result<Vec<_>>>()?;
-    let key = |n: &Node| (n.qual_name.clone(), kind_class(n.kind));
+    // An out-of-line definition is of what it was paired to.
+    let paired = store.pairings(&nodes)?;
+    let qual_name = |n: &Node| paired.get(&n.id).unwrap_or(&n.qual_name).clone();
+    let key = |n: &Node| (qual_name(n), kind_class(n.kind));
     // Where each thing is defined: the file, and what declarations elsewhere mean it: any (`None`),
     // or for an internal one those in files of that name.
     let mut defined: HashSet<(_, Option<&str>)> = HashSet::new();
@@ -612,7 +615,7 @@ mod tests {
         (dir, store)
     }
 
-    const DEF: Marks = Marks { declaration: false, internal: false, constructor: false };
+    const DEF: Marks = Marks { declaration: false, internal: false, constructor: false, written: 0 };
     const DECL: Marks = Marks { declaration: true, ..DEF };
 
     fn found(store: &SnapshotStore, name: &str, file: Option<&str>) -> Result<String> {
