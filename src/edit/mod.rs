@@ -61,8 +61,9 @@ pub fn replace_symbol(store: &mut dyn Store, langs: &Languages, selector: &Symbo
     let new_len = new_bytes.len() - (target.bytes.len() - old_len);
     let new_end = old.span.start_byte + new_len as u32;
     let outcome = after_write(store, langs, &old, new_end);
-    // A failed reindex leaves nothing to compare with; `note` says that it failed.
-    let removed = if outcome.is_ok() { gone(store, &old, new_end, held)? } else { Vec::new() };
+    // A failed reindex leaves nothing to compare with; `note` says that it failed. The file is
+    // written by now, so failing to compare must not make the edit look undone.
+    let removed = if outcome.is_ok() { gone(store, &old, new_end, held).unwrap_or_default() } else { Vec::new() };
     Ok(Replaced { removed, ..written(old, &target.file, outcome) })
 }
 
