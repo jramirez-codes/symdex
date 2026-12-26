@@ -176,9 +176,13 @@ value's type isn't worked out); a base class's static member called through a de
 gives it (`ns::Foo::bar` above) only when that name is typed in full, not part of it; a definition
 in a file that doesn't include the header declaring it (an `.inl`) isn't paired with that
 declaration unless its name is written in full; `Derived::f()` doesn't follow a `using Base::f;` in
-`Derived`; calls inside a `#define`, and names in the arguments of an annotation macro
-(`GUARDED_BY(mu)`), aren't seen. Macros aren't expanded: the usual export macros are read past, but
-an `#if` in the middle of a statement can cost the symbols around it their namespace, or hide them.
+`Derived`; calls inside a `#define`, names in the arguments of an annotation macro
+(`GUARDED_BY(mu)`) and macro calls on lines of their own above a method (`Q_PROPERTY(...)`) aren't
+seen; a C++ function pointer with an empty parameter list and a value (`void (*f)() = NULL;`) isn't
+found. Macros aren't expanded: the usual export macros are read past, but code the parser can't read
+without expanding them, such as a comparison in a macro's arguments inside `template <...>`, or an
+`#if` in the middle of a statement or whose branches each open a brace, can cost the symbols around
+it their namespace, or hide them.
 
 ## Command-line usage
 
