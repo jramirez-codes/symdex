@@ -179,3 +179,25 @@ fn an_include_of_a_file_that_is_not_c_is_not_followed() {
     let mut repo = Repo::new(&[("f.cpp", definitions), ("m.cpp", "#include \"gen.py\"\nvoid go() { f(); }\n"), ("gen.py", "x = 1\n")]);
     repo.edit("gen.py", "from ns import *\n");
 }
+
+/// GoogleTest derives a class from the fixture around the body of each `TEST_F`.
+#[test]
+fn a_test_is_inside_its_fixture() {
+    let fixture = "namespace n { struct DBTest { void Put(int k); void Reopen(); }; struct Model { void Put(int k); void Drop(); }; }\n";
+    let mut repo = Repo::new(&[
+        ("fixture.h", fixture),
+        ("t.cpp", "#include \"fixture.h\"\nnamespace n {\nTEST_F(DBTest, Writes) { Put(1); Reopen(); }\nTEST(DBTest, Plain) { Put(1); }\n}\n"),
+    ]);
+    let test = "t.cpp::n::TEST_F(DBTest, Writes)";
+    let both = ["fixture.h::n::DBTest::Put", "fixture.h::n::DBTest::Reopen"];
+    assert_eq!(repo.calls(test), both);
+    assert!(repo.calls("t.cpp::n::TEST(DBTest, Plain)").is_empty());
+    // Its own names come first.
+    repo.edit("u.cpp", "TEST_F(Env, One) { struct State {}; State s; }\nTEST_F(Env, Two) { struct State {}; State s; }\nstruct Env {};\n");
+    let uses = edges(&repo.store).into_iter().filter(|e| e.contains("One") && e.contains("State")).count();
+    assert_eq!(uses, 1);
+    repo.edit("fixture.h", &fixture.replace("DBTest", "Other"));
+    assert!(repo.calls(test).is_empty());
+    repo.edit("fixture.h", fixture);
+    assert_eq!(repo.calls(test), both);
+}

@@ -27,6 +27,8 @@
 //! Before all this, an out-of-line definition takes the qualified name of what it defines
 //! ([`pairings`]).
 //!
+//! The body of a GoogleTest `TEST_F(Fixture, Name)` is in the class `Fixture`.
+//!
 //! Every lookup is by the reference's own name, which is what lets
 //! [`resolve_changed`](super::resolve_changed) redo only the references of changed names. What
 //! a file sees is the exception: see [`visibility_changed`].
@@ -121,7 +123,13 @@ impl<'r, 'a> View<'r, 'a> {
         let found = if candidates.is_empty() {
             Vec::new()
         } else {
-            let scopes = scopes(from);
+            let fixture = fixture(from);
+            let mut scopes = scopes(from);
+            if let Some(fixture) = &fixture {
+                // Between the test and the namespace it is in.
+                let outside = scopes.iter().position(|s| !s.contains('(')).unwrap_or(scopes.len());
+                scopes.insert(outside, fixture);
+            }
             let (set, found) = match r.qualifier.as_deref() {
                 None => (self.bare(&candidates, &r.name, &scopes), Found::Name),
                 Some("this") => (member(&candidates, &r.name, &scopes), Found::Name),
@@ -331,6 +339,17 @@ fn by_entity<'a>(nodes: &[&'a Key<'a>]) -> BTreeMap<(&'a str, u8), Vec<&'a Key<'
         entities.entry((node.qual_name, class(node.kind))).or_default().push(node);
     }
     entities
+}
+
+/// `ns::Fixture` for something in GoogleTest's `ns::TEST_F(Fixture, Name)`, whose body is that of a
+/// method of a class derived from the fixture. A plain `TEST` has none.
+fn fixture(name: &str) -> Option<String> {
+    let (before, arguments) = name.split_once('(')?;
+    let (scope, test) = before.rsplit_once("::").unwrap_or(("", before));
+    if !test.ends_with("TEST_F") && !test.ends_with("TEST_P") && test != "TYPED_TEST" {
+        return None;
+    }
+    Some(join(scope, arguments.split([',', ')']).next()?.trim()))
 }
 
 /// A qualified name and those of the scopes around it, innermost first, ending with the global one.

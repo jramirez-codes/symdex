@@ -214,7 +214,11 @@ pub fn resolve_changed(nodes: &[Node], refs: &[RawRef], old: Vec<Edge>, changes:
     let current_froms: HashSet<&str> = references().map(|r| r.from.as_str()).collect();
     // In C and C++ a changed name can also change what another node is paired to, or whether a
     // reference is inside a class, when it names one of the scopes around that node.
-    let scoped = |qual_name: &str| qual_name.split("::").any(|s| changes.names.contains(s.split('#').next().unwrap_or(s)));
+    // (`TEST_F(Fixture, Name)` is in the scope `Fixture`).
+    let scoped = |qual_name: &str| {
+        let changed = |s: &str| changes.names.contains(s.trim());
+        qual_name.split("::").any(|s| changed(s.split('#').next().unwrap_or(s)) || s.contains('(') && s.split(['(', ',', ')']).any(changed))
+    };
     let renamed_too: HashSet<&str> = keys.iter().filter(|k| c::is_c_file(k.file) && scoped(k.qual_name)).map(|k| k.name).collect();
     let in_scope =
         |r: &RawRef| c::is_c_file(&r.file) && (renamed_too.contains(r.name.as_str()) || r.from.strip_prefix(r.file.as_str()).is_some_and(scoped));
