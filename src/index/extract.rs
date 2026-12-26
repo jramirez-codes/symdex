@@ -153,6 +153,19 @@ pub fn extract_with_query(rel: &str, src: &[u8], lang: &dyn Language, query: &tr
 /// The definitions, in source order (outer before inner), with the byte ranges of their names.
 type Definitions = (Vec<(Range<usize>, Definition)>, HashSet<Range<usize>>);
 
+/// The bytes of definition node `node`. The C grammars end a `#define` after its newline, which is
+/// not part of the symbol: a replacement for it would join the next line.
+fn definition_range(node: tree_sitter::Node<'_>, src: &[u8]) -> Range<usize> {
+    let mut range = node.byte_range();
+    if node.kind().starts_with("preproc_") && src[range.clone()].ends_with(b"\n") {
+        range.end -= 1;
+        if src[range.clone()].ends_with(b"\r") {
+            range.end -= 1;
+        }
+    }
+    range
+}
+
 /// Run `query` over `tree` and sort what it captures into definitions and references.
 fn captures(tree: &tree_sitter::Tree, src: &[u8], lang: &dyn Language, query: &tree_sitter::Query) -> (Definitions, Vec<Reference>) {
     let names = query.capture_names();
@@ -182,15 +195,16 @@ fn captures(tree: &tree_sitter::Tree, src: &[u8], lang: &dyn Language, query: &t
             }
             for Declared { kind, name, name_bytes, node, receiver, marks, is_scope } in lang.definitions(node, name, kind, src) {
                 name_ranges.insert(name_bytes.clone());
+                let range = definition_range(node, src);
                 let definition = Definition {
                     kind,
                     name,
                     name_bytes,
                     span: Span {
                         start_line: node.start_position().row as u32 + 1,
-                        end_line: node.end_position().row as u32 + 1,
-                        start_byte: node.start_byte() as u32,
-                        end_byte: node.end_byte() as u32,
+                        end_line: node.end_position().row as u32 + 1 - u32::from(range.end < node.end_byte()),
+                        start_byte: range.start as u32,
+                        end_byte: range.end as u32,
                     },
                     signature: lang.signature(node, src),
                     doc: lang.doc(node, src),
@@ -198,7 +212,7 @@ fn captures(tree: &tree_sitter::Tree, src: &[u8], lang: &dyn Language, query: &t
                     marks,
                     is_scope,
                 };
-                definitions.push((node.byte_range(), definition));
+                definitions.push((range, definition));
             }
         } else if let Some(kind) = EdgeKind::from_capture(tag)
             && let Some(named) = lang.reference(name, qualifier, src)
