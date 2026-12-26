@@ -21,6 +21,8 @@
 //!    header that declares them win, and in one file only the first (`#ifdef` branches),
 //!    except for C++ functions, which may be overloads.
 //!
+//! A macro named like a declared function is passed over for the function.
+//!
 //! Every lookup is by the reference's own name, which is what lets
 //! [`resolve_changed`](super::resolve_changed) redo only the references of changed names. What
 //! a file sees is the exception: see [`visibility_changed`].
@@ -217,6 +219,7 @@ impl<'r, 'a> View<'r, 'a> {
 
     /// Steps 3 and 4: the edges to the nearest of `set`, declarations replaced by definitions.
     fn pick(&self, set: &[&'a Key<'a>], found: Found) -> Vec<(&'a Key<'a>, f32)> {
+        let set = &without_wrappers(set);
         let own: Vec<_> = set.iter().copied().filter(|n| n.file == self.file).collect();
         let (taken, near, bare_confidence) = if !own.is_empty() {
             (own, true, CONFIDENCE_SAME_FILE)
@@ -368,6 +371,14 @@ fn beside<'a>(found: Vec<&'a Key<'a>>, declared: &[&str]) -> Vec<&'a Key<'a>> {
         kept = matching(|a, b| dir_stem(a).1 == dir_stem(b).1);
     }
     if kept.is_empty() { found } else { kept }
+}
+
+/// `set` without the macros named like a function it has a declaration of. Such a macro wraps the
+/// function (`#define setopt(h, o, v) setopt(h, o, v)`) or stands in for it in some builds.
+fn without_wrappers<'a>(set: &[&'a Key<'a>]) -> Vec<&'a Key<'a>> {
+    let is_wrapper =
+        |n: &Key| n.kind == NodeKind::Macro && set.iter().any(|f| f.kind == NodeKind::Function && f.marks.declaration && f.qual_name == n.qual_name);
+    set.iter().copied().filter(|n| !is_wrapper(n)).collect()
 }
 
 /// Where a node is among those of its name in its file: the id's `#n`.

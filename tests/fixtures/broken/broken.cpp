@@ -14,6 +14,8 @@ public:
 
 PROJECT_END_NAMESPACE
 
-int broken( { return +; }
+int broken() { return +; }
 
 int after() { return 2; }
+
+int unclosed( { return 3; }

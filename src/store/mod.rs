@@ -108,7 +108,8 @@ pub trait Store: Send {
     }
 
     /// Nodes whose name or qualified name is exactly `name`, only in `file` if given, at most
-    /// `limit`, sorted by id.
+    /// `limit`, sorted by id. If there are none, the C and C++ nodes whose qualified name ends in
+    /// `::` and `name`, a path that leaves out an outer namespace.
     fn nodes_named(&self, name: &str, file: Option<&str>, limit: usize) -> Result<Vec<Node>>;
 
     /// Call `visit` with every node, in no particular order, without copying any.

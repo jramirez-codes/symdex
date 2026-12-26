@@ -361,7 +361,8 @@ fn declarators<'t>(def: Node<'t>, src: &[u8]) -> Vec<Declared<'t>> {
         };
         let external = has_word(def, src, &["extern"]) || def.parent().is_some_and(is_braceless_linkage);
         let marks = Marks {
-            declaration: if d.function { !definition } else { external && child.kind() != "init_declarator" },
+            // `Foo::~Foo() = default;` is a definition too.
+            declaration: if d.function { !definition && child.kind() != "init_declarator" } else { external && child.kind() != "init_declarator" },
             internal: anonymous || is_static && member_of.is_none(),
             constructor,
         };
@@ -565,7 +566,7 @@ fn signature(def: Node<'_>, src: &[u8]) -> String {
             if let Some(value) = inner.child_by_field_name("value") {
                 let tokens = lex(&src[value.byte_range()]);
                 let comment = tokens.iter().find(|t| matches!(t.what, Lexeme::LineComment | Lexeme::BlockComment));
-                end = comment.map_or(end, |c| value.start_byte() + c.start);
+                end = comment.map_or(value.end_byte(), |c| value.start_byte() + c.start);
             }
         }
         "type_definition" | "declaration" | "field_declaration" => {
@@ -868,8 +869,11 @@ impl<'s> Code<'s> {
         (self.is_word(name) && self.text(name) != b"final" && opens).then_some((i + 1, end))
     }
 
-    /// R3: `EXPORT int foo(`, at the start of a line. The macro's token.
-    fn before_type(&self, i: usize) -> Option<usize> {
+    /// R3: `EXPORT int foo(` or `EXPORT int (foo)(`, at the start of a line. The macro's token,
+    /// and those of any parentheses around the name: without them the C++ grammar takes the
+    /// line for an expression. (`int (foo)(T *x);` with no macro stays one, and gives no symbol:
+    /// here it can't be told from a call.)
+    fn before_type(&self, i: usize) -> Option<(usize, Option<(usize, usize)>)> {
         if !self.starts_line(i) {
             return None;
         }
@@ -885,7 +889,7 @@ impl<'s> Code<'s> {
             name += 1;
         }
         let parenthesized = self.text(name) == b"(" && self.is_word(name + 1) && self.text(name + 2) == b")" && self.text(name + 3) == b"(";
-        (self.is_word(name) || parenthesized).then_some(at)
+        if parenthesized { Some((at, Some((name, name + 2)))) } else { self.is_word(name).then_some((at, None)) }
     }
 
     /// R4: `EXPORT(type) name(`, at the start of a line. The `)` closing the macro.
@@ -919,8 +923,12 @@ fn blank_macros(src: &[u8]) -> Cow<'_, [u8]> {
         if let Some((first, last)) = code.after_class_key(i) {
             tokens(first, last);
         }
-        if let Some(at) = code.before_type(i) {
+        if let Some((at, parentheses)) = code.before_type(i) {
             tokens(at, at);
+            if let Some((open, close)) = parentheses {
+                tokens(open, open);
+                tokens(close, close);
+            }
         }
         if let Some(close) = code.around_type(i) {
             tokens(i, i + 1);
@@ -1140,6 +1148,44 @@ mod tests {
     }
 
     #[test]
+    fn a_blanked_macro_is_part_of_the_definition() {
+        for lang in [&C, &CPP] {
+            let src = "int before;\nLUA_API int (lua_gettop) (lua_State *L);\n  JSON(char *) parse(int a) { return 0; }\nSOME_MACRO\nint last;\n";
+            let ix = extract("a.h", src.as_bytes(), lang).unwrap();
+            let found: Vec<_> = ix
+                .nodes
+                .iter()
+                .map(|n| (n.name.as_str(), n.signature.as_str(), &src[n.span.start_byte as usize..n.span.end_byte as usize]))
+                .collect();
+            assert_eq!(
+                found,
+                [
+                    ("before", "int before", "int before;"),
+                    ("lua_gettop", "LUA_API int (lua_gettop) (lua_State *L)", "LUA_API int (lua_gettop) (lua_State *L);"),
+                    ("parse", "JSON(char *) parse(int a)", "JSON(char *) parse(int a) { return 0; }"),
+                    ("last", "int last", "int last;"),
+                ]
+            );
+        }
+        assert_eq!(marked("LUA_API int (lua_gettop) (lua_State *L);\n", "declaration"), ["lua_gettop"]);
+    }
+
+    #[test]
+    fn a_defaulted_member_out_of_line_is_a_definition() {
+        assert_eq!(marked("struct Foo { ~Foo(); };\nFoo::~Foo() = default;\n", "declaration"), ["~Foo"]);
+    }
+
+    #[test]
+    fn a_defines_signature_has_no_comment() {
+        assert_eq!(signatures("#define N 1 /* one */\n#define M 2 // two\n"), ["#define N 1", "#define M 2"]);
+    }
+
+    #[test]
+    fn a_pointer_typedef_leaves_the_struct_a_scope() {
+        assert_eq!(symbols("typedef struct { struct In { int a; } in; } Out, *OutPtr;\n"), ["struct Out", "type_alias OutPtr", "struct Out::In"]);
+    }
+
+    #[test]
     fn constructors() {
         let src = "struct Foo { Foo(); ~Foo(); void Bar(); };\nFoo::Foo() {}\nvoid Foo::Baz() {}\nclass URL { URL(); };\n";
         assert_eq!(marked(src, "constructor"), ["Foo", "Foo", "URL"]);
@@ -1251,7 +1297,7 @@ mod tests {
     fn r3_blanks_a_macro_before_a_type() {
         assert_eq!(prepared("EXPORT int foo(void);"), "       int foo(void);");
         assert_eq!(prepared("static API const char *foo(void);"), "static     const char *foo(void);");
-        assert_eq!(prepared("LUA_API int (lua_gettop) (lua_State *L);"), "        int (lua_gettop) (lua_State *L);");
+        assert_eq!(prepared("LUA_API int (lua_gettop) (lua_State *L);"), "        int  lua_gettop  (lua_State *L);");
         for kept in ["FILE *fp;", "BOOL foo(void);", "BOOL foo (void);", "HANDLE h;", "x = A B c;"] {
             assert_eq!(prepared(kept), kept);
         }

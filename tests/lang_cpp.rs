@@ -123,6 +123,8 @@ fn a_name_means_its_definition_and_a_class_not_its_constructor() {
     assert_eq!(find("Shape"), format!("{HPP}::geo::Shape"));
     assert_eq!(find("geo::Shape::Shape"), "src/shape.cpp::geo::Shape::Shape");
     assert_eq!(find("parse"), "src/shape.cpp::geo::Shape::parse");
+    // Without its namespace.
+    assert_eq!(find("Shape::parse"), "src/shape.cpp::geo::Shape::parse");
     assert_eq!(find("Canvas"), "src/shape.cpp::geo::Canvas");
 }
 

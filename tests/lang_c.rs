@@ -123,6 +123,16 @@ fn a_name_means_its_definition() {
 }
 
 #[test]
+fn a_macro_around_a_function_does_not_hide_it() {
+    let (_dir, store) = indexed(&[
+        ("set.h", "#define setopt(a, b) setopt(a, b)\nint setopt(int a, ...);\n"),
+        ("set.c", "#include \"set.h\"\n#undef setopt\nint setopt(int a, ...) { return a; }\n"),
+        ("main.c", "#include \"set.h\"\nint main(void) { return setopt(1, 2); }\n"),
+    ]);
+    assert_eq!(calls(&store, "main.c::main"), [("set.c::setopt".to_string(), CONFIDENCE_GLOB_IMPORT)]);
+}
+
+#[test]
 fn an_include_outside_the_repository_stops_nothing() {
     let (_dir, store) = indexed(&[
         ("a.c", "#include <stdio.h>\n#include \"gone.h\"\nint f(void) { puts(\"\"); return g(); }\n"),

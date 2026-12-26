@@ -253,38 +253,47 @@ fn kind_class(kind: NodeKind) -> KindClass {
     }
 }
 
+/// `src/dict` for `src/dict.h`.
+fn without_extension(file: &str) -> &str {
+    file.rsplit_once('.').map_or(file, |(path, _)| path)
+}
+
 /// `nodes`, found by the name `name`, without those that only stand in for another of them, in
-/// the same order. A declaration goes when the list has its definition (in its own file, if
-/// either of the two is internal), and of several declarations of one thing only the first
+/// the same order. A declaration goes when the list has its definition (if either of the two is
+/// internal, in its own file or, for `static` prototypes in a header, the source of that name
+/// beside it), and of several declarations of one thing only the first
 /// stays, internal ones aside. A bare `name` that a type has means the type, not its
-/// constructors. Only C and C++ mark nodes, so other languages' lists are returned as they are.
+/// constructors, and a name that a declared function and a macro share means the function (the
+/// macro wraps it). Only C and C++ mark nodes, so other languages' lists are returned as they are.
 pub fn drop_stand_ins(store: &dyn Store, name: &str, nodes: Vec<Node>) -> Result<Vec<Node>> {
     if nodes.len() <= 1 {
         return Ok(nodes);
     }
     let marks = nodes.iter().map(|n| store.marks(&n.id)).collect::<Result<Vec<_>>>()?;
     let key = |n: &Node| (n.qual_name.clone(), kind_class(n.kind));
-    // Where each thing is defined: `None` for a definition that every file's declarations mean.
+    // Where each thing is defined: the file, and what declarations elsewhere mean it: any (`None`),
+    // or for an internal one those in files of that name.
     let mut defined: HashSet<(_, Option<&str>)> = HashSet::new();
     for (n, m) in nodes.iter().zip(&marks).filter(|(_, m)| !m.declaration) {
         defined.insert((key(n), Some(n.file.as_str())));
-        if !m.internal {
-            defined.insert((key(n), None));
-        }
+        defined.insert((key(n), m.internal.then(|| without_extension(&n.file))));
     }
+    let functions: HashSet<&str> =
+        nodes.iter().zip(&marks).filter(|(n, m)| m.declaration && n.kind == NodeKind::Function).map(|(n, _)| n.qual_name.as_str()).collect();
     let type_named = !name.contains("::") && nodes.iter().any(|n| n.kind.is_type() && n.name == name);
     let mut declared = HashSet::new();
     let keep: Vec<bool> = nodes
         .iter()
         .zip(&marks)
         .map(|(n, m)| {
-            if type_named && m.constructor {
+            if type_named && m.constructor || n.kind == NodeKind::Macro && functions.contains(n.qual_name.as_str()) {
                 return false;
             }
             if !m.declaration {
                 return true;
             }
-            let is_defined = defined.contains(&(key(n), Some(n.file.as_str()))) || (!m.internal && defined.contains(&(key(n), None)));
+            let elsewhere = m.internal.then(|| without_extension(&n.file));
+            let is_defined = defined.contains(&(key(n), Some(n.file.as_str()))) || defined.contains(&(key(n), elsewhere));
             !is_defined && (m.internal || declared.insert(key(n)))
         })
         .collect();
@@ -652,6 +661,11 @@ mod tests {
             ("b.c", NodeKind::Function, "mine", "void mine() {}", DEF),
             ("c.c", NodeKind::Function, "own", "static void own();", proto),
             ("c.c", NodeKind::Function, "own", "static void own() {}", stat),
+            ("e.h", NodeKind::Function, "beside", "static void beside();", proto),
+            ("e.c", NodeKind::Function, "beside", "static void beside() {}", stat),
+            ("f.h", NodeKind::Function, "setopt", "void setopt(int);", DECL),
+            ("f.h", NodeKind::Macro, "setopt", "#define setopt(a) setopt(a)", DEF),
+            ("g.c", NodeKind::Function, "setopt", "void setopt(int a) {}", DEF),
             ("d.h", NodeKind::Function, "far", "void far();", DECL),
             ("d.c", NodeKind::Function, "far", "static void far() {}", stat),
         ]);
@@ -661,5 +675,8 @@ mod tests {
         // Nor is another file's internal definition a prototype's.
         assert!(matches!(found(&store, "far", None), Err(Error::InvalidArgs(_))));
         assert_eq!(found(&store, "own", None).unwrap(), "c.c::own#2");
+        assert_eq!(found(&store, "beside", None).unwrap(), "e.c::beside");
+        // The function, not the macro around it.
+        assert_eq!(found(&store, "setopt", None).unwrap(), "g.c::setopt");
     }
 }

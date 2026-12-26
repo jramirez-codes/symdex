@@ -146,6 +146,21 @@ impl MemIndex {
             .map(|&i| &self.snap.nodes[i])
             .filter(|n| file.is_none_or(|f| n.file == f))
             .collect();
+        // C and C++ qualified names start at the outermost namespace, which code mostly leaves out.
+        if found.is_empty()
+            && let Some((_, last)) = name.rsplit_once("::")
+        {
+            let is_c = |file: &str| self.by_path.get(file).is_some_and(|&i| matches!(self.snap.files[i].lang.as_str(), "c" | "cpp"));
+            let suffix = format!("::{}", name.trim_start_matches("::"));
+            found.extend(
+                self.by_name
+                    .get(last)
+                    .into_iter()
+                    .flatten()
+                    .map(|&i| &self.snap.nodes[i])
+                    .filter(|n| n.qual_name.ends_with(&suffix) && file.is_none_or(|f| n.file == f) && is_c(&n.file)),
+            );
+        }
         found.sort_by(|a, b| a.id.cmp(&b.id));
         // A node whose name and qualified name are both `name` is in both lists.
         found.dedup_by(|a, b| a.id == b.id);
