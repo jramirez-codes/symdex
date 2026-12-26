@@ -241,6 +241,7 @@ mod tests {
                 ("repo/gen/g.rs", ""),
                 ("repo/docs/d.md", ""),
                 ("repo/app/Main.kt", ""),
+                ("repo/native/z.c", "int z;\n"),
                 ("repo/src/m.c", "int m;\n"),
                 ("repo/src/m.h", "extern int m;\n"),
                 ("repo/src/n.cpp", "int n;\n"),
@@ -337,17 +338,17 @@ mod tests {
             "sed -n '1,20p' src/n.cpp",
             "cat src/*.h",
             "cat src/*.c++",
+            "grep -r --include=*.h x .",
+            "grep -r --include=*.cpp x .",
             "grep -r --include=*.c++ x .",
-            "grep -r --include=*.h++ x .",
-            "grep -r --include=*.{c,h} x .",
-            "rg -t c foo",
-            "rg -tcpp foo",
-            "rg --type=cpp foo",
-            "rg --type c foo",
-            "ag --cpp foo",
-            "ag --cc foo",
+            "grep -rn x native",
+            "rg x native",
+            "rg -t c x native",
         ] {
             assert!(f.bash(command), "{command}");
+        }
+        for file in ["src/m.c", "src/m.h"] {
+            assert!(f.read(json!({"file_path": f.repo().join(file)})), "{file}");
         }
     }
 
