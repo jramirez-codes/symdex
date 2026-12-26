@@ -159,8 +159,11 @@ a method call on a value is 0.9 in the same file, 0.85 when visible, else 0.6. W
 method, type or variable is both declared and defined, references mean the definition: a call
 in `main.c` to `foo()`, declared in `foo.h`, is one edge to the `foo` in `foo.c`, and
 `get_symbol_source` by name returns that one too (give `file` to get the prototype). Another
-file's `static` function is never meant. Overloads stay ambiguous, a method call on a value goes by the
-method's name (the value's type isn't worked out), and calls inside a `#define` aren't seen.
+file's `static` function is never meant, and a macro named like a declared function gives way to
+it. A qualified name given to a tool may leave out outer namespaces (`Foo::bar` for `ns::Foo::bar`). Overloads stay ambiguous, a method call on a value goes by the
+method's name (the value's type isn't worked out), and calls inside a `#define` aren't seen. Macros
+aren't expanded: the usual export macros are read past, but an `#if` in the middle of a statement
+can cost the symbols around it their namespace, or hide them.
 
 ## Command-line usage
 

@@ -128,6 +128,31 @@ fn a_name_means_its_definition_and_a_class_not_its_constructor() {
     assert_eq!(find("Canvas"), "src/shape.cpp::geo::Canvas");
 }
 
+/// A symbol's whole source is replaced: its `template` line, its export macro, and for a
+/// `#define` not the newline after it.
+#[test]
+fn symbols_are_replaced_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let langs = Languages::all();
+    write(root, "a.hpp", "#define LIMIT 1\nAPI(int) run(int a);\ntemplate <class T>\nT id(T t) { return t; }\n");
+    write(root, "a.cpp", "#include \"a.hpp\"\nAPI(int) run(int a) { return a; }\n");
+    let mut store = SnapshotStore::open_in_memory(root).unwrap();
+    index_repo(root, &mut store, &langs).unwrap();
+    for (name, text) in [
+        ("LIMIT", "#define LIMIT 2"),
+        ("id", "template <class T>\nT id(T t) { return T(t); }"),
+        // The definition, not the prototype.
+        ("run", "API(int) run(int a) { return a + LIMIT; }"),
+    ] {
+        let selector = SymbolSelector { id: None, name: Some(name.into()), file: None };
+        symdex::edit::replace_symbol(&mut store, &langs, &selector, text).unwrap();
+    }
+    let read = |path: &str| std::fs::read_to_string(root.join(path)).unwrap();
+    assert_eq!(read("a.hpp"), "#define LIMIT 2\nAPI(int) run(int a);\ntemplate <class T>\nT id(T t) { return T(t); }\n");
+    assert_eq!(read("a.cpp"), "#include \"a.hpp\"\nAPI(int) run(int a) { return a + LIMIT; }\n");
+}
+
 /// After each edit, the incremental index has the edges a fresh one has.
 #[test]
 fn incremental_edits_match_a_full_index() {
