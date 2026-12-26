@@ -447,6 +447,9 @@ fn tag<'t>(def: Node<'t>, name: Node<'t>, kind: NodeKind, src: &[u8], ancestry: 
         let alone = ancestry.ancestors(def).find(|a| a.kind() != "template_declaration").is_some_and(|p| match p.kind() {
             "translation_unit" | "declaration_list" | "field_declaration_list" | "linkage_specification" => true,
             "declaration" | "field_declaration" => p.child_by_field_name("declarator").is_none(),
+            // One unreadable line can turn a whole header into an error; `class Foo;` in it
+            // still shows by its semicolon.
+            "ERROR" => [Some(def), def.parent()].into_iter().flatten().any(|n| n.next_sibling().is_some_and(|s| s.kind() == ";")),
             kind => kind.starts_with("preproc_"),
         });
         if !alone || ancestry.in_function(def) {
@@ -647,12 +650,16 @@ fn comments_of(def: Node<'_>, src: &[u8]) -> Option<String> {
         if end.column == 0 && end.row > start.row { end.row - 1 } else { end.row }
     };
     let mut parts = Vec::new();
-    let mut next_row = def.start_position().row;
+    let mut next_start = def.start_byte();
     let mut sibling = def.prev_sibling();
     while let Some(node) = sibling {
         if node.kind() == "comment" {
             let trailing = node.prev_sibling().is_some_and(|p| p.kind() != "comment" && last_row(p) == node.start_position().row);
-            if trailing || last_row(node) + 1 < next_row {
+            // Asked of the source, where a macro `prepare` blanked still fills its line.
+            let between = src.get(node.end_byte()..next_start).unwrap_or_default();
+            let mut lines = between.split(|&b| b == b'\n').skip(1).collect::<Vec<_>>();
+            lines.pop();
+            if trailing || lines.iter().any(|l| l.trim_ascii().is_empty()) {
                 break;
             }
             let text = node_text(node, src);
@@ -666,7 +673,7 @@ fn comments_of(def: Node<'_>, src: &[u8]) -> Option<String> {
         } else if !node.kind().contains("attribute") {
             break;
         }
-        next_row = node.start_position().row;
+        next_start = node.start_byte();
         sibling = node.prev_sibling();
     }
     parts.reverse();
@@ -751,15 +758,15 @@ fn comment_end(src: &[u8], at: usize) -> Option<(usize, Lexeme)> {
     }
 }
 
+/// Whether the newline at `at` has a `\` before it.
+fn is_continued(src: &[u8], at: usize) -> bool {
+    let before = &src[..at];
+    before.strip_suffix(b"\r").unwrap_or(before).ends_with(b"\\")
+}
+
 /// Where the logical line ends: the first newline without a `\` before it.
 fn line_end(src: &[u8], mut at: usize) -> usize {
-    while at < src.len() {
-        if src[at] == b'\n' {
-            let before = &src[..at];
-            if !before.strip_suffix(b"\r").unwrap_or(before).ends_with(b"\\") {
-                break;
-            }
-        }
+    while at < src.len() && (src[at] != b'\n' || is_continued(src, at)) {
         at += 1;
     }
     at
@@ -795,7 +802,7 @@ fn directive_end(src: &[u8], mut at: usize) -> usize {
         }
         match src[at] {
             b'"' | b'\'' => at = literal_end(src, at),
-            b'\n' if line_end(src, at) == at => break,
+            b'\n' if !is_continued(src, at) => break,
             _ => at += 1,
         }
     }
@@ -851,27 +858,154 @@ fn lex(src: &[u8]) -> Vec<Token> {
 struct Code<'s> {
     src: &'s [u8],
     tokens: Vec<Token>,
-    /// For each `(`, the index of its `)`.
-    closing: Vec<Option<usize>>,
+    /// For each `(`, the index of its `)`, and for each `)` of its `(`.
+    partner: Vec<Option<usize>>,
+    /// What each token is directly inside.
+    scope: Vec<Scope>,
+    /// Whether a preprocessor line comes between each token and the one before.
+    after_directive: Vec<bool>,
+}
+
+/// What the braces around a token make of it, as far as their heads tell.
+#[derive(Clone, Copy)]
+struct Scope {
+    /// The file, a namespace or a type, where no statement can stand.
+    declarations: bool,
+    /// The token naming the class, struct or union around.
+    class: Option<usize>,
+}
+
+/// Words that say something about a declaration without being its type.
+fn is_qualifier(word: &[u8]) -> bool {
+    matches!(
+        word,
+        b"const"
+            | b"volatile"
+            | b"static"
+            | b"extern"
+            | b"inline"
+            | b"virtual"
+            | b"constexpr"
+            | b"explicit"
+            | b"friend"
+            | b"mutable"
+            | b"register"
+            | b"restrict"
+            | b"typedef"
+            | b"__inline"
+            | b"__inline__"
+            | b"__restrict"
+    )
+}
+
+/// Words a `(` may follow that do not name a function.
+fn is_operator_word(word: &[u8]) -> bool {
+    matches!(
+        word,
+        b"if"
+            | b"for"
+            | b"while"
+            | b"switch"
+            | b"return"
+            | b"sizeof"
+            | b"catch"
+            | b"decltype"
+            | b"noexcept"
+            | b"throw"
+            | b"alignas"
+            | b"alignof"
+            | b"asm"
+            | b"__asm__"
+            | b"__attribute__"
+            | b"__declspec"
+            | b"static_assert"
+            | b"defined"
+    )
+}
+
+fn is_builtin_type(word: &[u8]) -> bool {
+    matches!(word, b"void" | b"char" | b"short" | b"int" | b"long" | b"float" | b"double" | b"bool" | b"unsigned" | b"signed" | b"size_t")
+}
+
+const MAX_HEAD_TOKENS: usize = 64;
+
+/// The words between some token and the first one that can't be part of a declaration's head.
+struct Head {
+    /// The words that are not qualifiers; a `a::b` chain is one, by its last.
+    words: Vec<usize>,
+    /// The token the head stops at.
+    end: usize,
 }
 
 impl<'s> Code<'s> {
     fn new(src: &'s [u8], all: &[Token]) -> Self {
-        let tokens: Vec<Token> = all.iter().copied().filter(|t| matches!(t.what, Lexeme::Word | Lexeme::Punct | Lexeme::Literal)).collect();
-        let mut closing = vec![None; tokens.len()];
+        let mut tokens = Vec::new();
+        let mut after_directive = Vec::new();
+        let mut directive = false;
+        for &t in all {
+            match t.what {
+                Lexeme::Word | Lexeme::Punct | Lexeme::Literal => {
+                    tokens.push(t);
+                    after_directive.push(directive);
+                    directive = false;
+                }
+                Lexeme::Directive => directive = true,
+                Lexeme::LineComment | Lexeme::BlockComment => {}
+            }
+        }
+        let mut code = Code { src, partner: vec![None; tokens.len()], scope: Vec::new(), after_directive, tokens };
         let mut open = Vec::new();
-        for (i, t) in tokens.iter().enumerate() {
-            match &src[t.start..t.end] {
+        for i in 0..code.tokens.len() {
+            match code.text(i) {
                 b"(" => open.push(i),
                 b")" => {
                     if let Some(o) = open.pop() {
-                        closing[o] = Some(i);
+                        (code.partner[o], code.partner[i]) = (Some(i), Some(o));
                     }
                 }
                 _ => {}
             }
         }
-        Code { src, tokens, closing }
+        let file = Scope { declarations: true, class: None };
+        let mut around = vec![file];
+        // Where the head of the next `{` starts.
+        let mut head = 0;
+        for i in 0..code.tokens.len() {
+            let here = around.last().copied().unwrap_or(file);
+            code.scope.push(here);
+            match code.text(i) {
+                b"{" => around.push(code.opened(head, i)),
+                b"}" if around.len() > 1 => {
+                    around.pop();
+                }
+                b";" => {}
+                _ => continue,
+            }
+            head = i + 1;
+        }
+        code
+    }
+
+    /// The scope a `{` at `brace` opens, given the tokens from `head` on before it.
+    fn opened(&self, head: usize, brace: usize) -> Scope {
+        let mut scope = Scope { declarations: false, class: None };
+        let mut keyed = false;
+        let mut i = head;
+        while i < brace {
+            match self.text(i) {
+                b"namespace" | b"extern" | b"enum" => scope.declarations = true,
+                b"class" | b"struct" | b"union" => (keyed, scope.declarations) = (true, true),
+                b":" if keyed && self.text(i + 1) != b":" && self.text(i - 1) != b":" => keyed = false,
+                b"final" => keyed = false,
+                // A macro's arguments are not a parameter list.
+                word if is_macro(word) && self.text(i + 1) == b"(" => i = self.partner[i + 1].unwrap_or(i),
+                b"(" => return Scope { declarations: false, class: None },
+                _ if keyed && self.is_word(i) => scope.class = Some(i),
+                _ => {}
+            }
+            i += 1;
+        }
+        scope
     }
 
     /// The text of token `i`, empty past the end.
@@ -892,45 +1026,131 @@ impl<'s> Code<'s> {
         if !is_macro(self.text(i)) {
             None
         } else if self.text(i + 1) == b"(" {
-            self.closing[i + 1]
+            self.partner[i + 1]
         } else {
             Some(i)
         }
     }
 
+    /// Whether token `i` names the class around it, as a constructor does.
+    fn names_class(&self, i: usize) -> bool {
+        self.scope.get(i).and_then(|s| s.class).is_some_and(|c| self.text(c) == self.text(i))
+    }
+
+    /// Whether the name at `i`, written `X::X` or like the class around, is a constructor's.
+    fn is_constructor(&self, i: usize) -> bool {
+        self.names_class(i) || i >= 3 && self.text(i - 1) == b":" && self.text(i - 2) == b":" && self.text(i - 3) == self.text(i)
+    }
+
+    /// The head of a declaration that starts at `from`. No real one is long; a cap keeps a
+    /// file of nothing but words from being read once for each of them.
+    fn head(&self, from: usize) -> Head {
+        let (mut words, mut i, mut angles) = (Vec::new(), from, 0u32);
+        while i < from + MAX_HEAD_TOKENS {
+            match self.text(i) {
+                b"<" => angles += 1,
+                b">" => angles = angles.saturating_sub(1),
+                b"*" | b"&" => {}
+                b"," if angles > 0 => {}
+                b":" if self.text(i + 1) == b":" => {
+                    // The chain so far was only a scope.
+                    words.pop_if(|&mut w| w + 1 == i);
+                    i += 1;
+                }
+                word if self.is_word(i) => {
+                    if angles == 0 && !is_qualifier(word) {
+                        words.push(i);
+                    }
+                }
+                _ => break,
+            }
+            i += 1;
+        }
+        Head { words, end: i }
+    }
+
     /// R1: `class EXPORT Foo {`. The range of tokens to blank.
     fn after_class_key(&self, i: usize) -> Option<(usize, usize)> {
-        if !matches!(self.text(i), b"class" | b"struct" | b"union" | b"enum") {
+        let key = self.text(i);
+        if !matches!(key, b"class" | b"struct" | b"union" | b"enum") {
             return None;
         }
         let end = self.macro_end(i + 1)?;
         let name = end + 1;
         let next = self.text(name + 1);
         let opens = next == b"{" || next == b"final" || next == b":" && self.text(name + 2) != b":";
-        (self.is_word(name) && self.text(name) != b"final" && opens).then_some((i + 1, end))
+        // `struct STAT st;` declares a variable, so a forward declaration must show itself:
+        // by `class`, or by a macro that says it exports.
+        let exports = || [&b"API"[..], b"EXPORT", b"DLL", b"VISIB"].iter().any(|m| self.text(i + 1).windows(m.len()).any(|w| w == *m));
+        let forward = next == b";" && (key == b"class" || exports());
+        (self.is_word(name) && self.text(name) != b"final" && (opens || forward)).then_some((i + 1, end))
     }
 
-    /// R3: `EXPORT int foo(` or `EXPORT int (foo)(`, at the start of a line. The macro's token,
-    /// and those of any parentheses around the name: without them the C++ grammar takes the
-    /// line for an expression. (`int (foo)(T *x);` with no macro stays one, and gives no symbol:
-    /// here it can't be told from a call.)
-    fn before_type(&self, i: usize) -> Option<(usize, Option<(usize, usize)>)> {
+    /// R3: `EXPORT int foo(`, at the start of a line, where a type is left without the macro;
+    /// and `int WINAPI foo(`, where the second of two words before the name is the macro.
+    /// With them, the parentheses of `EXPORT int (foo)(`: without those the C++ grammar takes
+    /// the line for an expression. (`int (foo)(T *x);` with no macro stays one, and gives no
+    /// symbol: here it can't be told from a call.)
+    fn before_type(&self, i: usize) -> Vec<usize> {
+        let mut blanked = Vec::new();
         if !self.starts_line(i) {
-            return None;
+            return blanked;
         }
         let mut at = i;
         while matches!(self.text(at), b"static" | b"extern" | b"inline" | b"virtual") {
             at += 1;
         }
-        if !is_macro(self.text(at)) || !self.is_word(at + 1) {
-            return None;
+        let Head { mut words, end } = self.head(at);
+        if words.first() != Some(&at) {
+            return blanked;
         }
-        let mut name = at + 2;
-        while matches!(self.text(name), b"*" | b"&") {
-            name += 1;
+        let parenthesized = self.text(end) == b"(" && self.is_word(end + 1) && self.text(end + 2) == b")" && self.text(end + 3) == b"(";
+        if let Some(operator) = words.iter().position(|&w| self.text(w) == b"operator") {
+            words.truncate(operator);
+        } else if !parenthesized {
+            // The last word is the name, not the type.
+            let Some(name) = words.pop().filter(|&w| w + 1 == end) else { return blanked };
+            if let [.., kind, last] = words[..]
+                && self.text(end) == b"("
+                && last + 1 == name
+                && is_macro(self.text(last))
+                && !matches!(self.text(last - 1), b"struct" | b"union" | b"enum" | b"class")
+                && !matches!(self.text(kind), b"struct" | b"union" | b"enum" | b"class" | b"return" | b"else")
+            {
+                blanked.push(last);
+                words.pop();
+            }
         }
-        let parenthesized = self.text(name) == b"(" && self.is_word(name + 1) && self.text(name + 2) == b")" && self.text(name + 3) == b"(";
-        if parenthesized { Some((at, Some((name, name + 2)))) } else { self.is_word(name).then_some((at, None)) }
+        if is_macro(self.text(at)) && words.len() > 1 {
+            blanked.push(at);
+            if parenthesized {
+                blanked.extend([end, end + 2]);
+            }
+        }
+        blanked
+    }
+
+    /// R3 for constructors, destructors and conversions, which have no type to leave:
+    /// `CONSTEXPR Foo(` in `Foo` or before `Foo::Foo(`, `API ~Foo(`, `API operator bool(`. The
+    /// macros to blank.
+    fn before_constructor(&self, i: usize) -> Vec<usize> {
+        if !is_macro(self.text(i)) || !(self.starts_line(i) || matches!(self.text(i.wrapping_sub(1)), b"{" | b"}" | b";" | b":")) {
+            return Vec::new();
+        }
+        let Head { mut words, end } = self.head(i);
+        let conversion = words.iter().position(|&w| self.text(w) == b"operator").filter(|&k| self.is_word(words[k] + 1));
+        let special = if let Some(k) = conversion {
+            words.truncate(k);
+            true
+        } else if self.text(end) == b"~" {
+            self.names_class(end + 1)
+        } else {
+            self.text(end) == b"(" && words.pop().is_some_and(|name| self.is_constructor(name))
+        };
+        if !special || !words.iter().all(|&w| is_macro(self.text(w))) {
+            words.clear();
+        }
+        words
     }
 
     /// R4: `EXPORT(type) name(`, at the start of a line. The `)` closing the macro.
@@ -938,88 +1158,209 @@ impl<'s> Code<'s> {
         if !self.starts_line(i) || !is_macro(self.text(i)) || self.text(i + 1) != b"(" || !self.is_word(i + 2) {
             return None;
         }
-        let close = self.closing[i + 1]?;
+        let close = self.partner[i + 1]?;
         let in_type = |j: usize| self.is_word(j) || matches!(self.text(j), b"*" | b"&" | b":" | b"<" | b">");
-        ((i + 2..close).all(in_type) && self.is_word(close + 1) && self.text(close + 2) == b"(").then_some(close)
-    }
-
-    /// R5: `) NOEXCEPT {`. The range of tokens to blank.
-    fn before_body(&self, i: usize) -> Option<(usize, usize)> {
-        if self.text(i) != b")" {
+        if !(self.scope[i].declarations && (i + 2..close).all(in_type) && self.is_word(close + 1) && self.text(close + 2) == b"(") {
             return None;
         }
-        let end = self.macro_end(i + 1)?;
-        (self.text(end + 1) == b"{").then_some((i + 1, end))
+        // `ASSERT(x)` on a line of its own and a call on the next look the same otherwise.
+        let typed = || (i + 2..close).any(|j| matches!(self.text(j), b"*" | b"&") || is_builtin_type(self.text(j)));
+        (!self.starts_line(close + 1) || typed()).then_some(close)
+    }
+
+    /// Whether the `(` at `open` starts the parameters of a function being declared, not the
+    /// condition of an `if` or the arguments of a macro or a call.
+    fn declares_parameters(&self, open: usize) -> bool {
+        let Some(mut name) = open.checked_sub(1) else { return false };
+        if (name.saturating_sub(3)..=name).any(|j| self.text(j) == b"operator") {
+            return true;
+        }
+        // `int (foo)(void)`
+        if self.text(name) == b")" {
+            let Some(group) = self.partner[name].filter(|&g| g + 2 == name && g > 0) else { return false };
+            return self.is_word(group - 1) && !is_operator_word(self.text(group - 1));
+        }
+        if !self.is_word(name) || is_operator_word(self.text(name)) {
+            return false;
+        }
+        if self.is_constructor(name) {
+            return true;
+        }
+        while name >= 3 && self.text(name - 1) == b":" && self.text(name - 2) == b":" {
+            name -= 3;
+            if !self.is_word(name) {
+                // `Foo<T>::bar`
+                return self.text(name) == b">";
+            }
+        }
+        let Some(before) = name.checked_sub(1) else { return false };
+        match self.text(before) {
+            b"~" | b"*" | b"&" | b">" | b"]" => true,
+            word => self.is_word(before) && !matches!(word, b"return" | b"else" | b"do" | b"case" | b"goto" | b"new" | b"delete" | b"throw"),
+        }
+    }
+
+    /// R5: `) NOEXCEPT {` and `) GUARDED_BY(mu);`, the macros after a parameter list, among
+    /// the words that may stand there. The ranges of tokens to blank.
+    fn after_parameters(&self, i: usize) -> Vec<(usize, usize)> {
+        let mut found = Vec::new();
+        let Some(open) = self.partner[i].filter(|_| self.text(i) == b")") else { return found };
+        if !self.declares_parameters(open) {
+            return found;
+        }
+        let mut at = i + 1;
+        loop {
+            match self.text(at) {
+                b"const" | b"volatile" | b"override" | b"final" | b"&" => at += 1,
+                b"noexcept" | b"throw" => at = self.partner.get(at + 1).copied().flatten().unwrap_or(at) + 1,
+                _ => match self.macro_end(at) {
+                    Some(end) => {
+                        found.push((at, end));
+                        at = end + 1;
+                    }
+                    None => break,
+                },
+            }
+        }
+        // Only a body tells a definition from a statement; before the rest, so must the scope.
+        let stands = match self.text(at) {
+            b"{" | b"try" => true,
+            b":" => self.text(at + 1) != b":",
+            b"=" => self.scope[i].declarations && self.text(at + 1) != b"=",
+            b";" | b"[" | b"asm" | b"__asm__" | b"__attribute__" => self.scope[i].declarations,
+            b"-" => self.text(at + 1) == b">",
+            _ => false,
+        };
+        if !stands {
+            found.clear();
+        }
+        found
+    }
+
+    /// R6: `EXPORT template <class T>`: no type stands before these words. And
+    /// `if CONSTEXPR (`: nothing but the condition's parentheses can follow an `if`.
+    fn before_keyword(&self, i: usize) -> Option<(usize, usize)> {
+        if self.text(i.wrapping_sub(1)) == b"if" && is_macro(self.text(i)) && self.text(i + 1) == b"(" {
+            return Some((i, i));
+        }
+        if matches!(self.text(i.wrapping_sub(1)), b"<" | b"," | b"class" | b"struct" | b"union" | b"enum") {
+            return None;
+        }
+        let end = self.macro_end(i)?;
+        // A call above a definition is its own item, and stays.
+        if end != i && self.tokens.get(end + 1)?.line != self.tokens[end].line {
+            return None;
+        }
+        let opens = || self.is_word(end + 2) && matches!(self.text(end + 3), b"{" | b":");
+        match self.text(end + 1) {
+            b"template" | b"namespace" | b"typedef" | b"using" => true,
+            b"class" | b"struct" | b"union" | b"enum" => opens(),
+            _ => false,
+        }
+        .then_some((i, end))
+    }
+
+    /// Whether token `i` is a macro's name with nothing else on its line.
+    fn is_alone(&self, i: usize) -> bool {
+        is_macro(self.text(i)) && self.starts_line(i) && self.tokens.get(i + 1).is_none_or(|next| next.line != self.tokens[i].line)
+    }
+
+    /// The last token of the macro at `i` that R2 may blank: a name with nothing else on its
+    /// line, or a call on lines of its own, between declarations, whose arguments no parser can
+    /// read (`PRAGMA(diagnostic push)`: two words side by side). Any other call stays.
+    fn lone_end(&self, i: usize) -> Option<usize> {
+        if self.is_alone(i) {
+            return Some(i);
+        }
+        if !(is_macro(self.text(i)) && self.starts_line(i) && self.scope.get(i)?.declarations && self.text(i + 1) == b"(") {
+            return None;
+        }
+        let close = self.partner[i + 1]?;
+        let ends_line = self.tokens.get(close + 1).is_none_or(|next| next.line != self.tokens[close].line);
+        let literal = |j: usize| self.tokens[j].what == Lexeme::Literal;
+        // And MSVC's `warning(...)` pragma, wherever it is wrapped.
+        let unreadable =
+            self.text(i + 2) == b"warning" || (i + 3..close.min(i + MAX_HEAD_TOKENS)).any(|j| self.is_word(j - 1) && (self.is_word(j) || literal(j)));
+        (ends_line && unreadable && !matches!(self.text(close + 1), b";" | b"{")).then_some(close)
+    }
+
+    /// R2: lines holding only a macro, between two declarations. The ranges of tokens to blank.
+    fn lone_macros(&self) -> Vec<(usize, usize)> {
+        let mut found = Vec::new();
+        let mut i = 0;
+        while i < self.tokens.len() {
+            let after_break = i == 0 || self.after_directive[i] || matches!(self.text(i - 1).last(), Some(b';' | b'{' | b'}' | b':'));
+            let mut lines = Vec::new();
+            while after_break && let Some(end) = self.lone_end(i) {
+                lines.push((i, end));
+                i = end + 1;
+            }
+            let Some(&(first, last)) = lines.first() else {
+                i += 1;
+                continue;
+            };
+            // The last of several may belong to what follows: `FIRST\n(1)`, `VALUE\n;`.
+            let continued = self.text(i).first().is_some_and(|b| b",;})=(+-*/%<>!&|^~?:.[]".contains(b));
+            if continued {
+                lines.pop();
+            }
+            // Where a type has to be left, the first of them is it: `DWORD\nWINAPI\nOpen(`.
+            let Head { words, end: stop } = self.head(i);
+            let needs_type = !continued
+                && first == last
+                && matches!(words[..], [name] if match self.text(stop) {
+                    b";" | b"=" | b"[" | b"," | b")" => true,
+                    b"(" => self.scope[name].declarations && !self.is_constructor(name) && !is_macro(self.text(name)),
+                    _ => false,
+                });
+            found.extend(lines.into_iter().skip(usize::from(needs_type)));
+        }
+        found
     }
 }
 
-/// Overwrite with spaces the macros the grammar can't read past, by the rules R1 to R5 named
-/// on their matchers, so that what is around them still parses. Nothing moves.
+/// Overwrite with spaces the macros the grammar can't read past, by the rules R1 to R6 named
+/// on their matchers, so that what is around them still parses. Nothing moves. A macro that may
+/// be a type, or a call, is left: a wrong blank loses a symbol, which is worse.
 fn blank_macros(src: &[u8]) -> Cow<'_, [u8]> {
     let all = lex(src);
     let code = Code::new(src, &all);
     let mut blank: Vec<Range<usize>> = Vec::new();
     let mut tokens = |first: usize, last: usize| blank.push(code.tokens[first].start..code.tokens[last].end);
     for i in 0..code.tokens.len() {
-        if let Some((first, last)) = code.after_class_key(i) {
+        for (first, last) in code.after_class_key(i).into_iter().chain(code.before_keyword(i)).chain(code.after_parameters(i)) {
             tokens(first, last);
         }
-        if let Some((at, parentheses)) = code.before_type(i) {
+        for at in code.before_type(i) {
             tokens(at, at);
-            if let Some((open, close)) = parentheses {
-                tokens(open, open);
-                tokens(close, close);
-            }
+        }
+        for at in code.before_constructor(i) {
+            tokens(at, at);
         }
         if let Some(close) = code.around_type(i) {
             tokens(i, i + 1);
             tokens(close, close);
         }
-        if let Some((first, last)) = code.before_body(i) {
-            tokens(first, last);
-        }
     }
-    blank.extend(lone_macros(&code, &all));
+    for (first, last) in code.lone_macros() {
+        tokens(first, last);
+    }
     if blank.is_empty() {
         return Cow::Borrowed(src);
     }
     let mut out = src.to_vec();
+    // Ranges from different rules may overlap; each byte is written once all the same.
+    blank.sort_by_key(|r| r.start);
+    let mut done = 0;
     for range in blank {
-        for b in &mut out[range] {
+        for b in &mut out[range.start.max(done)..range.end.max(done)] {
             if !matches!(*b, b'\n' | b'\r') {
                 *b = b' ';
             }
         }
+        done = done.max(range.end);
     }
     Cow::Owned(out)
-}
-
-/// R2: a line holding only a macro, between two declarations.
-fn lone_macros(code: &Code<'_>, all: &[Token]) -> Vec<Range<usize>> {
-    let src = code.src;
-    let mut found = Vec::new();
-    // The last token not blanked here, and the next of `code`'s tokens.
-    let mut before: Option<Token> = None;
-    let mut i = 0;
-    for &t in all {
-        if !matches!(t.what, Lexeme::Word | Lexeme::Punct | Lexeme::Literal) {
-            before = Some(t);
-            continue;
-        }
-        let alone = is_macro(&src[t.start..t.end]) && code.starts_line(i) && code.tokens.get(i + 1).is_none_or(|next| next.line != t.line);
-        let after_break = before.is_none_or(|p| match p.what {
-            Lexeme::Directive | Lexeme::BlockComment => true,
-            _ => matches!(src[p.end - 1], b';' | b'{' | b'}' | b':'),
-        });
-        let continued = code.text(i + 1).first().is_some_and(|b| b",;})=(+-*/%<>!&|^~?:.[]".contains(b));
-        if alone && after_break && !continued {
-            found.push(t.start..t.end);
-        } else {
-            before = Some(t);
-        }
-        i += 1;
-    }
-    found
 }
 
 #[cfg(test)]
@@ -1087,6 +1428,18 @@ mod tests {
         assert_eq!(symbols(src), ["variable fp", "function get", "function f", "variable a", "variable b", "function g"]);
         assert_eq!(symbols_in("a.c", "int (lua_gettop)(lua_State *L);\n"), ["function lua_gettop"]);
         assert_eq!(symbols_in("a.c", "LUA_API int (lua_gettop)(lua_State *L);\n"), ["function lua_gettop"]);
+    }
+
+    #[test]
+    fn a_parenthesized_name_after_a_macro_is_a_prototype_in_both_languages() {
+        let src = "LUA_API int (lua_gettop) (lua_State *L);\n";
+        for file in ["a.c", "a.h"] {
+            let index = index(file, src);
+            assert_eq!(symbols_in(file, src), ["function lua_gettop"]);
+            assert_eq!(index.nodes[0].signature, "LUA_API int (lua_gettop) (lua_State *L)");
+            let marks: Vec<Marks> = index.refs.iter().filter_map(Marks::from_raw_ref).collect();
+            assert!(marks.len() == 1 && marks[0].declaration);
+        }
     }
 
     #[test]
@@ -1339,6 +1692,7 @@ mod tests {
         assert_eq!(prepared("EXPORT int foo(void);"), "       int foo(void);");
         assert_eq!(prepared("static API const char *foo(void);"), "static     const char *foo(void);");
         assert_eq!(prepared("LUA_API int (lua_gettop) (lua_State *L);"), "        int  lua_gettop  (lua_State *L);");
+        assert_eq!(prepared("int (lua_gettop) (lua_State *L);"), "int (lua_gettop) (lua_State *L);");
         for kept in ["FILE *fp;", "BOOL foo(void);", "BOOL foo (void);", "HANDLE h;", "x = A B c;"] {
             assert_eq!(prepared(kept), kept);
         }
@@ -1356,7 +1710,8 @@ mod tests {
     fn r5_blanks_a_macro_before_a_body() {
         assert_eq!(prepared("void f() NOEXCEPT {}"), "void f()          {}");
         assert_eq!(prepared("void f() REQUIRES(mu) {}"), "void f()              {}");
-        for kept in ["void f() NOEXCEPT;", "void f() override {}"] {
+        assert_eq!(prepared("void f() NOEXCEPT;"), "void f()         ;");
+        for kept in ["x = f() NOEXCEPT;", "void f() override {}"] {
             assert_eq!(prepared(kept), kept);
         }
     }
@@ -1393,6 +1748,101 @@ mod tests {
     fn a_struct_in_an_alias_or_variable_is_not_named_under_it() {
         let src = "typedef struct Foo { struct In { int x; } i; } Bar;\nstruct S { struct T { int y; } t; } v;\n";
         assert_eq!(symbols(src), ["type_alias Bar", "struct Foo", "struct Foo::In", "variable v", "struct S", "struct S::T"]);
+    }
+
+    #[test]
+    fn r1_takes_a_forward_declaration_but_not_a_variable() {
+        assert_eq!(symbols("class MY_EXPORT Foo;\nstruct API_EXPORT Bar;\n"), ["class Foo", "struct Bar"]);
+        assert_eq!(marked("class MY_EXPORT Foo;\n", "declaration"), ["Foo"]);
+        assert_eq!(prepared("struct STAT st;"), "struct STAT st;");
+    }
+
+    #[test]
+    fn a_word_that_may_be_the_return_type_stays() {
+        let src = "DWORD\nhelper(int x)\n{ return x; }\nBOOL\nWINAPI\nOpenIt(int x) { return x; }\nDWORD\nhelper2(int x);\n";
+        for file in ["a.c", "a.cpp"] {
+            assert_eq!(symbols_in(file, src), ["function helper", "function OpenIt", "function helper2"]);
+        }
+        assert_eq!(signatures(src)[0], "DWORD helper(int x)");
+    }
+
+    #[test]
+    fn a_macro_is_blanked_only_where_a_type_is_left() {
+        let src = "static U32 const kPrime = 5;\nBYTE const *getp(void) { return 0; }\nU32 API get(void);\n";
+        assert_eq!(symbols_in("a.c", src), ["constant kPrime", "function getp", "function get"]);
+        assert_eq!(refs(src, EdgeKind::References), ["U32", "BYTE", "U32"]);
+        let class = "struct S {\n  T1 const& get() const { return x; }\n  BYTE const *raw();\n};\n";
+        assert_eq!(symbols(class), ["struct S", "method S::get", "method S::raw"]);
+        assert_eq!(signatures(class)[0], "struct S");
+        assert_eq!(prepared("int WINAPI f(void);"), "int        f(void);");
+        assert_eq!(prepared("API FILE *f(void);"), "    FILE *f(void);");
+    }
+
+    #[test]
+    fn macros_after_a_parameter_list_are_not_the_name() {
+        let src = "class M {\n  void a() EXCLUSIVE_LOCKS_REQUIRED(mutex_);\n  int b() GUARDED_BY(mu);\n  virtual void c() LOCKS(mu) = 0;\n  \
+                   M() NOEXC = default;\n  void d() ATTR = delete;\n  void e() const OVERRIDE_M override;\n  void f() ACQUIRE(mu) RELEASE(mu2);\n  \
+                   auto g() -> int;\n};\n";
+        assert_eq!(
+            symbols(src),
+            ["class M", "method M::a", "method M::b", "method M::c", "method M::M", "method M::d", "method M::e", "method M::f", "method M::g"]
+        );
+        let c = "void logc(const char *f, ...) PRINTF_FORMAT(1, 2);\nint plainc(int a) NOTHROW;\n";
+        assert_eq!(symbols_in("a.c", c), ["function logc", "function plainc"]);
+    }
+
+    #[test]
+    fn a_macro_call_of_its_own_stays_a_reference() {
+        let src = "DEFINE_int32(x, 1, \"h\")\nTEST(Foo, Bar) { run2(); }\nvoid f(int a) {\n  if (a) FOREACH(a, b) { run(2); }\n  ASSERT(a)\n  runx(a);\n}\n";
+        assert_eq!(symbols(src), ["function TEST(Foo, Bar)", "function f"]);
+        assert_eq!(refs(src, EdgeKind::Calls), ["run2", "FOREACH", "run", "ASSERT", "runx"]);
+        let in_c = index("a.c", "void f(int a) {\n  ASSERT(a)\n  runx(a);\n}\n").refs;
+        let calls: Vec<_> = in_c.iter().filter(|r| r.kind == EdgeKind::Calls).map(|r| r.name.as_str()).collect();
+        assert_eq!(calls, ["ASSERT", "runx"]);
+        let above = "void g() {\n  BEGIN(setup())\n  struct T { int x; };\n}\n";
+        assert_eq!(prepared(above), above);
+    }
+
+    #[test]
+    fn a_macro_before_a_class_or_template_never_names_a_symbol() {
+        let src = "namespace fmt {\n// Exports.\nFMT_BEGIN_EXPORT\n\ntemplate <typename T>\nclass facet {\n  virtual int put(int x) const;\n};\n\
+                   FMT_END_EXPORT\n}\nFMT_BEGIN_NAMESPACE\nFMT_EXPORT template <typename T> class store {\n  void clear() { if FMT_CONSTEXPR20 (T::v) {} }\n};\n\
+                   int after();\n";
+        assert_eq!(
+            symbols(src),
+            ["module fmt", "class fmt::facet", "method fmt::facet::put", "class store", "method store::clear", "function after"]
+        );
+        assert_eq!(
+            symbols("namespace n {\nEX template <typename T> class Tc { T t; };\nint after();\n}\n"),
+            ["module n", "class n::Tc", "function n::after"]
+        );
+    }
+
+    #[test]
+    fn a_macro_before_a_constructor_is_blanked() {
+        let src = "struct H {\n  int a;\n  CONSTX H(int n) : a(n) {}\n  CONSTX INLINE H() : a(0) {}\n  API ~H();\n  CONSTX operator bool() const;\n  CONSTX auto operator*() -> H& { return *this; }\n};\n";
+        assert_eq!(symbols(src), ["struct H", "method H::H", "method H::H", "method H::~H", "method H::operator bool", "method H::operator*"]);
+        assert_eq!(signatures(src)[1], "CONSTX H(int n)");
+    }
+
+    #[test]
+    fn an_unreadable_pragma_does_not_cost_the_declarations_after_it() {
+        let src = "PRAGMA_CLANG(diagnostic error \"-Wreturn\")\nPRAGMA_MSVC(warning(push))\nenum class R { a, b };\nclass context;\n";
+        assert_eq!(symbols(src), ["enum R", "class context"]);
+        assert_eq!(prepared("REGISTER(a, b)\nint x;"), "REGISTER(a, b)\nint x;");
+    }
+
+    #[test]
+    fn a_doc_comment_reaches_past_a_blanked_line() {
+        let index = index("a.h", "/** D */\nEXPORT_API\nint foo2(int a);\n");
+        assert_eq!(index.nodes[0].doc.as_deref(), Some("D"));
+    }
+
+    #[test]
+    fn a_long_continued_define_is_read_once() {
+        // Quadratic, this took minutes.
+        let src = "#define M \\\n".to_string() + &"  x(); \\\n".repeat(200_000) + "  y()\nint z;\n";
+        assert!(matches!(CPP.prepare(src.as_bytes()), Cow::Borrowed(_)));
     }
 
     #[test]

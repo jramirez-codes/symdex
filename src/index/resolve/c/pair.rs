@@ -10,7 +10,7 @@ use std::path::Path;
 
 use super::super::Key;
 use crate::lang::{Language, c, modules::FileSet};
-use crate::model::{Import, NodeKind, RawRef};
+use crate::model::{Import, Marks, Node, NodeKind, RawRef};
 
 /// Whether `path` is a C or C++ file, by its extension.
 pub fn is_c_file(path: &str) -> bool {
@@ -67,6 +67,57 @@ pub fn class(kind: NodeKind) -> u8 {
         NodeKind::Function | NodeKind::Method | NodeKind::Macro => 0,
         kind if kind.is_type() => 1,
         _ => 2,
+    }
+}
+
+/// Tell the functions of a namespace from the methods of a class among the C++ functions written
+/// with a scope: whether `ns` in `void ns::f() {}` is a namespace, often only another file says.
+/// It depends on all of `nodes` and `refs` and nothing else, so an incremental index gives what a
+/// full one does.
+pub fn settle_kinds(nodes: &mut [Node], refs: &[RawRef]) {
+    let written: HashSet<&str> =
+        refs.iter().filter(|r| is_c_file(&r.file) && Marks::from_raw_ref(r).is_some_and(|m| m.written > 0)).map(|r| r.from.as_str()).collect();
+    if written.is_empty() {
+        return;
+    }
+    // Namespaces and classes, by bare name; and what each file calls a namespace itself.
+    let mut namespaces: HashMap<&str, HashSet<&str>> = HashMap::new();
+    let mut classes: HashMap<&str, HashSet<&str>> = HashMap::new();
+    for n in nodes.iter().filter(|n| is_c_file(&n.file)) {
+        let of = match n.kind {
+            NodeKind::Module => &mut namespaces,
+            NodeKind::Struct | NodeKind::Class | NodeKind::Union => &mut classes,
+            _ => continue,
+        };
+        of.entry(&n.name).or_default().insert(&n.qual_name);
+    }
+    let own: HashSet<(&str, String)> = refs
+        .iter()
+        .filter(|r| is_c_file(&r.file))
+        .filter_map(|r| Some((r.file.as_str(), Import::from_raw_ref(r)?)))
+        .filter(|(_, i)| i.symbol.is_none() && !i.module.starts_with(['"', '<']))
+        .map(|(file, i)| (file, if i.is_glob() { i.module } else { i.local }))
+        .collect();
+
+    // Outer namespaces may be left out of what is written.
+    let has = |among: &HashMap<&str, HashSet<&str>>, scope: &str| {
+        let last = scope.rsplit("::").next().unwrap_or(scope);
+        among
+            .get(last)
+            .is_some_and(|quals| quals.contains(scope) || quals.iter().any(|q| q.strip_suffix(scope).is_some_and(|outer| outer.ends_with("::"))))
+    };
+    let kinds: Vec<(usize, NodeKind)> = nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| matches!(n.kind, NodeKind::Function | NodeKind::Method) && written.contains(n.id.as_str()))
+        .filter_map(|(i, n)| {
+            let scope = n.qual_name.strip_suffix(n.name.as_str())?.trim_matches(':');
+            let on_namespace = !has(&classes, scope) && (has(&namespaces, scope) || own.contains(&(n.file.as_str(), scope.to_string())));
+            Some((i, if on_namespace { NodeKind::Function } else { NodeKind::Method }))
+        })
+        .collect();
+    for (i, kind) in kinds {
+        nodes[i].kind = kind;
     }
 }
 

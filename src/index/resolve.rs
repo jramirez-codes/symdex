@@ -54,7 +54,7 @@ pub use c::visibility_changed;
 /// Bump when resolution changes (which edges a reference makes, or their confidence): the
 /// snapshot records the version its edges were resolved by, and edges from another version
 /// are all resolved again, since an incremental resolve would keep the old ones it didn't touch.
-pub const RESOLVER_VERSION: u32 = 2;
+pub const RESOLVER_VERSION: u32 = 3;
 
 /// Found through one of the file's imports, or a path naming the module file.
 pub const CONFIDENCE_IMPORT: f32 = 1.0;
@@ -146,6 +146,8 @@ pub fn pairings<'a>(nodes: &[(&'a Node, Marks)], refs: impl Iterator<Item = &'a 
     c::pairings(&keys, refs, c_files)
 }
 
+pub use c::settle_kinds;
+
 /// The paths among `files` that are C or C++: an `#include` may name one with no symbols.
 pub fn c_family_files<'a>(files: impl IntoIterator<Item = &'a str>) -> Vec<String> {
     files.into_iter().filter(|f| c::is_c_file(f)).map(str::to_string).collect()
@@ -214,7 +216,11 @@ pub fn resolve_changed(nodes: &[Node], refs: &[RawRef], old: Vec<Edge>, changes:
     let current_froms: HashSet<&str> = references().map(|r| r.from.as_str()).collect();
     // In C and C++ a changed name can also change what another node is paired to, or whether a
     // reference is inside a class, when it names one of the scopes around that node.
-    let scoped = |qual_name: &str| qual_name.split("::").any(|s| changes.names.contains(s.split('#').next().unwrap_or(s)));
+    // (`TEST_F(Fixture, Name)` is in the scope `Fixture`).
+    let scoped = |qual_name: &str| {
+        let changed = |s: &str| changes.names.contains(s.trim());
+        qual_name.split("::").any(|s| changed(s.split('#').next().unwrap_or(s)) || s.contains('(') && s.split(['(', ',', ')']).any(changed))
+    };
     let renamed_too: HashSet<&str> = keys.iter().filter(|k| c::is_c_file(k.file) && scoped(k.qual_name)).map(|k| k.name).collect();
     let in_scope =
         |r: &RawRef| c::is_c_file(&r.file) && (renamed_too.contains(r.name.as_str()) || r.from.strip_prefix(r.file.as_str()).is_some_and(scoped));

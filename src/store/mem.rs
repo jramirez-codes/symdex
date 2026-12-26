@@ -255,6 +255,7 @@ pub fn apply_and_resolve_to(snap: &mut Snapshot, root: &Path, upserts: &[FileInd
     let c_files = |snap: &Snapshot| resolve::c_family_files(snap.files.iter().map(|f| f.path.as_str()));
     let before = c_files(snap);
     apply_to(snap, upserts, removals);
+    resolve::settle_kinds(&mut snap.nodes, &snap.refs);
     // A header with no symbols still decides which file an `#include` means.
     changes.c_files = c_files(snap);
     changes.full |= changes.c_files != before;
