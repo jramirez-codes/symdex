@@ -5,7 +5,7 @@
 //! only asks for the ones it can name: by qualified name, or in the files it sees.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock};
 
 use super::super::Key;
 use crate::model::NodeKind;
@@ -26,7 +26,7 @@ pub struct Pool<'a> {
     pub internal_callables: HashSet<&'a str>,
     pub has_types: bool,
     /// What the name means to a file that sees none of its nodes: the same for all of them.
-    pub far: RwLock<HashMap<(u8, bool), Vec<&'a Key<'a>>>>,
+    pub far: [OnceLock<Vec<&'a Key<'a>>>; 6],
 }
 
 pub fn is_callable(kind: NodeKind) -> bool {

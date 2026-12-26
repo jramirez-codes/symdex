@@ -173,10 +173,12 @@ qualified name given to a tool may leave out outer namespaces (`Foo::bar` for `n
 What it can't do: overloads stay ambiguous; a method call on a value goes by the method's name (the
 value's type isn't worked out); a base class's static member called through a derived class
 (`Derived::create()`) makes no edge; `search_symbols` finds a definition by a name its declaration
-gives it (`ns::Foo::bar` above) only when that name is typed in full, not part of it; calls inside a `#define`, and names in the arguments of an
-annotation macro (`GUARDED_BY(mu)`), aren't seen. Macros aren't expanded: the usual export macros
-are read past, but an `#if` in the middle of a statement can cost the symbols around it their
-namespace, or hide them.
+gives it (`ns::Foo::bar` above) only when that name is typed in full, not part of it; a definition
+in a file that doesn't include the header declaring it (an `.inl`) isn't paired with that
+declaration unless its name is written in full; `Derived::f()` doesn't follow a `using Base::f;` in
+`Derived`; calls inside a `#define`, and names in the arguments of an annotation macro
+(`GUARDED_BY(mu)`), aren't seen. Macros aren't expanded: the usual export macros are read past, but
+an `#if` in the middle of a statement can cost the symbols around it their namespace, or hide them.
 
 ## Command-line usage
 

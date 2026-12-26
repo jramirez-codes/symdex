@@ -50,6 +50,10 @@ pub fn languages() -> Vec<Box<dyn Language>> {
     vec![Box::new(C), Box::new(CPP)]
 }
 
+/// A node, the namespaces and classes around it, the last line of the block it is in, and the
+/// function around it if that is all on one line, which others may share.
+type Around<'t> = (Node<'t>, Rc<str>, Option<u32>, Option<Rc<str>>);
+
 impl Language for CFamily {
     fn id(&self) -> &'static str {
         self.id
@@ -125,12 +129,11 @@ impl Language for CFamily {
 
     fn imports(&self, root: Node<'_>, src: &[u8]) -> Vec<Import> {
         let mut imports = Vec::new();
-        // Each node with the namespaces and classes around it, and the end of its block.
-        let mut stack: Vec<(Node, Rc<str>, Option<u32>)> = vec![(root, Rc::from(""), None)];
-        while let Some((node, mut scope, mut block)) = stack.pop() {
+        let mut stack: Vec<Around> = vec![(root, Rc::from(""), None, None)];
+        while let Some((node, mut scope, mut block, mut function)) = stack.pop() {
             match node.kind() {
                 "preproc_include" | "using_declaration" | "namespace_alias_definition" => {
-                    imports.extend(import(node, src, &scope, block));
+                    imports.extend(import(node, src, &scope, block.map(|end| (function.as_deref().unwrap_or_default(), end))));
                     continue;
                 }
                 "namespace_definition" | "class_specifier" | "struct_specifier" | "union_specifier" => {
@@ -141,10 +144,15 @@ impl Language for CFamily {
                         scope = if scope.is_empty() { Rc::from(name) } else { Rc::from(format!("{scope}::{name}")) };
                     }
                 }
+                "function_definition" if node.start_position().row == node.end_position().row => {
+                    let name = node.child_by_field_name("declarator").and_then(unwrap_declarator);
+                    function = name.map(|d| Rc::from(split_name(d.name, src).name));
+                }
+                "function_definition" => function = None,
                 "compound_statement" => block = Some(node.end_position().row as u32 + 1),
                 _ => {}
             }
-            stack.extend(named_children(node).into_iter().rev().map(|child| (child, scope.clone(), block)));
+            stack.extend(named_children(node).into_iter().rev().map(|child| (child, scope.clone(), block, function.clone())));
         }
         imports
     }
@@ -710,10 +718,10 @@ fn doc(def: Node<'_>, src: &[u8]) -> Option<String> {
 }
 
 /// The import an `#include` or `using` line makes, as the table at the top of this file says.
-fn import(node: Node<'_>, src: &[u8], scope: &str, block: Option<u32>) -> Option<Import> {
+fn import(node: Node<'_>, src: &[u8], scope: &str, block: Option<(&str, u32)>) -> Option<Import> {
     // Where a `using` or alias holds, written after its module (see `resolve::c`).
     let placed = |module: String| match block {
-        Some(end) => format!("{module}@#{end}"),
+        Some((function, end)) => format!("{module}@{function}#{end}"),
         None if scope.is_empty() => module,
         None => format!("{module}@{scope}"),
     };
@@ -1687,7 +1695,7 @@ mod tests {
                 import("*", "a::b", None, 4),
                 import("f", "a::b", Some("f"), 5),
                 import("fs", "a::b", None, 6),
-                import("y", "x@#8", Some("y"), 8),
+                import("y", "x@g#8", Some("y"), 8),
             ]
         );
     }

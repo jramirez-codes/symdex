@@ -53,27 +53,27 @@ impl<'a> Includes<'a> {
 
 /// Where a `using` or namespace alias holds. The extractor writes it after the module, so that
 /// an import's record keeps its shape: `std@ns::Foo` inside a namespace or class, `std@#12` in a
-/// block that ends on line 12.
+/// block that ends on line 12, `std@f#12` when all of the function `f` around it is on that line.
 #[derive(Clone, Copy)]
 pub enum Place<'a> {
     /// In the namespace or class of this qualified name, and all inside it; `""`, the whole file.
     Scope(&'a str),
-    /// From its line to this one.
-    Block(u32),
+    /// From its line to this one; in the function of this name only, unless that is `""`.
+    Block(u32, &'a str),
 }
 
 /// An import's module, without where it holds.
 pub fn placed(module: &str) -> (&str, Place<'_>) {
     let Some((module, place)) = module.rsplit_once('@') else { return (module, Place::Scope("")) };
-    match place.strip_prefix('#').and_then(|line| line.parse().ok()) {
-        Some(end) => (module, Place::Block(end)),
+    match place.rsplit_once('#').and_then(|(function, line)| Some((function, line.parse().ok()?))) {
+        Some((function, end)) => (module, Place::Block(end, function)),
         None => (module, Place::Scope(place)),
     }
 }
 
 /// Whether `r` is an import that holds in a block only.
 pub fn in_block(r: &RawRef) -> bool {
-    r.qualifier.as_deref().is_some_and(|q| !q.starts_with(['"', '<']) && q.contains("@#"))
+    r.qualifier.as_deref().is_some_and(|q| !q.starts_with(['"', '<']) && matches!(placed(q).1, Place::Block(..)))
 }
 
 /// `name` inside `scope`.

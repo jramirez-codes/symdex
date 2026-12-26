@@ -316,3 +316,12 @@ fn a_qualified_friend_leaves_the_calls_to_the_real_function() {
     assert_eq!(repo.calls("b.cpp::b::go"), ["a.cpp::a::helper"]);
     assert_eq!(repo.find("helper"), "a.cpp::a::helper");
 }
+
+/// Lines alone don't tell these functions apart.
+#[test]
+fn a_using_in_a_one_line_function_stays_in_it() {
+    let line = "int max(int a, int b) { return a; } void p() { using std::max; { max(3, 4); } } void q() { max(1, 2); }\n";
+    let repo = Repo::new(&[("a.cpp", line)]);
+    assert_eq!(repo.calls("a.cpp::q"), ["a.cpp::max"]);
+    assert_eq!(repo.calls("a.cpp::p"), [""; 0]);
+}

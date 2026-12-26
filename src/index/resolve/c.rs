@@ -153,7 +153,7 @@ impl<'r, 'a> View<'r, 'a> {
                     continue;
                 }
                 let (module, place) = placed(&import.module);
-                if seen != file && matches!(place, Place::Block(_)) {
+                if seen != file && matches!(place, Place::Block(..)) {
                     continue;
                 }
                 let declaration = !import.is_glob() && import.symbol.is_some();
@@ -162,7 +162,7 @@ impl<'r, 'a> View<'r, 'a> {
         }
         // The same whichever order the includes were walked in.
         usings.sort_by_key(|u| (u.local, u.module, u.line));
-        let blocks = (0..usings.len()).filter(|&i| matches!(usings[i].place, Place::Block(_))).collect();
+        let blocks = (0..usings.len()).filter(|&i| matches!(usings[i].place, Place::Block(..))).collect();
         View { resolver, file, visible, usings, blocks, cache: RefCell::default() }
     }
 
@@ -176,7 +176,9 @@ impl<'r, 'a> View<'r, 'a> {
         let member = matches!(caller, Some(NodeKind::Method | NodeKind::Struct | NodeKind::Class | NodeKind::Union));
         let holds = |&i: &usize| {
             let u = &self.usings[i];
-            !on_value && matches!(u.place, Place::Block(end) if (u.line..=end).contains(&r.line))
+            let in_function = |name: &str| r.from.rsplit("::").next().is_some_and(|from| from.split('#').next() == Some(name));
+            let here = matches!(u.place, Place::Block(end, f) if (u.line..=end).contains(&r.line) && (f.is_empty() || in_function(f)));
+            here && !on_value
         };
         let blocks: Vec<usize> = self.blocks.iter().copied().filter(holds).collect();
         let lookup = (r.kind.as_str(), r.qualifier.clone(), r.name.clone(), from.to_string(), member, blocks);
@@ -198,7 +200,7 @@ impl<'r, 'a> View<'r, 'a> {
         let usings: Vec<&Using> = (0..self.usings.len())
             .filter(|&i| match self.usings[i].place {
                 Place::Scope(scope) => scope.is_empty() || scopes.iter().any(|s| s == scope),
-                Place::Block(_) => blocks.contains(&i),
+                Place::Block(..) => blocks.contains(&i),
             })
             .map(|i| &self.usings[i])
             .collect();
@@ -304,7 +306,7 @@ impl<'r, 'a> View<'r, 'a> {
             let here = site.usings.iter().filter(|u| u.declaration && u.local == name && holds(u.place));
             here.map(|u| join(self.unalias(u.module, site).trim_start_matches("::"), name)).collect()
         };
-        let block = declared(&|p| matches!(p, Place::Block(_)));
+        let block = declared(&|p| matches!(p, Place::Block(..)));
         if !block.is_empty() {
             return Set::These(self.used(pool, &block, site, types));
         }
@@ -488,18 +490,18 @@ impl<'r, 'a> View<'r, 'a> {
                 Set::These(set) => self.stand_for(&set.iter().copied().filter(is_target).collect::<Vec<_>>(), &group),
                 // Worked out once for all the files that see none of them.
                 Set::All(which) => {
-                    let key = (*which as u8, types);
-                    let cached = pool.far.read().unwrap_or_else(PoisonError::into_inner).get(&key).cloned();
-                    cached.unwrap_or_else(|| {
+                    let far = &pool.far[*which as usize * 2 + usize::from(types)];
+                    // Built once, whichever threads ask first.
+                    let targets = far.get_or_init(|| {
                         self.resolver.count(pool.nodes.len());
                         let all: Vec<_> = pool.nodes.iter().copied().filter(is_target).collect();
                         let mut targets = self.stand_for(&all, &group);
                         targets.sort_by(|a, b| a.id.cmp(b.id));
-                        targets.truncate(MAX_CANDIDATES);
                         // Unless there is one, how many there are beyond the cap doesn't matter.
-                        pool.far.write().unwrap_or_else(PoisonError::into_inner).insert(key, targets.clone());
+                        targets.truncate(MAX_CANDIDATES);
                         targets
-                    })
+                    });
+                    targets.clone()
                 }
             }
         };
