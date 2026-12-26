@@ -51,7 +51,8 @@ pub fn outline(store: &dyn Store, tokenizer: &dyn Tokenizer, prefix: Option<&str
     let mut truncated = false;
     for file in files.into_iter().take(page.limit) {
         let nodes = store.nodes_in_file(&file.path)?;
-        let mut entry = OutlineEntry { file, symbols: nodes.len(), top_level: top_level(nodes) };
+        let shared = matches!(file.lang.as_str(), "c" | "cpp");
+        let mut entry = OutlineEntry { file, symbols: nodes.len(), top_level: top_level(nodes, shared) };
         let fits = budget.take_row(&[
             &entry.file.path,
             &entry.file.lang,
@@ -111,13 +112,16 @@ fn resume(store: &dyn Store, prefix: Option<&str>, cursor: Option<&str>) -> Resu
     }
 }
 
-/// The qualified names of the nodes (in source order) not nested in another.
-fn top_level(nodes: Vec<Node>) -> Vec<String> {
-    let mut outer_end = 0;
+/// The qualified names of the nodes (in source order) not nested in another. With `shared` (C
+/// and C++, where one declaration declares several symbols), a node with the same range as the
+/// one listed before it, or reaching past that one (`s` of `struct S {} s;`), isn't nested.
+fn top_level(nodes: Vec<Node>, shared: bool) -> Vec<String> {
+    let (mut outer_start, mut outer_end) = (0, 0);
     let mut names = Vec::new();
     for node in nodes {
-        if node.span.start_byte >= outer_end {
-            outer_end = node.span.end_byte;
+        let beside = shared && (node.span.end_byte > outer_end || (node.span.start_byte, node.span.end_byte) == (outer_start, outer_end));
+        if node.span.start_byte >= outer_end || beside {
+            (outer_start, outer_end) = (node.span.start_byte, node.span.end_byte);
             names.push(node.qual_name);
         }
     }

@@ -7,6 +7,7 @@
 //!   mod.rs      trait Language and the registry (Languages)
 //!   common.rs   the default signature and doc-comment extraction the trait's hooks use, and
 //!               the node and test helpers the language files share
+//!   ancestry.rs what encloses each node of a syntax tree, for the C and C++ hooks
 //!   modules.rs  FileSet (with the Go modules) and path helpers, for the module_files hook
 //!   rust.rs     Rust
 //!   ts.rs       TypeScript, TSX, JavaScript (one type, JsLike)
@@ -37,6 +38,7 @@
 //! The language is chosen by a file's extension alone. A `.h` file may be either C or C++ and is
 //! parsed as C++, whose grammar reads most C headers too.
 
+pub mod ancestry;
 pub mod c;
 pub mod common;
 pub mod go;
@@ -51,6 +53,7 @@ use std::path::Path;
 
 use crate::index::extract::definition_name;
 use crate::model::{Import, Marks, NodeKind};
+pub use ancestry::Ancestry;
 pub use modules::FileSet;
 
 /// One symbol a definition capture declares (see [`Language::definitions`]).
@@ -68,6 +71,25 @@ pub struct Declared<'t> {
     pub marks: Marks,
     /// Whether definitions inside its span are named under it.
     pub is_scope: bool,
+    /// Which of the definitions around it it is named under.
+    pub place: Place,
+    /// Whether `receiver` is a namespace, so that a function declared on it is no method.
+    pub on_namespace: bool,
+    /// Where several symbols share `node`, the bytes that are this one's alone: `b = g()` in
+    /// `int a = f(), b = g();`. A reference there is this symbol's; one in the shared part is
+    /// every such symbol's.
+    pub own: Option<Range<usize>>,
+}
+
+/// Which definition around it a definition is named under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    /// The one it is written in.
+    Nested,
+    /// The nearest module: a C++ `friend` function belongs to the namespace, not the class.
+    Module,
+    /// None: a macro has no scope.
+    File,
 }
 
 /// What a reference capture names (see [`Language::reference`]).
@@ -120,7 +142,14 @@ pub trait Language: Send + Sync {
     /// The symbols that definition node `def`, captured as `kind` with `name` as its name,
     /// declares: none if it is not a symbol after all, several for C's `int a, b;`. Called once
     /// for each node and kind. Default: the one the query says.
-    fn definitions<'t>(&self, def: tree_sitter::Node<'t>, name: tree_sitter::Node<'t>, kind: NodeKind, src: &[u8]) -> Vec<Declared<'t>> {
+    fn definitions<'t>(
+        &self,
+        def: tree_sitter::Node<'t>,
+        name: tree_sitter::Node<'t>,
+        kind: NodeKind,
+        src: &[u8],
+        _ancestry: &Ancestry<'t>,
+    ) -> Vec<Declared<'t>> {
         vec![Declared {
             kind,
             name: definition_name(&common::node_text(name, src)),
@@ -129,12 +158,21 @@ pub trait Language: Send + Sync {
             receiver: self.receiver(def, src),
             marks: Marks::default(),
             is_scope: true,
+            place: Place::Nested,
+            on_namespace: false,
+            own: None,
         }]
     }
 
     /// What a reference captured as `name`, reached through `qualifier`, names; `None` if it is
     /// no reference after all. Default: the text of both.
-    fn reference(&self, name: tree_sitter::Node<'_>, qualifier: Option<tree_sitter::Node<'_>>, src: &[u8]) -> Option<Named> {
+    fn reference<'t>(
+        &self,
+        name: tree_sitter::Node<'t>,
+        qualifier: Option<tree_sitter::Node<'t>>,
+        src: &[u8],
+        _ancestry: &Ancestry<'t>,
+    ) -> Option<Named> {
         Some(Named { name: common::node_text(name, src), name_bytes: name.byte_range(), qualifier: qualifier.map(|q| common::node_text(q, src)) })
     }
 
@@ -218,5 +256,16 @@ mod tests {
         assert_eq!(langs.for_path(Path::new("src/main.rs")).map(|l| l.id()), Some("rust"));
         assert!(langs.for_path(Path::new("README.md")).is_none());
         assert!(langs.for_path(Path::new("Makefile")).is_none());
+    }
+
+    #[test]
+    fn c_and_cpp_take_all_their_extensions() {
+        let langs = Languages::all();
+        let all = |id: &str| langs.get(id).unwrap().extensions().to_vec();
+        assert_eq!(all("c"), ["c"]);
+        assert_eq!(all("cpp"), ["cc", "cpp", "cxx", "c++", "hh", "hpp", "hxx", "h++", "h", "ipp", "tpp", "inl"]);
+        for (id, ext) in [("c", "c"), ("cpp", "h")].into_iter().chain(all("cpp").into_iter().map(|ext| ("cpp", ext))) {
+            assert_eq!(langs.for_path(Path::new(&format!("a.{ext}"))).map(|l| l.id()), Some(id), "{ext}");
+        }
     }
 }

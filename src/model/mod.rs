@@ -229,8 +229,9 @@ pub struct Import {
     /// for Python's `import os.path`. [`Import::GLOB`] for an import of everything a module
     /// exports (`use util::*;`, `from m import *`, Go's `import . "m"`).
     pub local: String,
-    /// The module as the import writes it, quotes removed: `crate::util`, `./util`, `..pkg.util`,
-    /// `example.com/m/util`. The language's [`module_files`](crate::lang::Language::module_files)
+    /// The module as the import writes it: `crate::util`, `./util`, `..pkg.util`,
+    /// `example.com/m/util`, without a string's quotes; a C or C++ include keeps its `"…"` or
+    /// `<…>`, which say where it is looked for. The language's [`module_files`](crate::lang::Language::module_files)
     /// hook turns it into files.
     pub module: String,
     /// The name imported from the module: `helper` for `use util::helper as h;`, `default` for
@@ -323,14 +324,19 @@ pub struct Marks {
     pub internal: bool,
     /// A constructor. It shares its class's name, and `Foo` means the class.
     pub constructor: bool,
+    /// How many scopes are written before the name: 1 for `void Foo::bar() {}`. The qualified
+    /// name's other scopes are the ones around it.
+    pub written: u8,
 }
 
 impl Marks {
     /// The raw reference that stores these marks of `node`; none when nothing is marked.
     pub fn to_raw_ref(self, node: &Node) -> Option<RawRef> {
+        let written = (self.written > 0).then(|| format!("written={}", self.written));
         let set: Vec<&str> = [(self.declaration, "declaration"), (self.internal, "internal"), (self.constructor, "constructor")]
             .into_iter()
             .filter_map(|(on, word)| on.then_some(word))
+            .chain(written.as_deref())
             .collect();
         (!set.is_empty()).then(|| RawRef {
             kind: EdgeKind::Marks,
@@ -348,7 +354,9 @@ impl Marks {
             return None;
         }
         let has = |word: &str| r.qualifier.as_deref().unwrap_or_default().split(' ').any(|w| w == word);
-        Some(Marks { declaration: has("declaration"), internal: has("internal"), constructor: has("constructor") })
+        let mut words = r.qualifier.as_deref().unwrap_or_default().split(' ');
+        let written = words.find_map(|w| w.strip_prefix("written=")?.parse().ok()).unwrap_or(0);
+        Some(Marks { declaration: has("declaration"), internal: has("internal"), constructor: has("constructor"), written })
     }
 }
 

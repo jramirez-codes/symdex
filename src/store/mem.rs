@@ -134,32 +134,49 @@ impl MemIndex {
         self.by_id.get(id).map(|&i| self.snap.nodes[i].clone())
     }
 
+    /// The qualified name each out-of-line C or C++ definition among `nodes` defines, by node
+    /// id, where it isn't the node's own (`index::resolve::pairings`).
+    pub fn pairings(&self, nodes: &[&Node]) -> HashMap<String, String> {
+        // What pairing them reads: every node of their names, and of the names of their scopes.
+        let mut names: HashSet<&str> = nodes.iter().map(|n| n.name.as_str()).collect();
+        let named = |names: &HashSet<&str>| -> Vec<&Node> {
+            names.iter().filter_map(|&name| self.by_name.get(name)).flatten().map(|&i| &self.snap.nodes[i]).collect()
+        };
+        let scopes: Vec<&str> = named(&names).iter().flat_map(|n| n.qual_name.split("::")).collect();
+        names.extend(scopes);
+        let marked: Vec<(&Node, Marks)> = named(&names).into_iter().map(|n| (n, self.marks(&n.id))).collect();
+        if marked.iter().all(|(_, marks)| marks.written == 0) {
+            return HashMap::new();
+        }
+        let c_files = resolve::c_family_files(self.snap.files.iter().map(|f| f.path.as_str()));
+        resolve::pairings(&marked, self.snap.refs.iter(), &c_files)
+    }
+
     pub fn marks(&self, id: &str) -> Marks {
         self.marks.get(id).copied().unwrap_or_default()
     }
 
     pub fn nodes_named(&self, name: &str, file: Option<&str>, limit: usize) -> Vec<Node> {
+        let in_file = |n: &Node| file.is_none_or(|f| n.file == f);
         let mut found: Vec<&Node> = [&self.by_name, &self.by_qual]
             .into_iter()
             .filter_map(|index| index.get(name))
             .flatten()
             .map(|&i| &self.snap.nodes[i])
-            .filter(|n| file.is_none_or(|f| n.file == f))
+            .filter(|n| in_file(n))
             .collect();
-        // C and C++ qualified names start at the outermost namespace, which code mostly leaves out.
-        if found.is_empty()
-            && let Some((_, last)) = name.rsplit_once("::")
-        {
+        if let Some((_, last)) = name.rsplit_once("::") {
             let is_c = |file: &str| self.by_path.get(file).is_some_and(|&i| matches!(self.snap.files[i].lang.as_str(), "c" | "cpp"));
-            let suffix = format!("::{}", name.trim_start_matches("::"));
-            found.extend(
-                self.by_name
-                    .get(last)
-                    .into_iter()
-                    .flatten()
-                    .map(|&i| &self.snap.nodes[i])
-                    .filter(|n| n.qual_name.ends_with(&suffix) && file.is_none_or(|f| n.file == f) && is_c(&n.file)),
-            );
+            let called: Vec<&Node> = self.by_name.get(last).into_iter().flatten().map(|&i| &self.snap.nodes[i]).filter(|n| is_c(&n.file)).collect();
+            let paired = self.pairings(&called);
+            // An out-of-line definition goes by the name it was paired to, too.
+            found.extend(called.iter().copied().filter(|n| in_file(n) && paired.get(&n.id).is_some_and(|p| p == name)));
+            // C and C++ qualified names start at the outermost namespace, which code mostly leaves out.
+            if found.is_empty() {
+                let suffix = format!("::{}", name.trim_start_matches("::"));
+                let ends = |n: &Node| n.qual_name.ends_with(&suffix) || paired.get(&n.id).is_some_and(|p| p.ends_with(&suffix));
+                found.extend(called.into_iter().filter(|n| in_file(n) && ends(n)));
+            }
         }
         found.sort_by(|a, b| a.id.cmp(&b.id));
         // A node whose name and qualified name are both `name` is in both lists.
@@ -234,8 +251,14 @@ pub fn apply_to(snap: &mut Snapshot, upserts: &[FileIndex], removals: &[String])
 /// modules changed, or another resolver version made them) and marked current.
 pub fn apply_and_resolve_to(snap: &mut Snapshot, root: &Path, upserts: &[FileIndex], removals: &[String], langs: &Languages) {
     let mut changes = changes_of(snap, upserts, removals);
-    changes.full |= resolve::visibility_changed(&snap.refs, upserts, &changes.files, langs);
+    changes.full |= resolve::visibility_changed(&snap.refs, upserts, &changes.files);
+    let c_files = |snap: &Snapshot| resolve::c_family_files(snap.files.iter().map(|f| f.path.as_str()));
+    let before = c_files(snap);
     apply_to(snap, upserts, removals);
+    resolve::settle_kinds(&mut snap.nodes, &snap.refs);
+    // A header with no symbols still decides which file an `#include` means.
+    changes.c_files = c_files(snap);
+    changes.full |= changes.c_files != before;
     changes.go_modules = go_modules_of(snap, root);
     if changes.go_modules != snap.go_modules {
         changes.full = true;
@@ -278,7 +301,7 @@ fn changes_of(snap: &Snapshot, upserts: &[FileIndex], removals: &[String]) -> Ch
         after.extend(upsert.refs.iter().map(|r| r.file.as_str()));
     }
     let full = snap.edges_stale || resolver_outdated(snap) || before != after;
-    Changes { full, files, names, go_modules: Vec::new() }
+    Changes { full, files, names, go_modules: Vec::new(), c_files: Vec::new() }
 }
 
 /// The Go modules of the repository at `root` as `snap`'s files see them now (go.mod files are
