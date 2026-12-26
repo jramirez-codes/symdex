@@ -28,7 +28,7 @@ impl Tool for ReplaceSymbol {
     }
 
     fn description(&self) -> &'static str {
-        "Replace one symbol's whole source (by id, or name and file) with new text, without reading its file. Refuses if the file changed since it was indexed. Returns the symbol's new id, lines and signature. Refuses source cut short by get_symbol_source's '… (N more lines)' marker."
+        "Replace one symbol's whole source (by id, or name and file) with new text, without reading its file. Refuses if the file changed since it was indexed. Returns the symbol's new id, lines and signature, with a note naming any other symbols the replaced source held (`b`, replacing `a` of `int a, b;`) that the new source leaves out. Refuses source cut short by get_symbol_source's '… (N more lines)' marker."
     }
 
     fn schema(&self) -> Value {
@@ -258,5 +258,15 @@ mod tests {
     #[test]
     fn is_named_replace_symbol() {
         assert_eq!(ReplaceSymbol.name(), "replace_symbol");
+    }
+
+    #[test]
+    fn notes_the_other_symbols_it_removed() {
+        let (_dir, mut ctx) = repo_ctx(&[("a.c", "int a, b, c;\n")]);
+        let result = ReplaceSymbol.run_mut(&mut ctx, json!({"id": "a.c::a", "source": "int a;"})).unwrap();
+        let [Block::Table(_), Block::Text(note)] = result.blocks.as_slice() else { panic!("{result:?}") };
+        assert_eq!(note.label, "note");
+        assert_eq!(note.text, "the replaced source also held these symbols, which the new source left out: b, c");
+        assert!(ReplaceSymbol.description().contains("a note naming any other symbols"));
     }
 }

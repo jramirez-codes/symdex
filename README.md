@@ -94,7 +94,7 @@ If your client starts servers somewhere other than the repository, name it:
 | `get_callers` | the call sites of a function or method, the same way |
 | `get_call_chain` | what a symbol calls (or, `direction: callers`, what calls it) transitively, to `depth` 3 (max 6), as an edge table with cycles marked |
 | `get_editing_context` | what you need to edit a symbol in one call: its source plus the signatures of its callers, callees and the types it uses |
-| `replace_symbol` | writes `source` over one symbol's whole source (by id, or name and `file`) without you reading the file, then reindexes the file; returns the symbol's new id, kind, lines and signature. Refuses when the file changed since it was indexed (fetch the symbol again and retry), when it is outside the repository, when `source` is empty or cut short by get_symbol_source's `… (N more lines)` marker (fetch it in full first), or when the symbol's bytes aren't valid UTF-8. The file is written to a temporary file and renamed over the old one, so hard links to it are broken and its owner and xattrs aren't kept; on Unix a read-only file is replaced too (on Windows it is refused) |
+| `replace_symbol` | writes `source` over one symbol's whole source (by id, or name and `file`) without you reading the file, then reindexes the file; returns the symbol's new id, kind, lines and signature. When the replaced source also held other symbols (`b`, replacing `a` of `int a, b;`) that the new source leaves out, a note names them. Refuses when the file changed since it was indexed (fetch the symbol again and retry), when it is outside the repository, when `source` is empty or cut short by get_symbol_source's `… (N more lines)` marker (fetch it in full first), or when the symbol's bytes aren't valid UTF-8. The file is written to a temporary file and renamed over the old one, so hard links to it are broken and its owner and xattrs aren't kept; on Unix a read-only file is replaced too (on Windows it is refused) |
 
 Every tool takes `limit`, `max_tokens` and `cursor` (pass a response's `next_cursor` back for the
 next page) and `format` (NCX1 by default, below; `"format": "json"` for JSON), and says when it
@@ -172,7 +172,8 @@ qualified name given to a tool may leave out outer namespaces (`Foo::bar` for `n
 
 What it can't do: overloads stay ambiguous; a method call on a value goes by the method's name (the
 value's type isn't worked out); a base class's static member called through a derived class
-(`Derived::create()`) makes no edge; calls inside a `#define`, and names in the arguments of an
+(`Derived::create()`) makes no edge; `search_symbols` finds a definition by a name its declaration
+gives it (`ns::Foo::bar` above) only when that name is typed in full, not part of it; calls inside a `#define`, and names in the arguments of an
 annotation macro (`GUARDED_BY(mu)`), aren't seen. Macros aren't expanded: the usual export macros
 are read past, but an `#if` in the middle of a statement can cost the symbols around it their
 namespace, or hide them.
