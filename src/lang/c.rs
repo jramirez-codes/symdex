@@ -359,6 +359,11 @@ fn declarators<'t>(def: Node<'t>, src: &[u8], ancestry: &Ancestry<'t>) -> Vec<De
     let mut found = Vec::new();
     for child in declarators_of(def) {
         let Some(d) = unwrap_declarator(child) else { continue };
+        if is_friend && matches!(d.name.kind(), "qualified_identifier" | "destructor_name") {
+            // `friend void a::f();` can only name what is declared elsewhere, and so can
+            // `friend a::A::~A();`, whose scopes the grammar takes for a type.
+            continue;
+        }
         let Name { mut receiver, mut name, bytes } = split_name(d.name, src);
         let owner = class.as_deref().or_else(|| receiver.as_deref()?.rsplit("::").next());
         let constructor = d.function && owner == Some(name.as_str());
@@ -1869,14 +1874,31 @@ mod tests {
     #[test]
     fn a_friend_belongs_to_the_namespace() {
         let src = "namespace n { class Foo { friend Foo make(int); friend bool operator==(Foo a, Foo b) { return true; }\n\
-                   template <class T> friend void tf(T t); friend void Bar::m(); friend class Other; void go(); }; }\n";
-        assert_eq!(
-            symbols(src),
-            ["module n", "class n::Foo", "function n::make", "function n::operator==", "function n::tf", "method n::Bar::m", "method n::Foo::go"]
-        );
-        assert_eq!(marked(src, "declaration"), ["make", "tf", "m", "go"]);
+                   template <class T> friend void tf(T t); friend class Other; void go(); }; }\n";
+        assert_eq!(symbols(src), ["module n", "class n::Foo", "function n::make", "function n::operator==", "function n::tf", "method n::Foo::go"]);
+        assert_eq!(marked(src, "declaration"), ["make", "tf", "go"]);
         assert_eq!(signatures(src)[2..5], ["friend Foo make(int)", "friend bool operator==(Foo a, Foo b)", "template <class T> friend void tf(T t)"]);
         assert_eq!(symbols("class A { friend void f(); };\n"), ["class A", "function f"]);
+    }
+
+    #[test]
+    fn a_friend_with_a_qualified_name_is_no_symbol() {
+        for friend in [
+            "friend void a::helper();",
+            "friend void a::A::helper();",
+            "friend void ::helper();",
+            "friend T *Y::Nested::get(int);",
+            "friend a::A::A();",
+            "friend a::A::~A();",
+            "friend bool a::operator==(int, int);",
+            "template <class T> friend void a::B<T>::f(T);",
+        ] {
+            assert_eq!(
+                symbols(&format!("namespace b {{ class Y {{ {friend} int z(); }}; }}\n")),
+                ["module b", "class b::Y", "method b::Y::z"],
+                "{friend}"
+            );
+        }
     }
 
     #[test]
@@ -1928,16 +1950,32 @@ mod tests {
         assert_eq!(index("a.c", "#include \"sub\\w.h\"\n").refs[0].qualifier.as_deref(), Some("\"sub/w.h\""));
     }
 
-    /// Looking up from every node with `Node::parent` took minutes for these.
+    /// The time of the best of three runs of `run`.
+    fn best_of_three(run: impl Fn()) -> std::time::Duration {
+        let once = || {
+            let start = std::time::Instant::now();
+            run();
+            start.elapsed()
+        };
+        (0..3).map(|_| once()).min().unwrap()
+    }
+
+    /// Looking up from every node with `Node::parent` made these cubic. Four times the depth may
+    /// take four times as long, with room for noise, and not the sixteen of a quadratic walk.
     #[test]
-    fn deep_files_take_no_time() {
-        let sum = format!("int s(void) {{ return {}; }}\n", vec!["g(1)"; 5000].join(" + "));
-        assert_eq!(symbols_in("a.c", &sum), ["function s"]);
+    fn time_grows_with_the_depth_of_a_file_and_no_faster() {
+        let sum = |n: usize| format!("int s(void) {{ return {}; }}\n", vec!["g(1)"; n].join(" + "));
+        let chain = |n: usize| format!("void f(int a) {{ {} g(); }}\n", "if (a) g(); else ".repeat(n));
+        let blocks = |n: usize| format!("void f(int a) {{ {} T t; g(); {} }}\n", "{ g(); ".repeat(n), "}".repeat(n));
+        let lambdas = |n: usize| format!("void f() {{ {} g(); {} }}\n", "h([&] { ".repeat(n), "});".repeat(n));
+        let shapes: [(&str, &dyn Fn(usize) -> String); 4] = [("sum", &sum), ("else if", &chain), ("blocks", &blocks), ("lambdas", &lambdas)];
+        for (name, make) in shapes {
+            let (small, large) = (make(400), make(1600));
+            assert_eq!(symbols(&large).len(), 1, "{name}");
+            let (few, many) = (best_of_three(|| drop(symbols(&small))), best_of_three(|| drop(symbols(&large))));
+            assert!(many < few * 10, "{name}: {few:?} for 400 and {many:?} for 1,600");
+        }
         let spaces = format!("{}int x;{}\n", "namespace n { ".repeat(1000), "}".repeat(1000));
         assert_eq!(symbols(&spaces).len(), 1001);
-        let chain = format!("void f(int a) {{ {} g(); }}\n", "if (a) g(); else ".repeat(2000));
-        assert_eq!(refs(&chain, EdgeKind::Calls), ["g"]);
-        let blocks = format!("void f(int a) {{ {} T t; g(); {} }}\n", "{".repeat(2000), "}".repeat(2000));
-        assert_eq!(refs(&blocks, EdgeKind::Calls), ["g"]);
     }
 }

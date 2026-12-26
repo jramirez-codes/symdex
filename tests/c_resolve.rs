@@ -304,3 +304,15 @@ fn usings_that_build_on_each_other_still_pair() {
     assert_eq!(repo.find("a::b::Foo::f"), "two.cpp::Foo::f");
     assert_eq!(repo.find("a::b::Foo::g"), "in.cpp::a::Foo::g");
 }
+
+/// The class that befriends `a::helper` neither declares it nor takes its calls.
+#[test]
+fn a_qualified_friend_leaves_the_calls_to_the_real_function() {
+    let repo = Repo::new(&[
+        ("a.h", "namespace a { void helper(); }\nnamespace b { class Y { friend void a::helper(); }; }\n"),
+        ("a.cpp", "#include \"a.h\"\nvoid a::helper() {}\n"),
+        ("b.cpp", "#include \"a.h\"\nnamespace b { void go() { a::helper(); } }\n"),
+    ]);
+    assert_eq!(repo.calls("b.cpp::b::go"), ["a.cpp::a::helper"]);
+    assert_eq!(repo.find("helper"), "a.cpp::a::helper");
+}
