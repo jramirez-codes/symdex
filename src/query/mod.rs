@@ -28,7 +28,7 @@ pub mod usages;
 #[cfg(test)]
 pub(crate) mod test_support;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
@@ -237,10 +237,65 @@ pub struct ChainStep {
     pub revisit: bool,
 }
 
+/// The broad sort of thing a kind names: a prototype and its definition share it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum KindClass {
+    Callable,
+    Type,
+    Value,
+}
+
+fn kind_class(kind: NodeKind) -> KindClass {
+    match kind {
+        NodeKind::Function | NodeKind::Method | NodeKind::Macro => KindClass::Callable,
+        kind if kind.is_type() => KindClass::Type,
+        _ => KindClass::Value,
+    }
+}
+
+/// `nodes`, found by the name `name`, without those that only stand in for another of them, in
+/// the same order. A declaration goes when the list has its definition (an internal one only
+/// for a definition in its own file), and of several declarations of one thing only the first
+/// stays, internal ones aside. A bare `name` that a type has means the type, not its
+/// constructors. Only C and C++ mark nodes, so other languages' lists are returned as they are.
+pub fn drop_stand_ins(store: &dyn Store, name: &str, nodes: Vec<Node>) -> Result<Vec<Node>> {
+    if nodes.len() <= 1 {
+        return Ok(nodes);
+    }
+    let marks = nodes.iter().map(|n| store.marks(&n.id)).collect::<Result<Vec<_>>>()?;
+    let key = |n: &Node| (n.qual_name.clone(), kind_class(n.kind));
+    // The files each thing is defined in.
+    let mut defined: HashMap<_, HashSet<&str>> = HashMap::new();
+    for (n, m) in nodes.iter().zip(&marks) {
+        if !m.declaration {
+            defined.entry(key(n)).or_default().insert(n.file.as_str());
+        }
+    }
+    let type_named = !name.contains("::") && nodes.iter().any(|n| n.kind.is_type() && n.name == name);
+    let mut declared = HashSet::new();
+    let keep: Vec<bool> = nodes
+        .iter()
+        .zip(&marks)
+        .map(|(n, m)| {
+            if type_named && m.constructor {
+                return false;
+            }
+            if !m.declaration {
+                return true;
+            }
+            match defined.get(&key(n)) {
+                Some(files) if !m.internal || files.contains(n.file.as_str()) => false,
+                _ => m.internal || declared.insert(key(n)),
+            }
+        })
+        .collect();
+    Ok(nodes.into_iter().zip(keep).filter_map(|(n, keep)| keep.then_some(n)).collect())
+}
+
 /// The one node `selector` names. By `id`: that node, or `NotFound`. By `name` (bare or
-/// qualified, only in `file` if given): `NotFound` when nothing matches; when several do, `impl`
-/// blocks are dropped in favour of the type they implement, and if more than one is still left
-/// it is an `InvalidArgs` error listing (up to 10 of) their ids, so the caller can pass one.
+/// qualified, only in `file` if given): `NotFound` when nothing matches; when several do,
+/// stand-ins are dropped ([`drop_stand_ins`]) and so are `impl` blocks, in favour of the type
+/// they implement, and if more than one is still left it is an `InvalidArgs` error listing (up to 10 of) their ids, so the caller can pass one.
 pub fn find_symbol(store: &dyn Store, selector: &SymbolSelector) -> Result<Node> {
     if let Some(id) = &selector.id {
         return store.node(id)?.ok_or_else(|| Error::NotFound(format!("no symbol with id {id}")));
@@ -248,7 +303,8 @@ pub fn find_symbol(store: &dyn Store, selector: &SymbolSelector) -> Result<Node>
     let Some(name) = &selector.name else {
         return Err(Error::InvalidArgs("give id or name".into()));
     };
-    let mut nodes = store.nodes_named(name, selector.file.as_deref(), MAX_EDGES)?;
+    let nodes = store.nodes_named(name, selector.file.as_deref(), MAX_EDGES)?;
+    let mut nodes = drop_stand_ins(store, name, nodes)?;
     if nodes.len() > 1 && nodes.iter().any(|n| n.kind != NodeKind::Impl) {
         nodes.retain(|n| n.kind != NodeKind::Impl);
     }
@@ -350,8 +406,10 @@ pub fn refs_into(store: &dyn Store, tokenizer: &dyn Tokenizer, id: &str, kind: O
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{FileIndex, Marks};
     use crate::savings::Tokenizer;
     use crate::savings::tokenizer::CharsDiv4;
+    use crate::store::SnapshotStore;
     use serde_json::json;
 
     #[test]
@@ -514,5 +572,90 @@ mod tests {
         assert_eq!(b.left(), 1);
         assert!(b.take("1234"));
         assert_eq!(b.left(), 0);
+    }
+
+    /// An index built by hand, marked as C and C++ extraction marks it: each symbol is a file,
+    /// kind, qualified name, source text and marks. A file's text is its symbols', one per line.
+    fn marked(symbols: &[(&str, NodeKind, &str, &str, Marks)]) -> (tempfile::TempDir, SnapshotStore) {
+        let mut files: Vec<(&str, String)> = Vec::new();
+        for &(file, _, _, text, _) in symbols {
+            match files.iter_mut().find(|(path, _)| *path == file) {
+                Some((_, src)) => *src += &format!("{text}\n"),
+                None => files.push((file, format!("{text}\n"))),
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut index = Vec::new();
+        for (path, src) in &files {
+            test_support::write_files(dir.path(), &[(path, src)]);
+            let mut nodes: Vec<Node> = Vec::new();
+            let mut refs = Vec::new();
+            for &(_, kind, qual, text, marks) in symbols.iter().filter(|s| s.0 == *path) {
+                let n = nodes.iter().filter(|n| n.qual_name == qual).count();
+                let node = test_support::node(path, src, kind, qual, n, text, text, None);
+                refs.extend(marks.to_raw_ref(&node));
+                nodes.push(node);
+            }
+            index.push(FileIndex { refs, ..test_support::file_index(path, src, nodes) });
+        }
+        let mut store = SnapshotStore::open_in_memory(dir.path()).unwrap();
+        store.apply(&index, &[]).unwrap();
+        (dir, store)
+    }
+
+    const DEF: Marks = Marks { declaration: false, internal: false, constructor: false };
+    const DECL: Marks = Marks { declaration: true, ..DEF };
+
+    fn found(store: &SnapshotStore, name: &str, file: Option<&str>) -> Result<String> {
+        let selector = SymbolSelector { id: None, name: Some(name.into()), file: file.map(str::to_string) };
+        find_symbol(store, &selector).map(|n| n.id)
+    }
+
+    #[test]
+    fn find_symbol_prefers_the_definition() {
+        let (_dir, store) = marked(&[
+            ("a.h", NodeKind::Function, "run", "void run();", DECL),
+            ("z.c", NodeKind::Function, "run", "void run() {}", DEF),
+            ("a.h", NodeKind::Struct, "S", "struct S;", DECL),
+            ("z.c", NodeKind::Struct, "S", "struct S {};", DEF),
+        ]);
+        assert_eq!(found(&store, "run", None).unwrap(), "z.c::run");
+        assert_eq!(found(&store, "S", None).unwrap(), "z.c::S");
+        // With the header given, its prototype.
+        assert_eq!(found(&store, "run", Some("a.h")).unwrap(), "a.h::run");
+    }
+
+    #[test]
+    fn find_symbol_takes_the_first_of_two_prototypes() {
+        let (_dir, store) =
+            marked(&[("a.h", NodeKind::Function, "run", "void run();", DECL), ("b.h", NodeKind::Function, "run", "void run(void);", DECL)]);
+        assert_eq!(found(&store, "run", None).unwrap(), "a.h::run");
+    }
+
+    #[test]
+    fn find_symbol_tells_a_class_from_its_constructors() {
+        let ctor = Marks { constructor: true, ..DEF };
+        let (_dir, store) =
+            marked(&[("a.cpp", NodeKind::Class, "Foo", "class Foo {", DEF), ("a.cpp", NodeKind::Method, "Foo::Foo", "Foo() {}", ctor)]);
+        assert_eq!(found(&store, "Foo", None).unwrap(), "a.cpp::Foo");
+        assert_eq!(found(&store, "Foo::Foo", None).unwrap(), "a.cpp::Foo::Foo");
+    }
+
+    #[test]
+    fn find_symbol_keeps_internal_symbols_apart() {
+        let stat = Marks { internal: true, ..DEF };
+        let proto = Marks { internal: true, ..DECL };
+        let (_dir, store) = marked(&[
+            ("a.c", NodeKind::Function, "twice", "static void twice() {}", stat),
+            ("b.c", NodeKind::Function, "twice", "static void twice() {}", stat),
+            ("a.c", NodeKind::Function, "mine", "static void mine();", proto),
+            ("b.c", NodeKind::Function, "mine", "void mine() {}", DEF),
+            ("c.c", NodeKind::Function, "own", "static void own();", proto),
+            ("c.c", NodeKind::Function, "own", "static void own() {}", stat),
+        ]);
+        assert!(matches!(found(&store, "twice", None), Err(Error::InvalidArgs(_))));
+        // Another file's definition is not an internal prototype's.
+        assert!(matches!(found(&store, "mine", None), Err(Error::InvalidArgs(_))));
+        assert_eq!(found(&store, "own", None).unwrap(), "c.c::own#2");
     }
 }
