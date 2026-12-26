@@ -1054,7 +1054,7 @@ mod tests {
         for file in ["a.c", "a.h"] {
             let index = index(file, src);
             assert_eq!(symbols_in(file, src), ["function lua_gettop"]);
-            assert_eq!(index.nodes[0].signature, "int (lua_gettop) (lua_State *L)");
+            assert_eq!(index.nodes[0].signature, "LUA_API int (lua_gettop) (lua_State *L)");
             let marks: Vec<Marks> = index.refs.iter().filter_map(Marks::from_raw_ref).collect();
             assert!(marks.len() == 1 && marks[0].declaration);
         }
