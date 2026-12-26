@@ -868,8 +868,11 @@ impl<'s> Code<'s> {
         (self.is_word(name) && self.text(name) != b"final" && opens).then_some((i + 1, end))
     }
 
-    /// R3: `EXPORT int foo(`, at the start of a line. The macro's token.
-    fn before_type(&self, i: usize) -> Option<usize> {
+    /// R3: `EXPORT int foo(`, at the start of a line. The macro's token, and the `(` of a
+    /// parenthesized name, `EXPORT int (foo) (`, whose parentheses go too: the C++ grammar
+    /// reads `int (foo) (T *x);` as an expression. Without a macro such a line is left alone,
+    /// as nothing tells it from one, so it gives no symbol in C++.
+    fn before_type(&self, i: usize) -> Option<(usize, Option<usize>)> {
         if !self.starts_line(i) {
             return None;
         }
@@ -885,7 +888,7 @@ impl<'s> Code<'s> {
             name += 1;
         }
         let parenthesized = self.text(name) == b"(" && self.is_word(name + 1) && self.text(name + 2) == b")" && self.text(name + 3) == b"(";
-        (self.is_word(name) || parenthesized).then_some(at)
+        (self.is_word(name) || parenthesized).then_some((at, parenthesized.then_some(name)))
     }
 
     /// R4: `EXPORT(type) name(`, at the start of a line. The `)` closing the macro.
@@ -919,8 +922,12 @@ fn blank_macros(src: &[u8]) -> Cow<'_, [u8]> {
         if let Some((first, last)) = code.after_class_key(i) {
             tokens(first, last);
         }
-        if let Some(at) = code.before_type(i) {
+        if let Some((at, open)) = code.before_type(i) {
             tokens(at, at);
+            if let Some(open) = open {
+                tokens(open, open);
+                tokens(open + 2, open + 2);
+            }
         }
         if let Some(close) = code.around_type(i) {
             tokens(i, i + 1);
@@ -1038,6 +1045,18 @@ mod tests {
         assert_eq!(symbols(src), ["variable fp", "function get", "function f", "variable a", "variable b", "function g"]);
         assert_eq!(symbols_in("a.c", "int (lua_gettop)(lua_State *L);\n"), ["function lua_gettop"]);
         assert_eq!(symbols_in("a.c", "LUA_API int (lua_gettop)(lua_State *L);\n"), ["function lua_gettop"]);
+    }
+
+    #[test]
+    fn a_parenthesized_name_after_a_macro_is_a_prototype_in_both_languages() {
+        let src = "LUA_API int (lua_gettop) (lua_State *L);\n";
+        for file in ["a.c", "a.h"] {
+            let index = index(file, src);
+            assert_eq!(symbols_in(file, src), ["function lua_gettop"]);
+            assert_eq!(index.nodes[0].signature, "int (lua_gettop) (lua_State *L)");
+            let marks: Vec<Marks> = index.refs.iter().filter_map(Marks::from_raw_ref).collect();
+            assert!(marks.len() == 1 && marks[0].declaration);
+        }
     }
 
     #[test]
@@ -1251,7 +1270,8 @@ mod tests {
     fn r3_blanks_a_macro_before_a_type() {
         assert_eq!(prepared("EXPORT int foo(void);"), "       int foo(void);");
         assert_eq!(prepared("static API const char *foo(void);"), "static     const char *foo(void);");
-        assert_eq!(prepared("LUA_API int (lua_gettop) (lua_State *L);"), "        int (lua_gettop) (lua_State *L);");
+        assert_eq!(prepared("LUA_API int (lua_gettop) (lua_State *L);"), "        int  lua_gettop  (lua_State *L);");
+        assert_eq!(prepared("int (lua_gettop) (lua_State *L);"), "int (lua_gettop) (lua_State *L);");
         for kept in ["FILE *fp;", "BOOL foo(void);", "BOOL foo (void);", "HANDLE h;", "x = A B c;"] {
             assert_eq!(prepared(kept), kept);
         }
