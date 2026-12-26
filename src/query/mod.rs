@@ -254,8 +254,8 @@ fn kind_class(kind: NodeKind) -> KindClass {
 }
 
 /// `nodes`, found by the name `name`, without those that only stand in for another of them, in
-/// the same order. A declaration goes when the list has its definition (an internal one only
-/// for a definition in its own file), and of several declarations of one thing only the first
+/// the same order. A declaration goes when the list has its definition (in its own file, if
+/// either of the two is internal), and of several declarations of one thing only the first
 /// stays, internal ones aside. A bare `name` that a type has means the type, not its
 /// constructors. Only C and C++ mark nodes, so other languages' lists are returned as they are.
 pub fn drop_stand_ins(store: &dyn Store, name: &str, nodes: Vec<Node>) -> Result<Vec<Node>> {
@@ -264,11 +264,12 @@ pub fn drop_stand_ins(store: &dyn Store, name: &str, nodes: Vec<Node>) -> Result
     }
     let marks = nodes.iter().map(|n| store.marks(&n.id)).collect::<Result<Vec<_>>>()?;
     let key = |n: &Node| (n.qual_name.clone(), kind_class(n.kind));
-    // The files each thing is defined in.
-    let mut defined: HashMap<_, HashSet<&str>> = HashMap::new();
-    for (n, m) in nodes.iter().zip(&marks) {
-        if !m.declaration {
-            defined.entry(key(n)).or_default().insert(n.file.as_str());
+    // Where each thing is defined: `None` for a definition that every file's declarations mean.
+    let mut defined: HashSet<(_, Option<&str>)> = HashSet::new();
+    for (n, m) in nodes.iter().zip(&marks).filter(|(_, m)| !m.declaration) {
+        defined.insert((key(n), Some(n.file.as_str())));
+        if !m.internal {
+            defined.insert((key(n), None));
         }
     }
     let type_named = !name.contains("::") && nodes.iter().any(|n| n.kind.is_type() && n.name == name);
@@ -283,10 +284,8 @@ pub fn drop_stand_ins(store: &dyn Store, name: &str, nodes: Vec<Node>) -> Result
             if !m.declaration {
                 return true;
             }
-            match defined.get(&key(n)) {
-                Some(files) if !m.internal || files.contains(n.file.as_str()) => false,
-                _ => m.internal || declared.insert(key(n)),
-            }
+            let is_defined = defined.contains(&(key(n), Some(n.file.as_str()))) || (!m.internal && defined.contains(&(key(n), None)));
+            !is_defined && (m.internal || declared.insert(key(n)))
         })
         .collect();
     Ok(nodes.into_iter().zip(keep).filter_map(|(n, keep)| keep.then_some(n)).collect())
@@ -295,7 +294,8 @@ pub fn drop_stand_ins(store: &dyn Store, name: &str, nodes: Vec<Node>) -> Result
 /// The one node `selector` names. By `id`: that node, or `NotFound`. By `name` (bare or
 /// qualified, only in `file` if given): `NotFound` when nothing matches; when several do,
 /// stand-ins are dropped ([`drop_stand_ins`]) and so are `impl` blocks, in favour of the type
-/// they implement, and if more than one is still left it is an `InvalidArgs` error listing (up to 10 of) their ids, so the caller can pass one.
+/// they implement, and if more than one is still left it is an `InvalidArgs` error listing (up
+/// to 10 of) their ids, so the caller can pass one.
 pub fn find_symbol(store: &dyn Store, selector: &SymbolSelector) -> Result<Node> {
     if let Some(id) = &selector.id {
         return store.node(id)?.ok_or_else(|| Error::NotFound(format!("no symbol with id {id}")));
@@ -652,10 +652,14 @@ mod tests {
             ("b.c", NodeKind::Function, "mine", "void mine() {}", DEF),
             ("c.c", NodeKind::Function, "own", "static void own();", proto),
             ("c.c", NodeKind::Function, "own", "static void own() {}", stat),
+            ("d.h", NodeKind::Function, "far", "void far();", DECL),
+            ("d.c", NodeKind::Function, "far", "static void far() {}", stat),
         ]);
         assert!(matches!(found(&store, "twice", None), Err(Error::InvalidArgs(_))));
         // Another file's definition is not an internal prototype's.
         assert!(matches!(found(&store, "mine", None), Err(Error::InvalidArgs(_))));
+        // Nor is another file's internal definition a prototype's.
+        assert!(matches!(found(&store, "far", None), Err(Error::InvalidArgs(_))));
         assert_eq!(found(&store, "own", None).unwrap(), "c.c::own#2");
     }
 }
