@@ -791,8 +791,16 @@ fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || !b.is_ascii()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The steps the lexer has taken on this thread.
+    static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The end of the comment starting at `at`, if one does.
 fn comment_end(src: &[u8], at: usize) -> Option<(usize, Lexeme)> {
+    #[cfg(test)]
+    STEPS.set(STEPS.get() + 1);
     match src.get(at..at + 2)? {
         b"//" => Some((line_end(src, at + 2), Lexeme::LineComment)),
         b"/*" => {
@@ -2196,18 +2204,18 @@ mod tests {
 
     #[test]
     fn a_long_continued_define_is_read_once() {
-        let took = |lines: usize| {
-            let src = "#define M \\\n".to_string() + &"  x(); \\\n".repeat(lines) + "  y()\nint z;\n";
-            let run = || {
-                let start = std::time::Instant::now();
+        // The lexer looks for a comment at every step it takes, so those looks are its work: no
+        // more than a few for each byte, however long the define is.
+        for line in ["  x(); \\\n", "  x(\"s\", 'c'); /* c */ \\\n", "  x(); \\\r\n", "  /* a\n b */ x(); // c \\\n"] {
+            for lines in [500, 4_000] {
+                let define = "#define M \\\n".to_string() + &line.repeat(lines) + "  y()\n";
+                let src = define.repeat(2) + "int z;\n";
+                let before = STEPS.get();
                 assert!(matches!(CPP.prepare(src.as_bytes()), Cow::Borrowed(_)));
-                start.elapsed()
-            };
-            (0..5).map(|_| run()).min().unwrap_or_default()
-        };
-        // Eight times the lines: linear work takes about 8 times as long, quadratic 64.
-        let (small, large) = (took(5_000), took(40_000));
-        assert!(large < small * 24, "{small:?} for 5,000 lines, {large:?} for 40,000");
+                let steps = STEPS.get() - before;
+                assert!(steps > lines && steps < 3 * src.len(), "{line:?}, {lines} lines: {steps} steps for {} bytes", src.len());
+            }
+        }
     }
 
     #[test]
@@ -2289,32 +2297,32 @@ mod tests {
         assert_eq!(index("a.c", "#include \"sub\\w.h\"\n").refs[0].qualifier.as_deref(), Some("\"sub/w.h\""));
     }
 
-    /// The time of the best of three runs of `run`.
-    fn best_of_three(run: impl Fn()) -> std::time::Duration {
-        let once = || {
-            let start = std::time::Instant::now();
-            run();
-            start.elapsed()
-        };
-        (0..3).map(|_| once()).min().unwrap()
-    }
+    type Shape<'a> = &'a dyn Fn(usize) -> String;
 
-    /// Looking up from every node with `Node::parent` made these cubic. Four times the depth may
-    /// take four times as long, with room for noise, and not the sixteen of a quadratic walk.
+    /// Looking up from every node with `Node::parent` made these cubic, and climbing to the root
+    /// from every node is quadratic. Every look upwards is counted: four times the depth may take
+    /// about four times as many, and not the sixteen of a quadratic walk.
     #[test]
     fn time_grows_with_the_depth_of_a_file_and_no_faster() {
         let sum = |n: usize| format!("int s(void) {{ return {}; }}\n", vec!["g(1)"; n].join(" + "));
         let chain = |n: usize| format!("void f(int a) {{ {} g(); }}\n", "if (a) g(); else ".repeat(n));
         let blocks = |n: usize| format!("void f(int a) {{ {} T t; g(); {} }}\n", "{ g(); ".repeat(n), "}".repeat(n));
         let lambdas = |n: usize| format!("void f() {{ {} g(); {} }}\n", "h([&] { ".repeat(n), "});".repeat(n));
-        let shapes: [(&str, &dyn Fn(usize) -> String); 4] = [("sum", &sum), ("else if", &chain), ("blocks", &blocks), ("lambdas", &lambdas)];
-        for (name, make) in shapes {
-            let (small, large) = (make(400), make(1600));
-            assert_eq!(symbols(&large).len(), 1, "{name}");
-            let (few, many) = (best_of_three(|| drop(symbols(&small))), best_of_three(|| drop(symbols(&large))));
-            assert!(many < few * 10, "{name}: {few:?} for 400 and {many:?} for 1,600");
+        let spaces = |n: usize| format!("{}int x;{}\n", "namespace n { ".repeat(n), "}".repeat(n));
+        let shapes: [(&str, Shape, usize); 5] =
+            [("sum", &sum, 1), ("else if", &chain, 1), ("blocks", &blocks, 1), ("lambdas", &lambdas, 1), ("namespaces", &spaces, 401)];
+        let climbs = |src: &str| {
+            let before = crate::lang::ancestry::climbs();
+            index("a.cpp", src);
+            crate::lang::ancestry::climbs() - before
+        };
+        for (name, make, found) in shapes {
+            let (small, large) = (make(100), make(400));
+            assert_eq!(symbols(&large).len(), found, "{name}");
+            let (few, many) = (climbs(&small), climbs(&large));
+            assert!(few > 0 && many < few * 5, "{name}: {few} for 100 and {many} for 400");
         }
-        let spaces = format!("{}int x;{}\n", "namespace n { ".repeat(1000), "}".repeat(1000));
+        let spaces = spaces(1000);
         assert_eq!(symbols(&spaces).len(), 1001);
     }
 
