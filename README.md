@@ -168,8 +168,9 @@ definition: a call in `main.c` to `foo()`, declared in `foo.h`, is one edge to t
 and `get_symbol_source` by name returns that one too (give `file` to get the prototype). `void
 Foo::bar() {}` under `using namespace ns` is the definition of `ns::Foo::bar`. Another file's
 `static` function is never meant, nor a macro that another source file (`.c`, `.cpp`) defines for
-itself, and a macro named like a declared function gives way to it. A
-qualified name given to a tool may leave out outer namespaces (`Foo::bar` for `ns::Foo::bar`).
+itself, and a macro named like a declared function gives way to it; only when one source file
+includes others do the later ones see the macros of the earlier (and in C their `static` functions
+too). A qualified name given to a tool may leave out outer namespaces (`Foo::bar` for `ns::Foo::bar`).
 
 What it can't do: overloads stay ambiguous; argument types aren't looked at, so after `using std::swap;` a
 `swap(x, y)` makes no edge to the `swap` in the namespace of `x`; a method call on a value goes by the method's name (the
@@ -178,7 +179,7 @@ value's type isn't worked out); a base class's static member called through a de
 gives it (`ns::Foo::bar` above) only when that name is typed in full, not part of it; a definition
 in a file that doesn't include the header declaring it (an `.inl`) isn't paired with that
 declaration unless its name is written in full; `Derived::f()` doesn't follow a `using Base::f;` in
-`Derived`; calls inside a `#define`, names in the arguments of an annotation macro
+`Derived`, nor `T::make()` a `typedef a::K T;`; calls inside a `#define`, names in the arguments of an annotation macro
 (`GUARDED_BY(mu)`) and macro calls on lines of their own above a method (`Q_PROPERTY(...)`) aren't
 seen. Macros aren't expanded: the usual export macros are read past, but code the parser can't read
 without expanding them, such as a comparison in a macro's arguments inside `template <...>`, or an
@@ -187,8 +188,8 @@ it their namespace, or hide them. An old definition without a result type (`find
 is no symbol in a `.c` file, nor is an `extern template` line in C++. In a `.c` file, what `#ifdef
 __cplusplus` holds is skipped. A namespace opened by a macro isn't known. A `using
 fmt::detail::cast;` whose full path finds nothing then means the visible `detail::cast` or `cast`, so
-a `using boost::swap;` without boost in the repository can mean a global `swap` of your own (`std` is
-left out of this).
+a `using boost::swap;` without boost in the repository can mean a global `swap` of your own, and
+`namespace fs = boost::filesystem;` your own `filesystem` (`std` is left out of this).
 
 ## Command-line usage
 
