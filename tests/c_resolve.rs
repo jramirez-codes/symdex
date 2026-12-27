@@ -325,3 +325,22 @@ fn a_using_in_a_one_line_function_stays_in_it() {
     assert_eq!(repo.calls("a.cpp::q"), ["a.cpp::max"]);
     assert_eq!(repo.calls("a.cpp::p"), [""; 0]);
 }
+
+/// A test is named with its arguments, whatever they hold.
+#[test]
+fn a_using_in_a_one_line_test_holds_in_that_test() {
+    let header = "namespace a { void f(int); }\nnamespace b { void f(int); }\n";
+    let names = ["TEST(Foo, B)", "TEST_F(a::Fix, C)", "TEST_P(Foo,  D)", "TEST(Foo, B /* x@y #1 */)", "TYPED_TEST(a::Fix<int>, E)"];
+    for using in ["using a::f;", "using namespace a;", "using namespace a; { int x; }"] {
+        for name in names {
+            let line = format!("#include \"f.h\"\nnamespace t {{\n{name} {{ {using} f(1); }} TEST(Other, Z) {{ using b::f; f(2); }}\n}}\n");
+            let repo = Repo::new(&[("f.h", header), ("t.cpp", &line)]);
+            let test = format!("t.cpp::t::{}", name.replace("  ", " "));
+            assert_eq!(repo.calls(&test), ["f.h::a::f"], "{line}");
+            assert_eq!(repo.calls("t.cpp::t::TEST(Other, Z)"), ["f.h::b::f"], "{line}");
+        }
+    }
+    // Two tests of one name, told apart by a number after it.
+    let twice = "#include \"f.h\"\nTEST(Foo, B) { }\nTEST(Foo, B) { using a::f; f(1); }\n";
+    assert_eq!(Repo::new(&[("f.h", header), ("t.cpp", twice)]).calls("t.cpp::TEST(Foo, B)#2"), ["f.h::a::f"]);
+}

@@ -176,7 +176,12 @@ impl<'r, 'a> View<'r, 'a> {
         let member = matches!(caller, Some(NodeKind::Method | NodeKind::Struct | NodeKind::Class | NodeKind::Union));
         let holds = |&i: &usize| {
             let u = &self.usings[i];
-            let in_function = |name: &str| r.from.rsplit("::").next().is_some_and(|from| from.split('#').next() == Some(name));
+            // A test's name has its arguments in it, which may hold a `::` or `#` of their own.
+            let in_function = |name: &str| {
+                let id = r.from.strip_prefix(r.file.as_str()).unwrap_or(&r.from);
+                let id = id.rsplit_once('#').filter(|(_, n)| n.parse::<u32>().is_ok()).map_or(id, |(id, _)| id);
+                id.replace(['@', '#'], "").strip_suffix(name).is_some_and(|scope| scope.ends_with("::"))
+            };
             let here = matches!(u.place, Place::Block(end, f) if (u.line..=end).contains(&r.line) && (f.is_empty() || in_function(f)));
             here && !on_value
         };

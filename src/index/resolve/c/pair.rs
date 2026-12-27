@@ -53,7 +53,8 @@ impl<'a> Includes<'a> {
 
 /// Where a `using` or namespace alias holds. The extractor writes it after the module, so that
 /// an import's record keeps its shape: `std@ns::Foo` inside a namespace or class, `std@#12` in a
-/// block that ends on line 12, `std@f#12` when all of the function `f` around it is on that line.
+/// block that ends on line 12, `std@f#12` when all of the function `f` around it is on that line
+/// (`f` without any `@` or `#`, which the arguments of a `TEST("#1")` may have).
 #[derive(Clone, Copy)]
 pub enum Place<'a> {
     /// In the namespace or class of this qualified name, and all inside it; `""`, the whole file.

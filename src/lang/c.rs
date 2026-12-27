@@ -145,8 +145,14 @@ impl Language for CFamily {
                     }
                 }
                 "function_definition" if node.start_position().row == node.end_position().row => {
-                    let name = node.child_by_field_name("declarator").and_then(unwrap_declarator);
-                    function = name.map(|d| Rc::from(split_name(d.name, src).name));
+                    // As `declarators` names it.
+                    let declarator = node.child_by_field_name("declarator");
+                    function = declarator.and_then(|d| Some((d, unwrap_declarator(d)?))).map(|(whole, d)| {
+                        let name = split_name(d.name, src).name;
+                        let is_test = node.child_by_field_name("type").is_none() && is_macro(name.as_bytes());
+                        let name = if is_test { with_arguments(whole, src) } else { name };
+                        Rc::from(name.replace(['@', '#'], ""))
+                    });
                 }
                 "function_definition" => function = None,
                 "compound_statement" => block = Some(node.end_position().row as u32 + 1),
@@ -350,6 +356,11 @@ fn has_word(node: Node<'_>, src: &[u8], words: &[&str]) -> bool {
         .any(|c| matches!(c.kind(), "type_qualifier" | "storage_class_specifier") && words.contains(&node_text(c, src).as_str()))
 }
 
+/// The name of what `TEST(Foo, Bar) { ... }` defines, given its declarator.
+fn with_arguments(declarator: Node<'_>, src: &[u8]) -> String {
+    node_text(declarator, src).split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect()
+}
+
 /// The symbols of a function definition or a (field) declaration.
 fn declarators<'t>(def: Node<'t>, src: &[u8], ancestry: &Ancestry<'t>) -> Vec<Declared<'t>> {
     if ancestry.in_function(def) {
@@ -381,7 +392,7 @@ fn declarators<'t>(def: Node<'t>, src: &[u8], ancestry: &Ancestry<'t>) -> Vec<De
                 continue;
             }
             // `TEST(Foo, Bar) { ... }`: only the arguments tell these apart.
-            name = node_text(child, src).split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect();
+            name = with_arguments(child, src);
             receiver = None;
         }
         let kind = if d.function {
