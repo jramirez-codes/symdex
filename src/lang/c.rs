@@ -2121,6 +2121,8 @@ impl<'s> Code<'s> {
                 b"=" if !matches!(self.text(at + 1), b"0" | b"default" | b"delete") => return None,
                 b";" | b"{" | b"=" | b"," | b"-" | b"try" | b"requires" => return Some((found, at)),
                 b":" => return (self.text(at + 1) != b":").then_some((found, at)),
+                // `void f(int) BODY_OR_NOT({}, ;) }`: the macro has the `;`.
+                b"}" if found.last().is_some_and(|&(_, last)| last + 1 == at) => return Some((found, at)),
                 b"const" | b"volatile" | b"override" | b"final" | b"&" => {}
                 b"noexcept" | b"throw" | b"asm" | b"__asm" | b"__asm__" => at = end,
                 b"[" if self.text(at + 1) == b"[" => at = (at..at + MAX_HEAD_TOKENS).find(|&j| self.text(j) == b"]" && self.text(j + 1) == b"]")? + 1,
@@ -2656,7 +2658,8 @@ impl<'s> Code<'s> {
         {
             return None;
         }
-        let close = self.partner[i + 1].filter(|&close| self.text(close + 1) == b";")?;
+        // `FLAG(int, x, 1, "h").OnUpdate(f);`: no declaration goes on like that.
+        let close = self.partner[i + 1].filter(|&close| matches!(self.text(close + 1), b";" | b"." | b"+"))?;
         let (mut types, mut values, mut at) = (false, false, i + 2);
         while at < close {
             if matches!(self.text(at - 1), b"(" | b",") {
@@ -2942,7 +2945,8 @@ impl<'s> Code<'s> {
         if end != i && self.tokens.get(end + 1)?.line != self.tokens[end].line {
             return None;
         }
-        let opens = || self.is_word(end + 2) && matches!(self.text(end + 3), b"{" | b":");
+        // `THREAD_LOCAL class { ... } x;` has its type too.
+        let opens = || self.text(end + 2) == b"{" || self.is_word(end + 2) && matches!(self.text(end + 3), b"{" | b":");
         match self.text(end + 1) {
             b"template" | b"namespace" | b"typedef" | b"using" => true,
             b"class" | b"struct" | b"union" | b"enum" => opens(),
@@ -3386,6 +3390,12 @@ fn blank_macros(src: &[u8], cpp: bool) -> Cow<'_, [u8]> {
             continue;
         }
         if let Some(function) = Some(i).filter(|&i| i >= inside).and_then(|i| code.function(i)) {
+            // Where another item or the end of the scope follows the last macro, the `;` was in it.
+            if (code.text(function.end) == b"}" || code.is_word(function.end) && !matches!(code.text(function.end), b"try" | b"requires"))
+                && let Some(&(first, _)) = function.blanked.iter().find(|&&(_, last)| last + 1 == function.end)
+            {
+                put.push((code.tokens[first].start, b';'));
+            }
             for (first, last) in function.blanked {
                 tokens(first, last);
             }
@@ -5353,6 +5363,47 @@ mod tests {
             assert_eq!(found[13..], ["method A::last", "function after"]);
         }
         for kept in ["decltype(make<T, U>(a, b)) x;\n", "std::pair<decltype(a), int> x;\n", "decltype(auto) f(int a, int b);\n"] {
+            assert_eq!(prepared(kept), kept);
+        }
+    }
+
+    #[test]
+    fn an_expression_may_go_on_after_a_call_of_types_and_values() {
+        for rest in [".OnUpdate(f)", " + Verify()", ".OnUpdate([]() {\n  value = get(b);\n})"] {
+            let src = format!("FLAG(int, a, 100, \"\"){rest};\n\nFLAG(int, b, 200, \"\"){rest};\n\nnamespace n {{\nvoid g() {{ value = 1; }}\n}}\n");
+            assert_eq!(symbols(&src), ["module n", "function n::g"], "{src}");
+        }
+    }
+
+    #[test]
+    fn a_macro_before_an_unnamed_class_is_no_type() {
+        for head in ["LOCAL class", "static LOCAL struct", "LOCAL union"] {
+            let src = format!(
+                "namespace n {{\n{head}\n{{\n  int a;\n  int pop() {{ if (a) return 1; return a; }}\n}} one;\nint *push() {{ return one.push(); }}\n}}\nint after();\n"
+            );
+            assert_eq!(prepared(&src), src.replace("LOCAL", "     "));
+            let found = symbols(&src);
+            assert_eq!(found.first().map(String::as_str), Some("module n"));
+            assert_eq!(found[found.len() - 2..], ["function n::push", "function after"], "{found:?}");
+        }
+        for kept in ["enum class E { A };\n", "struct { int a; } LOCAL;\n"] {
+            assert_eq!(prepared(kept), kept);
+        }
+    }
+
+    #[test]
+    fn a_macro_may_hold_the_end_of_a_declaration() {
+        for (macros, left) in [("ENDS({}, ;)", ";          "), ("NOTHROW ENDS", "        ;   "), ("ENDS(;)", ";      ")] {
+            let src = format!(
+                "namespace a {{\nnamespace {{\n  void f(std::ostream&, Color::Enum) {macros}\n}}\nnamespace b {{\nint g(int c) {{ return c; }}\n}}\nvoid h(int a) {macros}\nint last(int b);\n}}\nint after();\n"
+            );
+            assert_eq!(prepared(&src), src.replace(macros, left));
+            let found = symbols(&src);
+            for name in ["module a", "function a::f", "module a::b", "function a::b::g", "function a::h", "function a::last", "function after"] {
+                assert!(found.iter().any(|f| f == name), "{name}: {found:?}");
+            }
+        }
+        for kept in ["enum E { A, B };\n", "struct S { int f(int a) const; };\n", "int f(int a)\n{ return a; }\n"] {
             assert_eq!(prepared(kept), kept);
         }
     }
