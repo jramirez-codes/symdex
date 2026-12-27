@@ -1,6 +1,6 @@
 //! Symbols by name.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use crate::model::{Node, NodeKind};
 use crate::query::{Budget, MAX_EDGES, Page, Paged, take_symbol_row};
@@ -90,19 +90,25 @@ pub fn search(
     }
     let offset = page.offset()?;
     let pattern_lower = pattern.to_lowercase();
-    // What a lookup by a qualified name finds is an exact match here too: a C++ definition
-    // written `Foo::bar` under `using namespace ns` is `ns::Foo::bar`, which only pairing it with
-    // its declaration tells. `nodes_named` pairs no more than that name can mean.
-    let mut named = HashSet::new();
+    // What a lookup by a qualified name finds is listed too: a C++ definition written `Foo::bar`
+    // under `using namespace ns` is `ns::Foo::bar`, which only pairing it with its declaration
+    // tells. Paired to exactly the pattern it is an exact match; found by the end of its name
+    // only, it ranks as any name containing the pattern.
+    let mut named = HashMap::new();
     if pattern.contains("::") {
-        named.extend(store.nodes_named(pattern, None, MAX_EDGES)?.into_iter().map(|n| n.id));
+        let found = store.nodes_named(pattern, None, MAX_EDGES)?;
+        let paired = store.pairings(&found)?;
+        for node in found {
+            let exact = paired.get(&node.id).is_some_and(|name| name == pattern);
+            named.insert(node.id, if exact { Tier::Exact } else { Tier::Substring });
+        }
     }
     let mut matches: Vec<(Tier, Key)> = Vec::new();
     store.scan_nodes(&mut |entry| {
         let n = entry.node;
         if kind.is_none_or(|want| n.kind == want)
             && path_prefix.is_none_or(|prefix| n.file.starts_with(prefix))
-            && let Some(t) = if named.contains(&n.id) { Some(Tier::Exact) } else { tier(pattern, &pattern_lower, entry) }
+            && let Some(t) = tier(pattern, &pattern_lower, entry).into_iter().chain(named.get(&n.id).copied()).min()
         {
             matches.push((t, Key { id: n.id.clone(), qual_name: n.qual_name.clone() }));
         }

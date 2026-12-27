@@ -12,7 +12,7 @@ use tree_sitter::StreamingIterator;
 
 use crate::lang::common::cap_signature;
 use crate::lang::{Ancestry, Declared, Language, Place};
-use crate::model::{EdgeKind, FileIndex, FileRecord, Marks, Node, NodeKind, RawRef, Span, node_id};
+use crate::model::{EdgeKind, FileIndex, FileRecord, Marks, Node, NodeKind, RawRef, Span, friend_raw_ref, node_id};
 use crate::savings::Tokenizer;
 use crate::savings::tokenizer::Cl100k;
 use crate::{Error, Result};
@@ -20,7 +20,7 @@ use crate::{Error, Result};
 /// Bump when extraction changes (this file, the shared hooks in `lang/common.rs`, a language's
 /// `signature`, `doc`, `imports`, `prepare`, `definitions` or `reference` hook): every file is then extracted again, even unchanged
 /// ones.
-pub const EXTRACTOR_VERSION: u32 = 6;
+pub const EXTRACTOR_VERSION: u32 = 11;
 
 /// What extracts a file of `lang`: [`EXTRACTOR_VERSION`] and the language's tags query, hashed.
 /// Stored with each file, so a file is extracted again when its language's query changes.
@@ -146,11 +146,18 @@ pub fn extract_with_query(rel: &str, src: &[u8], lang: &dyn Language, query: &tr
     let prepared = lang.prepare(src);
     let tree = parse(rel, &prepared, lang)?;
 
-    let (definitions, references) = captures(&tree, src, &prepared, lang, query);
+    let (mut definitions, references) = captures(&tree, src, &prepared, lang, query);
+    if let Some(aside) = lang.set_aside(src, &prepared) {
+        let (more, _) = captures(&parse(rel, &aside, lang)?, src, &aside, lang, query);
+        definitions.0.extend(more.0);
+        definitions.1.extend(more.1);
+        definitions.0.sort_by_key(source_order);
+    }
     let shares: Vec<Share> = definitions.0.iter().map(|(_, d)| Share { own: d.own.clone(), is_scope: d.is_scope }).collect();
     let marks: Vec<Marks> = definitions.0.iter().map(|(_, d)| d.marks).collect();
-    let (nodes, ranges) = nest(rel, definitions.0, lang.scope_separator());
+    let (nodes, ranges, friends) = nest(rel, definitions.0, lang.scope_separator());
     let mut refs = attribute(rel, references, &definitions.1, &nodes, &ranges, &shares);
+    refs.extend(friends);
     refs.extend(marks.iter().zip(&nodes).filter_map(|(marks, node)| marks.to_raw_ref(node)));
     refs.extend(lang.imports(tree.root_node(), src).iter().map(|import| import.to_raw_ref(rel)));
     refs.sort_by_key(|r| r.line);
@@ -159,6 +166,11 @@ pub fn extract_with_query(rel: &str, src: &[u8], lang: &dyn Language, query: &tr
 
 /// The definitions, in source order (outer before inner), with the byte ranges of their names.
 type Definitions = (Vec<(Range<usize>, Definition)>, HashSet<Range<usize>>);
+
+/// Outer before inner, and names in the order they stand in.
+fn source_order((range, definition): &(Range<usize>, Definition)) -> (usize, std::cmp::Reverse<usize>, usize) {
+    (range.start, std::cmp::Reverse(range.end), definition.name_bytes.start)
+}
 
 /// The bytes of definition node `node`, in a file parsed from `prepared`.
 ///
@@ -285,7 +297,7 @@ fn captures(tree: &tree_sitter::Tree, src: &[u8], prepared: &[u8], lang: &dyn La
             });
         }
     }
-    definitions.sort_by_key(|(range, d)| (range.start, std::cmp::Reverse(range.end), d.name_bytes.start));
+    definitions.sort_by_key(source_order);
     // A catch-all pattern (`(type_identifier) @name @reference.type`) also matches the name
     // inside a qualified one (`util.Config`): that name is the qualified reference only, not a
     // bare `Config` as well, which would resolve to some local `Config`.
@@ -296,8 +308,9 @@ fn captures(tree: &tree_sitter::Tree, src: &[u8], prepared: &[u8], lang: &dyn La
 }
 
 /// Turn definitions (sorted, outer before inner) into nodes named by the scopes around them.
-/// Returns each node's byte range alongside.
-fn nest(rel: &str, definitions: Vec<(Range<usize>, Definition)>, separator: &str) -> (Vec<Node>, Vec<Range<usize>>) {
+/// Returns each node's byte range alongside, and what says which are friends defined in a class.
+fn nest(rel: &str, definitions: Vec<(Range<usize>, Definition)>, separator: &str) -> (Vec<Node>, Vec<Range<usize>>, Vec<RawRef>) {
+    let mut friends = Vec::new();
     let mut nodes: Vec<Node> = Vec::with_capacity(definitions.len());
     let mut ranges: Vec<Range<usize>> = Vec::with_capacity(definitions.len());
     let mut stack: Vec<usize> = Vec::new();
@@ -332,6 +345,9 @@ fn nest(rel: &str, definitions: Vec<(Range<usize>, Definition)>, separator: &str
             _ if d.kind == NodeKind::Function && d.receiver.is_some() && !d.on_namespace => NodeKind::Method,
             _ => d.kind,
         };
+        // A friend's body is in the class, whatever it is named after.
+        let class = stack.last().map(|&i| &nodes[i]).filter(|n| n.kind.is_container() && n.kind != NodeKind::Module);
+        let class = class.filter(|_| matches!(d.place, Place::Module) && d.kind == NodeKind::Function && !d.marks.declaration).map(|n| n.id.clone());
         let n = seen.entry(qual_name.clone()).or_insert(0);
         let id = node_id(rel, &qual_name, *n);
         *n += 1;
@@ -340,8 +356,9 @@ fn nest(rel: &str, definitions: Vec<(Range<usize>, Definition)>, separator: &str
         }
         ranges.push(range);
         nodes.push(Node { id, kind, name: d.name, qual_name, file: rel.to_string(), span: d.span, signature: d.signature, doc: d.doc });
+        friends.extend(class.map(|class| friend_raw_ref(&nodes[nodes.len() - 1], &class)));
     }
-    (nodes, ranges)
+    (nodes, ranges, friends)
 }
 
 /// Give each reference to the innermost definition containing it, dropping those outside every

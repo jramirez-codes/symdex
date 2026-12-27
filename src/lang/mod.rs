@@ -139,6 +139,12 @@ pub trait Language: Send + Sync {
         Cow::Borrowed(src)
     }
 
+    /// Definitions that `prepared`, what [`Language::prepare`] made of `src`, has lost, in a source
+    /// of their own of the same length, to be parsed by itself. Default: none.
+    fn set_aside(&self, _src: &[u8], _prepared: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
+
     /// The symbols that definition node `def`, captured as `kind` with `name` as its name,
     /// declares: none if it is not a symbol after all, several for C's `int a, b;`. Called once
     /// for each node and kind. Default: the one the query says.

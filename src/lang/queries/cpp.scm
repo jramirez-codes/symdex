@@ -17,6 +17,9 @@
 (preproc_function_def name: (_) @name) @definition.macro
 
 (call_expression function: (_) @name) @reference.call
+; `void f(STACK_OF(X) *a)` is prepared as `STACK_OF<X>`: in the file it is a macro called.
+((template_type name: (type_identifier) @name arguments: (_) @arguments) @reference.call
+  (#match? @arguments "^\\("))
 (new_expression type: (_) @name) @reference.call
 (base_class_clause [(type_identifier) (qualified_identifier) (template_type)] @name @reference.implementation)
 (type_identifier) @name @reference.type

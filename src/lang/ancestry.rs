@@ -9,6 +9,17 @@ use std::collections::{HashMap, HashSet};
 
 use tree_sitter::Node;
 
+#[cfg(test)]
+thread_local! {
+    static CLIMBS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The looks upwards that have been made on this thread, for tests that count work.
+#[cfg(test)]
+pub(crate) fn climbs() -> usize {
+    CLIMBS.get()
+}
+
 /// The surroundings of the nodes of one file, passed to [`Language::definitions`] and
 /// [`Language::reference`](super::Language::reference).
 ///
@@ -44,6 +55,8 @@ impl<'t> Ancestry<'t> {
     }
 
     fn above(&self, node: Node<'t>) -> Above<'t> {
+        #[cfg(test)]
+        CLIMBS.set(CLIMBS.get() + 1);
         self.walked().above.get(&node.id()).copied().unwrap_or_default()
     }
 

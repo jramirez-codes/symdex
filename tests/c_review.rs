@@ -160,3 +160,53 @@ fn search_lists_the_definition_a_lookup_by_name_finds() {
         assert!(only.items.iter().all(|n| n.file == "foo.h"));
     }
 }
+
+#[test]
+fn search_ranks_a_partial_path_no_higher_than_other_substrings() {
+    // Longer names, found only by their ends, stay behind shorter ones of any language.
+    let (_dir, store) = indexed(&[
+        ("x.rs", "pub mod x { pub struct Token; impl Token { pub fn make() {} } }\npub fn free_make() {}\n"),
+        (
+            "a.hpp",
+            "namespace deeply { namespace nested { namespace space {\nstruct Token { static void make(); };\nstruct Box {\n  void\n  open() {}\n};\n}}}\n",
+        ),
+        ("a.cpp", "#include \"a.hpp\"\nusing namespace deeply::nested;\nvoid space::Token::make() {}\n"),
+        ("y.rs", "pub mod y { pub struct Box; impl Box { pub fn open() {} } }\n"),
+    ]);
+    let ids = |pattern: &str| -> Vec<String> {
+        search(&store, &CharsDiv4, pattern, None, None, &Page::default()).unwrap().items.into_iter().map(|n| n.id).collect()
+    };
+    for (pattern, rust) in [("Token::make", "x.rs::x::Token::make"), ("Box::open", "y.rs::y::Box::open")] {
+        let found = ids(pattern);
+        assert_eq!(found[0], rust, "{pattern}: {found:?}");
+    }
+    // The definition written under `using` is still listed, by the whole name and by its end.
+    let whole = ids("deeply::nested::space::Token::make");
+    assert!(whole.contains(&"a.cpp::space::Token::make".to_string()), "{whole:?}");
+    for pattern in ["nested::space::Token::make", "Token::make"] {
+        assert!(ids(pattern).contains(&"a.cpp::space::Token::make".to_string()), "{pattern}");
+    }
+}
+
+#[test]
+fn search_ranks_a_partial_path_to_a_member_of_a_nested_class_the_same_way() {
+    // A class in a class, a template and a free function, declared in a .h and defined in a .cpp.
+    let (_dir, store) = indexed(&[
+        ("k.rs", "pub mod k { pub struct Key; impl Key { pub fn get() {} } }\n"),
+        ("l.rs", "pub mod l { pub fn sort() {} }\npub fn pad_to_make_the_name_long_enough() {}\n"),
+        (
+            "b.h",
+            "namespace outermost { namespace middle {\nclass Wrap {\n public:\n  template <class T>\n  struct Key { void get(); };\n};\nnamespace l { void sort(); }\n}}\n",
+        ),
+        (
+            "b.cpp",
+            "#include \"b.h\"\nusing namespace outermost;\nusing namespace outermost::middle;\ntemplate <class T>\nvoid\nWrap::Key<T>::get() {}\nvoid middle::l::sort() {}\n",
+        ),
+    ]);
+    let first = |pattern: &str| search(&store, &CharsDiv4, pattern, None, None, &Page::default()).unwrap().items[0].id.clone();
+    assert_eq!(first("Key::get"), "k.rs::k::Key::get");
+    assert_eq!(first("l::sort"), "l.rs::l::sort");
+    // Paired to exactly the pattern, the definition is an exact match.
+    let whole = first("outermost::middle::Wrap::Key::get");
+    assert!(whole.starts_with("b."), "{whole}");
+}
