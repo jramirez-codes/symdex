@@ -1036,3 +1036,27 @@ fn a_definition_written_through_an_alias_of_a_header_is_found_by_its_full_name()
     let repo = Repo::new(&[("h.h", &other), ("s.cpp", "#include \"h.h\"\nvoid n::f(int) { }\n")]);
     assert_eq!([repo.find("a::b::f"), repo.find("z::f")], ["h.h::a::b::f", "s.cpp::n::f"]);
 }
+
+#[test]
+fn source_files_that_one_file_includes_see_those_before_them() {
+    let (macros, main) = ("#define SQ(x) ((x)*(x))\nstatic int sq(int x) { return x; }\n", "int b(void) { return SQ(3) + sq(3); }\n");
+    let calls = |files: &[(&str, &str)], from: &str| Repo::new(files).calls(from);
+    let unit = "#include \"util.c\"\n#include \"main.c\"\n";
+    assert_eq!(calls(&[("all.c", unit), ("util.c", macros), ("main.c", main)], "main.c::b"), ["util.c::SQ", "util.c::sq"]);
+    // Whether through headers, and also in what the later one includes.
+    let files = [("all.c", "#include \"u.h\"\n#include \"main.c\"\n"), ("u.h", "#include \"util.c\"\n"), ("util.c", macros)];
+    let deeper = [("main.c", "#include \"in.h\"\n"), ("in.h", main)];
+    assert_eq!(calls(&[files.as_slice(), &deeper].concat(), "in.h::b"), ["util.c::SQ", "util.c::sq"]);
+    // Not what comes later, nor what nothing includes together, and its own first.
+    let swapped = "#include \"main.c\"\n#include \"util.c\"\n";
+    assert!(calls(&[("all.c", swapped), ("util.c", macros), ("main.c", main)], "main.c::b").is_empty());
+    assert!(calls(&[("util.c", macros), ("main.c", main)], "main.c::b").is_empty());
+    let own = format!("static int sq(int x) {{ return 1; }}\n{main}");
+    assert_eq!(calls(&[("all.c", unit), ("util.c", macros), ("main.c", &own)], "main.c::b"), ["main.c::sq", "util.c::SQ"]);
+    // In C++ the macros only.
+    let unit = "#include \"util.cpp\"\n#include \"main.cpp\"\n";
+    let mut repo = Repo::new(&[("all.cpp", unit), ("util.cpp", macros), ("main.cpp", main)]);
+    assert_eq!(repo.calls("main.cpp::b"), ["util.cpp::SQ"]);
+    repo.edit("all.cpp", "#include \"main.cpp\"\n#include \"util.cpp\"\n");
+    assert!(repo.calls("main.cpp::b").is_empty());
+}

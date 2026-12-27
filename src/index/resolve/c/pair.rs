@@ -24,11 +24,19 @@ pub fn is_c_file(path: &str) -> bool {
     c::C.extensions().contains(&extension) || c::CPP.extensions().contains(&extension)
 }
 
+/// Whether `path` is a source file, by its extension: not a header.
+pub fn is_source_file(path: &str) -> bool {
+    let extension = Path::new(path).extension();
+    extension.is_some_and(|e| ["c", "cc", "cpp", "cxx", "c++"].iter().any(|s| e.eq_ignore_ascii_case(s)))
+}
+
 /// The files each file includes directly, worked out once.
 pub struct Includes<'a> {
     direct: HashMap<&'a str, Vec<&'a str>>,
     /// The files that include each directly.
     includers: HashMap<&'a str, Vec<&'a str>>,
+    /// Where in its list each file includes a source file, itself or through a header; few do.
+    sources: HashMap<&'a str, Vec<usize>>,
 }
 
 impl<'a> Includes<'a> {
@@ -47,7 +55,48 @@ impl<'a> Includes<'a> {
                 includers.entry(file).or_default().push(from);
             }
         }
-        Includes { direct, includers }
+        // Everything that leads to a source file.
+        let mut leading: HashSet<&'a str> = HashSet::new();
+        let mut queue: Vec<&'a str> = includers.keys().copied().filter(|f| is_source_file(f)).collect();
+        while let Some(file) = queue.pop() {
+            if leading.insert(file) {
+                queue.extend(includers.get(file).into_iter().flatten());
+            }
+        }
+        let positions = |included: &Vec<&'a str>| (0..included.len()).filter(|&i| leading.contains(included[i])).collect();
+        let sources = leading.iter().filter_map(|&f| Some((f, positions(direct.get(f)?)))).collect();
+        Includes { direct, includers, sources }
+    }
+
+    /// What a file that includes `file` has included before it with source files, which is how
+    /// several are compiled as one: `file` sees all that is in there. Only files that are a `unit`
+    /// count.
+    pub fn before<'s>(&'s self, file: &'s str, unit: impl Fn(&str) -> bool) -> HashSet<&'s str> {
+        let mut before = HashSet::new();
+        if self.sources.is_empty() {
+            return before;
+        }
+        let mut seen = HashSet::from([file]);
+        let mut queue = vec![file];
+        while let Some(included) = queue.pop() {
+            for &from in self.includers.get(included).into_iter().flatten() {
+                if let Some(sources) = self.sources.get(from).filter(|_| unit(from)) {
+                    let direct = &self.direct[from];
+                    let at = direct.iter().rposition(|&f| f == included).unwrap_or_default();
+                    let mut first: Vec<&str> = sources.iter().filter(|&&i| i < at).map(|&i| direct[i]).collect();
+                    while let Some(file) = first.pop() {
+                        if before.insert(file) {
+                            first.extend(self.direct.get(file).into_iter().flatten());
+                        }
+                    }
+                }
+                if seen.insert(from) {
+                    queue.push(from);
+                }
+            }
+        }
+        before.remove(file);
+        before
     }
 
     /// `file` and everything it includes, transitively.

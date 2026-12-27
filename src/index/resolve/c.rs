@@ -15,7 +15,8 @@
 //!    for in the enclosing scopes and the open namespaces, then as the end of a longer name; a
 //!    path nothing matches makes no edge, so `std::move` is never some unrelated `move`. A
 //!    `using` or alias of `a::b::f` may also mean `b::f` where a macro opened `a` ([`View::settle`]).
-//! 3. The nearest of those: in the reference's file, else in the files it sees, else any.
+//! 3. The nearest of those: in the reference's file, else in the files it sees, else any. The macros
+//!    and `static`s of source files come last, where one file includes several ([`Includes::before`]).
 //! 4. A declaration stands for its definition. A prototype in a header is what an includer
 //!    sees, but the code it means is in a source file nothing includes, so each entity (one
 //!    qualified name; a function, a type or a value) is replaced by its definitions. Only when
@@ -59,7 +60,7 @@ use std::rc::Rc;
 use std::sync::PoisonError;
 
 pub use pair::{Includes, is_c_file, namespaces, opening, pairings, settle_kinds};
-use pair::{Place, class, join};
+use pair::{Place, class, is_source_file, join};
 use pool::{Group, is_callable, is_source_macro};
 pub use pool::{Pool, SharedPool};
 use reach::Opened;
@@ -85,6 +86,9 @@ pub struct View<'r, 'a> {
     includes: &'r Includes<'r>,
     /// What includes the file, transitively, worked out when asked.
     includers: OnceCell<HashSet<&'r str>>,
+    /// What is included before the file, where source files are compiled as one
+    /// ([`Includes::before`]), and what is so in C, each worked out when asked.
+    before: [OnceCell<HashSet<&'r str>>; 2],
     /// Its `using`s and namespace aliases and those of what it includes, but for the ones in a
     /// block of another file.
     usings: Usings<'r>,
@@ -199,7 +203,17 @@ impl<'r, 'a> View<'r, 'a> {
     pub fn new(resolver: &'r Resolver<'a>, includes: &'r Includes<'r>, usings: &'r Written<'r>, file: &'r str) -> Self {
         let visible = Rc::new(includes.closure(file));
         let usings = Usings::new(usings, file, visible.clone());
-        View { resolver, file, visible, includes, includers: OnceCell::new(), usings, cache: RefCell::default(), members: RefCell::default() }
+        View {
+            resolver,
+            file,
+            visible,
+            includes,
+            includers: OnceCell::new(),
+            before: Default::default(),
+            usings,
+            cache: RefCell::default(),
+            members: RefCell::default(),
+        }
     }
 
     /// The nodes `r`, a reference in this file, most likely means, each with its confidence.
@@ -307,23 +321,52 @@ impl<'r, 'a> View<'r, 'a> {
     fn has_callable(&self, pool: &Pool) -> bool {
         pool.callable
             || share(&pool.internal_callables, &self.visible)
-            || !pool.source_macros.is_empty() && (share(&pool.source_macros, &self.visible) || share(&pool.source_macros, self.includers()))
+            || !pool.internal_callables.is_empty() && share(&pool.internal_callables, self.before_in_c())
+            || !pool.source_macros.is_empty()
+                && [&*self.visible, self.includers(), self.before()].iter().any(|files| share(&pool.source_macros, files))
     }
 
     fn includers(&self) -> &HashSet<&'r str> {
         self.includers.get_or_init(|| self.includes.includers(self.file))
     }
 
+    /// The files whose macros the file can use as they are compiled before it.
+    fn before(&self) -> &HashSet<&'r str> {
+        self.before[0].get_or_init(|| self.includes.before(self.file, is_source_file))
+    }
+
+    /// Those whose `static`s it can use. In C++ too, but there names are mostly not told apart by
+    /// file: all tests of a program in one, each with a `Foo` of its own.
+    fn before_in_c(&self) -> &HashSet<&'r str> {
+        self.before[1].get_or_init(|| self.includes.before(self.file, |from| from.ends_with(".c")))
+    }
+
     /// Whether this file can name `n`: not a `static` of a file it doesn't see, nor a macro of a
     /// source file that neither sees the other, nor a type when only callables are meant.
     fn usable(&self, n: &Key, types: bool) -> bool {
-        let hidden = || if is_source_macro(n) { !self.includers().contains(n.file) } else { n.marks.internal };
+        let hidden = || match is_source_macro(n) {
+            true => !self.includers().contains(n.file) && !self.before().contains(n.file),
+            false => n.marks.internal && !self.before_in_c().contains(n.file),
+        };
         (types || is_callable(n.kind)) && (self.visible.contains(n.file) || !hidden())
     }
 
     /// The candidates whose qualified name is `name`, if there are any.
     fn named<'p>(&self, pool: &'p Pool<'a>, name: &str, types: bool) -> Option<&'p Group<'a>> {
-        pool.qualified(name).filter(|group| group.nodes.iter().any(|n| self.usable(n, types)))
+        pool.qualified(name).filter(|group| self.any_usable(group, types))
+    }
+
+    /// Whether this file can name one of `group`.
+    fn any_usable(&self, group: &Group, types: bool) -> bool {
+        let in_file = |file: &str| {
+            self.resolver.count(1);
+            group.in_file(file).iter().any(|n| self.usable(n, types))
+        };
+        // A file is asked about only if there is no other way to tell: there may be a `static` of
+        // this name in each.
+        group.open[usize::from(!types)]
+            || self.visible.iter().chain(self.before()).any(|f| in_file(f))
+            || group.has_source_macros && group.files().keys().any(|f| in_file(f))
     }
 
     /// Whether the file sees one of `group`.
@@ -625,7 +668,7 @@ impl<'r, 'a> View<'r, 'a> {
         // A path of one segment is a global name, which isn't the end of any other.
         let paths: BTreeSet<&String> = paths.iter().filter(|p| p.contains("::")).collect();
         let groups = paths.into_iter().filter_map(|p| pool.ending(p));
-        self.all_of(groups.filter(|g| g.nodes.iter().any(|n| self.usable(n, types))).collect(), types)
+        self.all_of(groups.filter(|g| self.any_usable(g, types)).collect(), types)
     }
 
     /// Step 2 for a path `path::name`.
@@ -767,7 +810,7 @@ impl<'r, 'a> View<'r, 'a> {
         let targets = if !taken.is_empty() {
             self.stand_for(&taken, &group)
         } else {
-            let elsewhere = |n: &&'a Key<'a>| !is_source_macro(n) && is_target(n);
+            let elsewhere = |n: &&'a Key<'a>| !is_source_macro(n) && !n.marks.internal && is_target(n);
             let targets = match &set {
                 Set::These(set) => self.stand_for(&set.iter().copied().filter(elsewhere).collect::<Vec<_>>(), &group),
                 // Worked out once for all the files that see none of them.
@@ -785,14 +828,18 @@ impl<'r, 'a> View<'r, 'a> {
                     targets.clone()
                 }
             };
-            if targets.is_empty() && !pool.source_macros.is_empty() {
-                // A header may use a macro that a source file defines before including it.
-                let around: Vec<&str> = pool.source_macros.iter().copied().filter(|f| self.includers().contains(f)).collect();
-                let macros: Vec<_> = match &set {
-                    Set::These(set) => set.iter().copied().filter(|n| around.contains(&n.file)).filter(is_target).collect(),
-                    Set::Every(all, _) => around.iter().flat_map(|f| all.in_file(f)).copied().filter(is_target).collect(),
+            if targets.is_empty() {
+                // A header may use a macro that a source file defines before including it, and what is
+                // compiled as one source file its `static`s too.
+                let around = |f: &str| self.before().contains(f) || pool.source_macros.contains(f) && self.includers().contains(f);
+                let hidden: Vec<_> = match &set {
+                    Set::These(set) => set.iter().copied().filter(|n| around(n.file)).filter(is_target).collect(),
+                    Set::Every(all, _) => {
+                        let files = self.before().iter().chain(&pool.source_macros).collect::<BTreeSet<_>>();
+                        files.into_iter().filter(|f| around(f)).flat_map(|f| all.in_file(f)).copied().filter(is_target).collect()
+                    }
                 };
-                self.stand_for(&macros, &group)
+                self.stand_for(&hidden, &group)
             } else {
                 targets
             }
@@ -1023,12 +1070,23 @@ pub fn namespaces_changed(before: &[Node], upserts: &[FileIndex], files: &HashSe
     opened(before.iter(), files) != opened(upserts.iter().flat_map(|u| &u.nodes), files)
 }
 
-/// What `refs` say `files` import, as (file, name, qualifier).
-fn imports_of<'r>(refs: impl Iterator<Item = &'r RawRef>, files: &HashSet<&str>) -> HashSet<(&'r str, &'r str, Option<&'r str>)> {
-    refs.filter(|r| r.kind == EdgeKind::Imports && files.contains(r.file.as_str()) && !pair::in_block(r))
-        .map(|r| (r.file.as_str(), r.name.as_str(), r.qualifier.as_deref()))
-        .collect()
+/// What `refs` say `files` import, as (file, name, qualifier); and what they include, in order, which
+/// tells what is compiled before what ([`Includes::before`]).
+fn imports_of<'r>(refs: impl Iterator<Item = &'r RawRef>, files: &HashSet<&str>) -> (HashSet<ImportOf<'r>>, HashMap<&'r str, Vec<&'r str>>) {
+    let mut included: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut imports = HashSet::new();
+    for r in refs.filter(|r| r.kind == EdgeKind::Imports && files.contains(r.file.as_str()) && !pair::in_block(r)) {
+        match r.qualifier.as_deref() {
+            Some(path) if path.starts_with(['"', '<']) => included.entry(&r.file).or_default().push(path),
+            module => {
+                imports.insert((r.file.as_str(), r.name.as_str(), module));
+            }
+        }
+    }
+    (imports, included)
 }
+
+type ImportOf<'r> = (&'r str, &'r str, Option<&'r str>);
 
 #[cfg(test)]
 mod tests {
@@ -1608,6 +1666,16 @@ mod tests {
         assert!(large < small * 5 / 2, "{small} then {large}");
         let found = sharing(20).found();
         assert!(found.len() == 20 && found.iter().all(|(_, confidence)| *confidence == CONFIDENCE_IMPORT), "{found:?}");
+    }
+
+    #[test]
+    fn a_static_of_every_file_is_not_looked_through_for_each() {
+        assert_linear(|n| {
+            (0..n).fold(repo(), |repo, i| {
+                let file = format!("f{i}.c");
+                repo.stat(&file, "init").def(&file, &format!("use{i}"), Function).call(&file, &format!("use{i}"), "init", None)
+            })
+        });
     }
 
     /// `n` classes, each derived from the one before, and one with a using-declaration of what the
