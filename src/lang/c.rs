@@ -1963,6 +1963,40 @@ impl<'s> Code<'s> {
         Some(call.or_else(closed).unwrap_or(end + usize::from(self.text(end + 1) == b";")))
     }
 
+    /// R9: `typedef STACK_OF(T) NAMES;` and the like after `static` and `extern`, where nothing but
+    /// the call can be the type. The C++ grammar doesn't read it, and which of `T` and `NAMES` it
+    /// then drops depends on how long they are. The tokens to blank, so that `T` is left.
+    fn type_in_call(&self, i: usize) -> Vec<usize> {
+        let name = |at: usize| {
+            let word = self.text(at);
+            self.is_word(at) && !is_qualifier(word) && !is_builtin_type(word) && !is_tag_key(word) && !is_statement_word(word)
+        };
+        if !is_macro(self.text(i)) || self.text(i + 1) != b"(" || !self.is_word(i + 2) {
+            return Vec::new();
+        }
+        let Some(close) = self.partner[i + 1].filter(|&c| name(c + 1) && matches!(self.text(c + 2), b";" | b"," | b"[" | b"=")) else {
+            return Vec::new();
+        };
+        let qualifiers = (0..i).rev().take_while(|&j| is_qualifier(self.text(j)));
+        if !qualifiers.into_iter().any(|j| matches!(self.text(j), b"typedef" | b"static" | b"extern")) {
+            return Vec::new();
+        }
+        // Of `MAP_OF(A, B)` the first is left.
+        let (mut end, mut angles) = (i + 2, 0u32);
+        while end < close {
+            match self.text(end) {
+                b"<" => angles += 1,
+                b">" => angles = angles.saturating_sub(1),
+                b"," if angles == 0 => break,
+                b"*" | b"&" | b":" | b"," => {}
+                _ if self.is_word(end) => {}
+                _ => return Vec::new(),
+            }
+            end += 1;
+        }
+        [i, i + 1].into_iter().chain(end..=close).collect()
+    }
+
     /// R8: calls in a row with no `;` after them, from which neither grammar surely finds its way
     /// back: the C one takes `IMPLEMENT(T)\nIMPLEMENT(U)\nint *f(void) {` for one function. The
     /// first and last tokens of those to close: in C all, and also the one after a table's `}`; in
@@ -1994,10 +2028,13 @@ impl<'s> Code<'s> {
                         break;
                     }
                 }
-                if !table && !tables && run.len() < 2 {
+                // One alone may be part of what follows, `ATTR(x)\nint f();`, unless that shows that
+                // it starts there.
+                let closed = run.len() > 1 || starts_item(self.text(i)) || !self.cpp && (table || tables);
+                if !closed {
                     run.clear();
                 } else if self.cpp {
-                    run = if run.len() < 2 { Vec::new() } else { run.split_off(run.len() - 1) };
+                    run = run.pop().into_iter().collect();
                 }
             }
             found.extend(run);
@@ -2068,6 +2105,11 @@ fn is_statement_word(word: &[u8]) -> bool {
     )
 }
 
+/// Words that start a declaration, and before which no type stands.
+fn starts_item(word: &[u8]) -> bool {
+    matches!(word, b"typedef" | b"static" | b"extern" | b"struct" | b"enum" | b"class" | b"namespace" | b"template" | b"using")
+}
+
 /// Whether a macro reads as saying how something is called, linked or compiled, not what type.
 fn is_modifier(word: &[u8]) -> bool {
     let has = |part: &[u8]| word.windows(part.len()).any(|w| w == part);
@@ -2084,7 +2126,7 @@ fn is_export(word: &[u8]) -> bool {
     last.ends_with(b"API") || last.ends_with(b"EXPORT") || matches!(last, b"EXPORTS" | b"DLL" | b"VISIBLE" | b"VISIBILITY" | b"IMPORT")
 }
 
-/// Overwrite with spaces the macros the grammar can't read past, by the rules R1 to R8 named
+/// Overwrite with spaces the macros the grammar can't read past, by the rules R1 to R9 named
 /// on their matchers, so that what is around them still parses. Nothing moves; the `;` that R8
 /// adds takes the place of a byte of the call. A macro that may be a type, or a call, is left: a
 /// wrong blank loses a symbol, which is worse.
@@ -2133,6 +2175,9 @@ fn blank_macros(src: &[u8], cpp: bool) -> Cow<'_, [u8]> {
         for at in code.empty_pointer(i).into_iter().flatten() {
             tokens(at, at);
         }
+        for at in Some(i).filter(|_| cpp).into_iter().flat_map(|i| code.type_in_call(i)) {
+            tokens(at, at);
+        }
         if let Some(close) = code.around_type(i) {
             tokens(i, i + 1);
             tokens(close, close);
@@ -2147,8 +2192,14 @@ fn blank_macros(src: &[u8], cpp: bool) -> Cow<'_, [u8]> {
     }
     let mut out = src.to_vec();
     let mut put = Vec::new();
+    let mut before = None;
     for (first, close) in unclosed {
-        if cpp {
+        // What only follows other items, and doesn't end a table: `} END(T)`, `T(a, b) = { ... }`.
+        let ended =
+            |last: usize| before == Some(last) || matches!(code.text(last), b";" | b"{") || code.text(last) == b"}" && code.starts_line(first);
+        let alone = code.partner[first + 1] == Some(close) && first.checked_sub(1).is_none_or(ended);
+        before = Some(close);
+        if cpp || alone {
             let (open, end) = (code.tokens[first + 1], code.tokens[close]);
             // `NAME(T)` becomes `NAME( );`, on the lines it was on.
             if let Some(last) = (open.end..end.start).rev().find(|&at| !matches!(src[at], b'\n' | b'\r')) {
@@ -2156,7 +2207,7 @@ fn blank_macros(src: &[u8], cpp: bool) -> Cow<'_, [u8]> {
                 put.extend([(last, b')'), (end.start, b';')]);
             }
         } else {
-            // No edge comes from a call there. What stands before it, as a table does, ends here.
+            // No edge comes from a table. What stands before the call that ends one, ends here.
             blank.extend(code.tokens[first..=close].iter().map(|t| t.start..t.end));
             put.push((code.tokens[first].start, b';'));
         }
@@ -3163,7 +3214,7 @@ mod tests {
             }
         }
         let calls = "REGISTER(\r\n  a, b\r\n)\r\nREGISTER(b)\r\nint x;\r\n";
-        assert_eq!(String::from_utf8_lossy(&C.prepare(calls.as_bytes())), ";        \r\n      \r\n \r\n;          \r\nint x;\r\n");
+        assert_eq!(String::from_utf8_lossy(&C.prepare(calls.as_bytes())), "REGISTER(\r\n     )\r\n;\r\nREGISTER();\r\nint x;\r\n");
         assert_eq!(prepared("REGISTER(aa)\nREGISTER(bb)\nint x;\n"), "REGISTER(aa)\nREGISTER( );\nint x;\n");
     }
 
@@ -3259,6 +3310,84 @@ mod tests {
                     let found: Vec<_> = symbols_in(file, &src).into_iter().filter(|s| !s.starts_with("macro ")).collect();
                     assert_eq!(found, ["struct mat_eager", "function use"], "{file}: {src}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn what_starts_after_one_call_without_a_semicolon_is_found() {
+        let items = [
+            ("typedef STACK_OF(NAME) NAMES;", "type_alias NAMES"),
+            ("typedef struct st NAMES;", "type_alias NAMES"),
+            ("static int f(int x) { return x; }", "function f"),
+            ("static NAME *f(STACK_OF(NAME) *x);", "function f"),
+            ("extern NAME *f(void);", "function f"),
+            ("struct st { int a; };", "struct st"),
+            ("struct st *f(NAME *x);", "function f"),
+            ("enum en { ONE, TWO };", "enum en"),
+        ];
+        let cpp_items = [
+            ("class API W { };", "class W"),
+            ("enum class en { ONE };", "enum en"),
+            ("namespace m { }", "module m"),
+            ("template <class T> T f(T x) { return x; }", "function f"),
+            ("using NAMES = STACK_OF(NAME) *;", "type_alias NAMES"),
+        ];
+        let calls =
+            ["DEFINE_STACK_OF(NAME)", "DEFINE_STACK_OF(NAME)\n", "DEFINE_STACK_OF(NAME) // One.", "DEFINE(\n  NAME,\n  int)", "define_stack(NAME)"];
+        for file in ["a.c", "a.h", "a.cpp"] {
+            for (item, symbol) in items.iter().chain(cpp_items.iter().filter(|_| file != "a.c")) {
+                for call in calls {
+                    for before in ["", "int first(void);\n", "#include \"a.h\"\n\n"] {
+                        let src = format!("{before}{call}\n{item}\nint after(void);\n");
+                        let mut found = symbols_in(file, &src);
+                        found.retain(|s| s != "function first" && !s.starts_with("constant "));
+                        assert_eq!(found, [*symbol, "function after"], "{file}: {src}");
+                    }
+                }
+            }
+        }
+        assert_eq!(symbols("namespace n {\nDEFINE(NAME)\ntypedef STACK_OF(NAME) NAMES;\n}\n"), ["module n", "type_alias n::NAMES"]);
+        // Not where the call may be the type, or a member.
+        for src in ["ATTR(x)\nint f(void);\n", "ATTR(x)\nNAME f(void);\n", "struct S {\n  FIELD(a)\n  static int x;\n};\n"] {
+            assert_eq!(prepared(src), src);
+        }
+        assert_eq!(prepared("DEFINE(NAME)\ntypedef int NAMES;\n"), "DEFINE(   );\ntypedef int NAMES;\n");
+    }
+
+    #[test]
+    fn a_macro_call_that_is_the_type_is_read_past_whatever_the_names_length() {
+        let types = ["X", "NAME", "GENERAL_NAME", "Name", "name_t", "int", "struct st", "const NAME *"];
+        for file in ["a.c", "a.h", "a.cpp"] {
+            for before in ["", "DEFINE_STACK_OF(NAME)\n", "int first;\n"] {
+                for ty in types {
+                    for name in ["Ns", "NAMES", "GENERAL_NAMES", "A_MUCH_LONGER_NAME_THAN_THAT", "names_t"] {
+                        for (head, tail, kind) in [("typedef", ";", "type_alias"), ("static", " = 0;", "variable"), ("extern", ";", "variable")] {
+                            let src = format!("{before}{head} STACK_OF({ty}) {name}{tail}\nint after(void);\n");
+                            let mut found = symbols_in(file, &src);
+                            found.retain(|s| s != "variable first");
+                            assert_eq!(found, [format!("{kind} {name}"), "function after".into()], "{file}: {src}");
+                        }
+                    }
+                }
+            }
+        }
+        let src = "DEFINE_STACK_OF(GENERAL_NAME)\ntypedef STACK_OF(GENERAL_NAME) GENERAL_NAMES;\n";
+        assert_eq!(refs(src, EdgeKind::References), ["GENERAL_NAME"]);
+        assert_eq!(prepared("typedef MAP_OF(V<A, B>, C) M;\n"), "typedef        V<A, B>     M;\n");
+        // The call may say something about the type after it, or be no type.
+        for src in ["typedef ALIGNED(X) foo_t BAR;\n", "typedef ALIGNED(16) int foo_t;\n", "static DEFINE_LOCK(name);\n", "x = CAST(T) y;\n"] {
+            assert_eq!(prepared(src), src);
+        }
+    }
+
+    #[test]
+    fn a_define_with_a_comment_in_it_is_found_above_a_call() {
+        let define = "#define NODE(p)\t\\\nstatic const int p[] = {\t\\\n  ONE(\"a\", 1),\t\\\n  TWO(\"b\", 2)\t\\\n  /* No more. */\t\\\n};\n";
+        for file in ["a.c", "a.h", "a.cpp"] {
+            for calls in ["NODE(all_of_them)\n", "NODE(all_of_them)\nNODE(others)\n", "NODE(all_of_them);\n"] {
+                let src = format!("{define}\n{calls}\nstatic const int last[] = {{\n  {{ONE(\"c\", 1), 2}}\n}};\n");
+                assert_eq!(symbols_in(file, &src), ["macro NODE", "constant last"], "{file}: {src}");
             }
         }
     }
