@@ -30,6 +30,9 @@
 //! named or opened ([`Usings`]). An inner one hides an outer one. A `TEST_F` is inside its
 //! fixture, whose name is looked up like any other.
 //!
+//! A friend function defined in a class is named after the namespace, but its body looks names
+//! up as the class's own functions do ([`friend_class`](crate::model::friend_class)).
+//!
 //! A common name is indexed once for all files ([`Pool`]), so that resolving stays linear.
 //!
 //! Before all this, an out-of-line definition takes the qualified name of what it defines
@@ -84,9 +87,9 @@ pub struct View<'r, 'a> {
     cache: RefCell<HashMap<Lookup, Vec<(&'a Key<'a>, f32)>>>,
 }
 
-/// A reference's kind, qualifier and name, the scope it is in, whether that is in a class, and
-/// the block `using`s that hold where it is.
-type Lookup = (&'static str, Option<String>, String, String, bool, Vec<usize>);
+/// A reference's kind, qualifier and name, the scope it is in, the class around that if it is a
+/// friend's, whether it is in a class, and the block `using`s that hold where it is.
+type Lookup = (&'static str, Option<String>, String, String, Option<String>, bool, Vec<usize>);
 
 /// Where a reference is written, as far as a lookup cares.
 struct Site<'s> {
@@ -190,7 +193,8 @@ impl<'r, 'a> View<'r, 'a> {
     pub fn targets(&self, r: &RawRef) -> Vec<(&'a Key<'a>, f32)> {
         // A call on a value means the same wherever it is made from.
         let on_value = r.qualifier.as_deref() == Some(".");
-        let from = if on_value { "" } else { self.scope(r) };
+        let from = if on_value { "" } else { self.scope(&r.file, &r.from) };
+        let class = self.resolver.friends.get(r.from.as_str()).filter(|_| !on_value).map(|class| self.scope(&r.file, class));
         let caller = if on_value { None } else { self.resolver.kinds.get(r.from.as_str()) };
         // By its kind, or by a class around it: not by its own name, which a struct may share.
         let member = matches!(caller, Some(NodeKind::Method | NodeKind::Struct | NodeKind::Class | NodeKind::Union));
@@ -206,22 +210,27 @@ impl<'r, 'a> View<'r, 'a> {
             here && !on_value
         };
         let blocks: Vec<usize> = (0..self.usings.blocks.len()).filter(holds).collect();
-        let lookup = (r.kind.as_str(), r.qualifier.clone(), r.name.clone(), from.to_string(), member, blocks);
+        let lookup = (r.kind.as_str(), r.qualifier.clone(), r.name.clone(), from.to_string(), class.map(String::from), member, blocks);
         if let Some(found) = self.cache.borrow().get(&lookup) {
             return found.clone();
         }
-        let found = self.look_up(r, from, member, &lookup.5);
+        let found = self.look_up(r, from, class, member, &lookup.6);
         self.cache.borrow_mut().insert(lookup, found.clone());
         found
     }
 
-    fn look_up(&self, r: &RawRef, from: &str, member: bool, blocks: &[usize]) -> Vec<(&'a Key<'a>, f32)> {
+    fn look_up(&self, r: &RawRef, from: &str, class: Option<&str>, member: bool, blocks: &[usize]) -> Vec<(&'a Key<'a>, f32)> {
         let shared = self.pool(r);
         let pool = shared.get().expect("built by `pool`");
         if pool.all.nodes.is_empty() {
             return Vec::new();
         }
-        let mut scopes: Vec<String> = scopes(from).into_iter().map(String::from).collect();
+        // A friend defined in a class has that around it, and what is around that.
+        let around = match class {
+            Some(class) => [from].into_iter().chain(scopes(class)).collect(),
+            None => scopes(from),
+        };
+        let mut scopes: Vec<String> = around.into_iter().map(String::from).collect();
         let mut opened = self.usings.opened_by(&scopes);
         if let Some(fixture) = fixture(from) {
             // Between the test and the namespace it is in.
@@ -229,7 +238,7 @@ impl<'r, 'a> View<'r, 'a> {
             let fixtures = self.fixtures(fixture, &scopes[outside..], &opened);
             scopes.splice(outside..outside, fixtures);
         }
-        let in_class = member || scopes.iter().skip(1).any(|scope| !scope.is_empty() && self.is_class(scope));
+        let in_class = member || class.is_some() || scopes.iter().skip(1).any(|scope| !scope.is_empty() && self.is_class(scope));
         let blocks: Vec<&Using> = blocks.iter().map(|&i| &self.usings.blocks[i]).collect();
         for using in blocks.iter().filter(|u| u.is_glob()) {
             let starts = self.usings.starts(&scopes[0], &unalias(&blocks, using.module), &opened, &self.visible);
@@ -251,13 +260,13 @@ impl<'r, 'a> View<'r, 'a> {
         self.pick(pool, set, found, types)
     }
 
-    /// The qualified name of what `r` is in: for an out-of-line definition, the name it was
-    /// paired to.
-    fn scope<'s>(&'s self, r: &'s RawRef) -> &'s str {
-        if let Some(paired) = self.resolver.paired.get(&r.from) {
+    /// The qualified name of the node `id` of `file`: for an out-of-line definition, the name it
+    /// was paired to.
+    fn scope<'s>(&'s self, file: &str, id: &'s str) -> &'s str {
+        if let Some(paired) = self.resolver.paired.get(id) {
             return paired;
         }
-        let inside = r.from.strip_prefix(r.file.as_str()).and_then(|s| s.strip_prefix("::")).unwrap_or_default();
+        let inside = id.strip_prefix(file).and_then(|s| s.strip_prefix("::")).unwrap_or_default();
         match inside.rsplit_once('#') {
             Some((name, n)) if n.parse::<usize>().is_ok() => name,
             _ => inside,

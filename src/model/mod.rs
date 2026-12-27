@@ -350,7 +350,7 @@ impl Marks {
 
     /// The marks a raw reference stores (of the node its `from` names), if it stores any.
     pub fn from_raw_ref(r: &RawRef) -> Option<Marks> {
-        if r.kind != EdgeKind::Marks {
+        if r.kind != EdgeKind::Marks || friend_class(r).is_some() {
             return None;
         }
         let has = |word: &str| r.qualifier.as_deref().unwrap_or_default().split(' ').any(|w| w == word);
@@ -358,6 +358,26 @@ impl Marks {
         let written = words.find_map(|w| w.strip_prefix("written=")?.parse().ok()).unwrap_or(0);
         Some(Marks { declaration: has("declaration"), internal: has("internal"), constructor: has("constructor"), written })
     }
+}
+
+const FRIEND: &str = "friend=";
+
+/// The raw reference that stores that `node`, a friend function, is defined inside the class of
+/// id `class`: it is named after the namespace, but its body sees the class's members first.
+pub fn friend_raw_ref(node: &Node, class: &str) -> RawRef {
+    RawRef {
+        kind: EdgeKind::Marks,
+        from: node.id.clone(),
+        name: node.name.clone(),
+        qualifier: Some(format!("{FRIEND}{class}")),
+        file: node.file.clone(),
+        line: node.span.start_line,
+    }
+}
+
+/// The id of the class that the function `r` is from is a friend defined in, if `r` says that.
+pub fn friend_class(r: &RawRef) -> Option<&str> {
+    r.qualifier.as_deref().filter(|_| r.kind == EdgeKind::Marks)?.strip_prefix(FRIEND)
 }
 
 /// The fields of a node the resolver needs, for the whole index at once.

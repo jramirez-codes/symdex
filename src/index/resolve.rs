@@ -49,7 +49,7 @@ use std::sync::{PoisonError, RwLock};
 use rayon::prelude::*;
 
 use crate::lang::{FileSet, Language, Languages, go};
-use crate::model::{Edge, EdgeKind, Import, Marks, Node, NodeKey, NodeKind, RawRef};
+use crate::model::{Edge, EdgeKind, Import, Marks, Node, NodeKey, NodeKind, RawRef, friend_class};
 pub use c::{namespaces_changed, visibility_changed};
 
 /// Bump when resolution changes (which edges a reference makes, or their confidence): the
@@ -97,6 +97,11 @@ struct Key<'a> {
 /// The marks among `refs`, by the id of the node they are of.
 fn marks_of(refs: &[RawRef]) -> HashMap<&str, Marks> {
     refs.iter().filter_map(|r| Some((r.from.as_str(), Marks::from_raw_ref(r)?))).collect()
+}
+
+/// The class each friend function among `refs` is defined in, by the function's id.
+fn friends_of(refs: &[RawRef]) -> HashMap<&str, &str> {
+    refs.iter().filter_map(|r| Some((r.from.as_str(), friend_class(r)?))).collect()
 }
 
 /// Resolve `refs` (with the imports among them) against every node in the index. `langs` says
@@ -254,8 +259,11 @@ pub fn resolve_changed(nodes: &[Node], refs: &[RawRef], old: Vec<Edge>, changes:
         qual_name.split("::").any(|s| changed(s.split('#').next().unwrap_or(s)) || s.contains('(') && s.split(['(', ',', ')']).any(changed))
     };
     let renamed_too: HashSet<&str> = keys.iter().filter(|k| c::is_c_file(k.file) && scoped(k.qual_name)).map(|k| k.name).collect();
-    let in_scope =
-        |r: &RawRef| c::is_c_file(&r.file) && (renamed_too.contains(r.name.as_str()) || r.from.strip_prefix(r.file.as_str()).is_some_and(scoped));
+    let friends = friends_of(refs);
+    let in_scope = |r: &RawRef| {
+        let scopes = || [Some(r.from.as_str()), friends.get(r.from.as_str()).copied()].into_iter().flatten();
+        c::is_c_file(&r.file) && (renamed_too.contains(r.name.as_str()) || scopes().any(|id| id.strip_prefix(r.file.as_str()).is_some_and(scoped)))
+    };
     let mut dirty: HashSet<&str> = references()
         .filter(|r| changes.files.contains(&r.file) || changes.names.contains(&r.name) || import_hit.contains(r.file.as_str()) || in_scope(r))
         .map(|r| r.from.as_str())
@@ -366,6 +374,8 @@ struct Resolver<'a> {
     paired: &'a HashMap<String, String>,
     /// The kind of every C and C++ node, by id.
     kinds: HashMap<&'a str, NodeKind>,
+    /// The class each friend function is defined in, by its id: the class's id.
+    friends: HashMap<&'a str, &'a str>,
     /// What each C and C++ type alias names, by the alias's id.
     aliased: HashMap<&'a str, Vec<&'a RawRef>>,
     /// The candidates of each name C and C++ refer to, by reference kind and name.
@@ -431,6 +441,7 @@ impl<'a> Resolver<'a> {
             paired,
             kinds,
             aliased,
+            friends: friends_of(refs),
             pools: RwLock::default(),
             namespaces: c::namespaces(nodes),
             work: AtomicUsize::new(0),

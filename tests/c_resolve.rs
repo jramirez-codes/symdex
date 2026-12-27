@@ -630,3 +630,77 @@ fn a_macro_of_a_source_file_holds_only_around_it() {
     let repo = Repo::new(&[("m.h", define), ("u.c", call)]);
     assert_eq!(repo.calls("u.c::go"), ["m.h::put"]);
 }
+
+#[test]
+fn a_friend_defined_in_a_class_sees_its_members() {
+    let other = "static int side(int);\nstruct Other { static int side(int); };\nnamespace n { int side(int); }\n";
+    // The friend's class, what is written, the friend, what it calls and what else it names.
+    let friend = "friend bool operator==(C a, C b) { return side(1); }";
+    let cases = [
+        (format!("class C {{ public: static int side(int); {friend} }};"), "operator==", "C::side"),
+        (format!("class C {{ public:\n  {friend}\n  static int side(int); }};"), "operator==", "C::side"),
+        (format!("namespace n {{ class C {{ public: static int side(int); {friend} }}; }}"), "n::operator==", "n::C::side"),
+        (format!("template <class T> class C {{ public: static int side(int); {friend} }};"), "operator==", "C::side"),
+        ("struct C { static int side(int); template <class T> friend void go(T t) { side(1); } };".into(), "go", "C::side"),
+        ("struct C { static int side(int); friend void go(C c) { C::side(1); } };".into(), "go", "C::side"),
+        ("struct C { static int side(int); struct D { friend void go(D d) { side(1); } }; };".into(), "go", "C::side"),
+        ("namespace n { struct C { struct D { static int side(int); friend void go(D d) { side(1); } }; }; }".into(), "n::go", "n::C::D::side"),
+        // Its name is a method's too.
+        ("struct C { static int side(int); void go(); friend void go(C c) { side(1); } };".into(), "go", "C::side"),
+        // Outwards from the class.
+        ("namespace n { struct C { friend void go(C c) { side(1); } }; }".into(), "n::go", "n::side"),
+    ];
+    for (class, from, to) in &cases {
+        for file in ["a.h", "a.cpp"] {
+            let repo = Repo::new(&[("o.h", other), (file, &format!("#include \"o.h\"\n{class}\n"))]);
+            let found: Vec<_> = repo.store.edges_from(&format!("{file}::{from}"), Some(EdgeKind::Calls), 100).unwrap();
+            let expected = if *to == "n::side" { "o.h::n::side".to_string() } else { format!("{file}::{to}") };
+            assert_eq!(found.iter().map(|e| e.to.as_str()).collect::<Vec<_>>(), [expected], "{class}");
+            assert!(found[0].confidence > 0.8, "{class}");
+        }
+    }
+    // Two classes with the same friend.
+    let twice = "struct A { static int side(int); friend bool operator==(A a, A b) { return side(1); } };\n\
+                 struct B { static int side(int); friend bool operator==(B a, B b) { return side(1); } };\n";
+    let repo = Repo::new(&[("a.h", twice)]);
+    assert_eq!(
+        (repo.calls("a.h::operator=="), repo.calls("a.h::operator==#2")),
+        (vec!["a.h::A::side".to_string()], vec!["a.h::B::side".to_string()])
+    );
+    // A type of the class, and a base's static member.
+    let more = "struct T {};\nstruct Base { static int side(int); };\nstruct C : Base { struct T {}; friend void go(C c) { T t; side(1); } };\n";
+    let repo = Repo::new(&[("a.cpp", more)]);
+    assert_eq!(repo.calls("a.cpp::go"), ["a.cpp::Base::side"]);
+    let uses: Vec<String> = repo.store.edges_from("a.cpp::go", Some(EdgeKind::References), 100).unwrap().into_iter().map(|e| e.to).collect();
+    assert!(uses.contains(&"a.cpp::C::T".to_string()) && !uses.contains(&"a.cpp::T".to_string()), "{uses:?}");
+    // One only declared there is no more in the class than any function.
+    let outside = "struct C { static int side(int); friend void go(C c); };\nvoid go(C c) { side(1); }\n";
+    assert_eq!(Repo::new(&[("a.cpp", outside)]).calls("a.cpp::go"), [""; 0]);
+}
+
+#[test]
+fn a_friend_follows_edits_to_its_class_and_around_it() {
+    let class = "#include \"o.h\"\nstruct C : Base { static int side(int); friend void go(C c) { side(1); } };\n";
+    let base = "struct Base { static int side(int); };\n";
+    let mut repo = Repo::new(&[("o.h", base), ("a.h", class), ("z.h", "int z;\n")]);
+    assert_eq!(repo.calls("a.h::go"), ["a.h::C::side"]);
+    repo.edit("a.h", &class.replace("static int side(int); ", ""));
+    assert_eq!(repo.calls("a.h::go"), ["o.h::Base::side"]);
+    repo.edit("o.h", "struct Base { static int other(int); };\n");
+    assert!(repo.calls("a.h::go").is_empty());
+    repo.edit("o.h", base);
+    repo.edit("a.h", &class.replace("friend void", "static void"));
+    assert!(repo.calls("a.h::go").is_empty());
+    repo.edit("a.h", class);
+    assert_eq!(repo.calls("a.h::go"), ["a.h::C::side"]);
+
+    // A class whose own name another file completes.
+    let header = "namespace n { class Foo { public: static int side(int); class Inner; }; }\nint side(int);\n";
+    let source = "#include \"h.h\"\nusing namespace n;\nclass Foo::Inner { friend void go(int) { side(1); } };\n";
+    let mut repo = Repo::new(&[("h.h", header), ("s.cpp", source)]);
+    assert_eq!(repo.calls("s.cpp::go"), ["h.h::n::Foo::side"]);
+    repo.edit("h.h", &header.replace("class Foo", "class Fob"));
+    assert_eq!(repo.calls("s.cpp::go"), ["h.h::side"]);
+    repo.edit("h.h", header);
+    assert_eq!(repo.calls("s.cpp::go"), ["h.h::n::Foo::side"]);
+}
