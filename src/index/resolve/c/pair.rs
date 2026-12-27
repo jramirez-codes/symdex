@@ -204,7 +204,7 @@ pub fn settle_kinds(nodes: &mut [Node], refs: &[RawRef]) {
         .iter()
         .filter(|r| is_c_file(&r.file))
         .filter_map(|r| Some((r.file.as_str(), Import::from_raw_ref(r)?)))
-        .filter(|(_, i)| i.symbol.is_none() && !i.module.starts_with(['"', '<']))
+        .filter(|(_, i)| i.symbol.is_none() && !i.module.starts_with(['"', '<']) && !i.module.starts_with("typename "))
         .map(|(file, i)| (file, if i.is_glob() { i.module } else { i.local }))
         .collect();
 

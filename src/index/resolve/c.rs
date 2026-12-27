@@ -97,7 +97,11 @@ pub struct View<'r, 'a> {
     cache: RefCell<HashMap<Lookup, Vec<(&'a Key<'a>, f32)>>>,
     /// What [`View::members`] found, by the pool and whether types are meant, then the class's id.
     members: RefCell<HashMap<(String, bool), MembersOf<'a>>>,
+    /// The classes that an alias, by its id, is of.
+    classes: RefCell<HashMap<&'a str, Classes<'a>>>,
 }
+
+type Classes<'a> = Rc<[&'a Key<'a>]>;
 
 /// The qualified names of the members of a class that have some name.
 type Members<'a> = Rc<[&'a str]>;
@@ -153,6 +157,26 @@ fn unalias(blocks: &[&Using], path: &str) -> String {
         let Some(module) = alias.filter(|m| !followed.contains(m)) else { return path };
         followed.push(module);
         path = append(module, rest);
+    }
+}
+
+/// As many aliases in blocks as are followed from one to the next.
+const MAX_LOCAL_ALIASES: usize = 16;
+
+/// `path` without the aliases of types among `blocks` that it starts with; none if one is of a type
+/// that is not known, or they are too many.
+fn untyped(blocks: &[&Using], path: &str) -> Option<String> {
+    let mut path = path.to_string();
+    let mut followed = Vec::new();
+    loop {
+        let (first, rest) = split_first(&path);
+        let using = innermost(blocks, |u| !u.is_glob() && u.local == first).pop();
+        let Some(of) = using.and_then(Using::of_type).filter(|of| !followed.contains(of)) else { return Some(path) };
+        if of.is_empty() || followed.len() == MAX_LOCAL_ALIASES {
+            return None;
+        }
+        followed.push(of);
+        path = append(of, rest);
     }
 }
 
@@ -213,6 +237,7 @@ impl<'r, 'a> View<'r, 'a> {
             usings,
             cache: RefCell::default(),
             members: RefCell::default(),
+            classes: RefCell::default(),
         }
     }
 
@@ -234,7 +259,8 @@ impl<'r, 'a> View<'r, 'a> {
                 id.replace(['@', '#'], "").strip_suffix(name).is_some_and(|scope| scope.ends_with("::"))
             };
             let here = matches!(u.place, Place::Block(end, f) if (u.line..=end).contains(&r.line) && (f.is_empty() || in_function(f)));
-            here && !on_value
+            // An alias of a type is only looked for at the start of a path.
+            here && !on_value && (u.of_type().is_none() || r.qualifier.is_some())
         };
         let blocks: Vec<usize> = (0..self.usings.blocks.len()).filter(holds).collect();
         let lookup = (r.kind.as_str(), r.qualifier.clone(), r.name.clone(), from.to_string(), class.map(String::from), member, blocks);
@@ -283,7 +309,7 @@ impl<'r, 'a> View<'r, 'a> {
             None => self.bare(pool, &r.name, &site, types),
             Some("this") => (self.member(pool, &r.name, &site, types), Found::Name),
             Some(".") => (Set::Every(&pool.all, Which::Methods), Found::Name),
-            Some(path) => self.path(pool, path, &r.name, &site, types),
+            Some(path) => self.path(pool, path, &r.name, &site, types, r.kind == EdgeKind::Calls),
         };
         self.pick(pool, set, found, types)
     }
@@ -470,24 +496,49 @@ impl<'r, 'a> View<'r, 'a> {
         let mut queue = types;
         let mut seen = HashSet::new();
         let mut classes = Vec::new();
+        // The aliases gone through while each led to one other: all are of the same classes.
+        let mut line = Vec::new();
+        let mut in_line = true;
         while let Some(node) = queue.pop() {
+            in_line &= queue.is_empty();
             if !seen.insert(node.id) {
                 continue;
             }
             if node.kind != NodeKind::TypeAlias {
                 classes.push(node);
-            } else if let Some(r) = self.resolver.aliased.get(node.id).and_then(|refs| refs.first()) {
+                continue;
+            }
+            if in_line {
+                line.push(node.id);
+            }
+            if let Some(known) = self.classes.borrow().get(node.id) {
+                classes.extend(known.iter().filter(|class| seen.insert(class.id)));
+                continue;
+            }
+            self.resolver.count(1);
+            if let Some(r) = self.resolver.aliased.get(node.id).and_then(|refs| refs.first()) {
                 // The others are its template arguments.
                 queue.extend(self.type_of(r, node));
             }
         }
+        let known: Classes = classes.as_slice().into();
+        self.classes.borrow_mut().extend(line.into_iter().map(|id| (id, known.clone())));
         classes
     }
 
     /// The types that `r`, a reference in the declaration of the type `node`, means.
     fn type_of(&self, r: &RawRef, node: &Key) -> Vec<&'a Key<'a>> {
         let outer = before(node.qual_name, node.name).unwrap_or_default();
-        self.type_in(&join(r.qualifier.as_deref().unwrap_or_default(), &r.name), outer)
+        let path = join(r.qualifier.as_deref().unwrap_or_default(), &r.name);
+        let found = self.type_in(&path, outer);
+        // `using K = b::K;` is of the `K` the file sees, where a macro opened `b`.
+        let sees = |n: &&Key| self.visible.contains(n.file);
+        if node.kind == NodeKind::TypeAlias && node.name == r.name && !found.iter().any(sees) && !in_std(&path) {
+            let named = |end| Types(self.resolver).named(end).into_iter().filter(|n| n.id != node.id && sees(n)).collect::<Vec<_>>();
+            let mut ends = path.match_indices("::").map(|(at, _)| named(&path[at + 2..]));
+            return ends.find(|types| !types.is_empty()).unwrap_or(found);
+        }
+        found
     }
 
     /// What `name` is in the class that `module`, written in the class `scope`, names: what the
@@ -671,8 +722,34 @@ impl<'r, 'a> View<'r, 'a> {
         self.all_of(groups.filter(|g| self.any_usable(g, types)).collect(), types)
     }
 
-    /// Step 2 for a path `path::name`.
-    fn path<'p>(&self, pool: &'p Pool<'a>, path: &str, name: &str, site: &Site, types: bool) -> (Set<'p, 'a>, Found) {
+    /// What `name` is in the class that `path` is an alias of, in the innermost of `scopes` that has
+    /// it or else in what is `opened`: maybe nothing. None if it is no alias, nor `followed` one.
+    fn aliased<'p>(
+        &self,
+        pool: &'p Pool<'a>,
+        (path, followed): (&str, bool),
+        name: &str,
+        scopes: &[&str],
+        opened: &Opened,
+        types: bool,
+    ) -> Option<Set<'p, 'a>> {
+        let mut named = self.types(path, scopes, opened).0;
+        named.retain(|n| self.visible.contains(n.file));
+        let is_alias = named.iter().any(|n| n.kind == NodeKind::TypeAlias);
+        if !is_alias && !followed {
+            return None;
+        }
+        // `typedef struct K K;` is a class too.
+        let only_alias = is_alias && named.iter().all(|n| n.kind == NodeKind::TypeAlias);
+        let found: BTreeSet<&str> = self.classes(named).into_iter().flat_map(|class| self.members(pool, class, name, types).to_vec()).collect();
+        let groups: Vec<_> = found.into_iter().filter_map(|name| self.named(pool, name, types)).collect();
+        (only_alias || !groups.is_empty()).then(|| self.all_of(groups, types))
+    }
+
+    /// Step 2 for a path `path::name`, of a call if `calls`.
+    fn path<'p>(&self, pool: &'p Pool<'a>, path: &str, name: &str, site: &Site, types: bool, calls: bool) -> (Set<'p, 'a>, Found) {
+        let Some(followed) = &untyped(&site.blocks, path) else { return (Set::These(Vec::new()), Found::Path) };
+        let (path, followed) = (followed, followed != path);
         let look = |starts: Vec<Start>| {
             let found = self.find(pool, starts, site, types).found;
             (!found.is_empty()).then(|| (self.all_of(found, types), Found::Path))
@@ -680,11 +757,18 @@ impl<'r, 'a> View<'r, 'a> {
         let scope = &site.scopes[0];
         let (base, real) = self.usings.unalias(scope, &site.unalias(path));
         let target = join(&real, name);
+        if calls {
+            // What a namespace alias names is looked up from where that is.
+            let around = if real == *path { site.scopes.iter().map(String::as_str).collect() } else { scopes(&base) };
+            if let Some(found) = self.aliased(pool, (&real, followed), name, &around, &site.opened, types) {
+                return (found, Found::Path);
+            }
+        }
         if path.starts_with("::") {
             return look(vec![Start::In(String::new(), target)]).unwrap_or((Set::These(Vec::new()), Found::Path));
         }
         // What an alias names is looked up from where the alias is.
-        if real != path
+        if real != *path
             && let Some(found) = look(self.starts(&base, &real, name, site))
         {
             return found;
@@ -706,7 +790,7 @@ impl<'r, 'a> View<'r, 'a> {
             return (self.all_of(hits.found, types), Found::Path);
         }
         // Else what a using-declaration in the scope named says it is.
-        let used = real != path || !hits.declared.is_empty();
+        let used = real != *path || !hits.declared.is_empty();
         let paths = if hits.declared.is_empty() { vec![target] } else { hits.declared };
         let ending = self.ending(pool, &paths, types);
         if ending.is_empty() && used {
@@ -1028,8 +1112,9 @@ pub fn visibility_changed(before: &[RawRef], upserts: &[FileIndex], files: &Hash
 
 /// The names that a using-declaration in some class gives to what one of `names`, a type, has or
 /// inherits: which that is, or whether it is one, may depend on the types of those names, whatever
-/// file the using-declaration is in and whichever files see it.
-pub fn declared_through<'r>(keys: &[Key<'r>], refs: &'r [RawRef], names: &HashSet<&str>) -> HashSet<&'r str> {
+/// file the using-declaration is in and whichever files see it. And the names of all types that
+/// depend on those: a call by a path with one of them (`Alias::f()`) does too.
+pub fn declared_through<'r>(keys: &[Key<'r>], refs: &'r [RawRef], names: &HashSet<&'r str>) -> (HashSet<&'r str>, HashSet<&'r str>) {
     let in_class = |r: &'r RawRef| -> Option<(&'r str, &'r str)> {
         let module = r.qualifier.as_deref().filter(|q| r.kind == EdgeKind::Imports && !q.starts_with(['"', '<']) && is_c_file(&r.file))?;
         // A using-declaration's has the name after it, as an import of a symbol does.
@@ -1038,15 +1123,18 @@ pub fn declared_through<'r>(keys: &[Key<'r>], refs: &'r [RawRef], names: &HashSe
         matches!(place, Place::Scope(scope) if !scope.is_empty()).then(|| (last_segment(module), r.name.as_str()))
     };
     let usings: Vec<(&str, &str)> = refs.iter().filter_map(in_class).collect();
-    if usings.is_empty() {
-        return HashSet::new();
-    }
     // The types that each type decides something about: its aliases, and what is derived from it.
     let types: HashMap<&str, &str> = keys.iter().filter(|k| k.kind.is_type() && is_c_file(k.file)).map(|k| (k.id, k.name)).collect();
     let mut leads: HashMap<&str, Vec<&str>> = HashMap::new();
     for r in refs.iter().filter(|r| matches!(r.kind, EdgeKind::References | EdgeKind::Implements)) {
         if let Some(&to) = types.get(r.from.as_str()) {
             leads.entry(&r.name).or_default().push(to);
+        }
+    }
+    // The aliases in blocks are no nodes.
+    for r in refs.iter().filter(|r| r.kind == EdgeKind::Imports && is_c_file(&r.file)) {
+        if let Some(path) = r.qualifier.as_deref().and_then(|q| q.strip_prefix("typename ")) {
+            leads.entry(last_segment(pair::placed(path).0)).or_default().push(&r.name);
         }
     }
     let mut reached: HashSet<&str> = names.clone();
@@ -1058,7 +1146,8 @@ pub fn declared_through<'r>(keys: &[Key<'r>], refs: &'r [RawRef], names: &HashSe
             }
         }
     }
-    usings.into_iter().filter(|(module, _)| reached.contains(module)).map(|(_, name)| name).collect()
+    let declared = usings.into_iter().filter(|(module, _)| reached.contains(module)).map(|(_, name)| name).collect();
+    (declared, reached)
 }
 
 /// Whether replacing the nodes of `files` (now `before`) with those of `upserts` changes which
@@ -1706,5 +1795,23 @@ mod tests {
             })
         });
         assert!(bases(50_000).found().contains(&("a.cpp::c0::f".to_string(), CONFIDENCE_SAME_FILE)));
+    }
+
+    /// `n` aliases, each of the one before and the first of a class, and a call through each.
+    fn aliases(n: usize) -> Repo {
+        let repo = repo().def("a.cpp", "K", Class).def("a.cpp", "K::t", Method);
+        (0..n).fold(repo, |repo, i| {
+            let (alias, of) = (format!("T{i}"), if i == 0 { "K".to_string() } else { format!("T{}", i - 1) });
+            let repo = repo.def("a.cpp", &alias, NodeKind::TypeAlias).refer(EdgeKind::References, "a.cpp", &alias, &of, None);
+            // The longest way first.
+            let caller = format!("g{:05}", n - i);
+            repo.def("a.cpp", &caller, Function).call("a.cpp", &caller, "t", Some(&alias))
+        })
+    }
+
+    #[test]
+    fn a_chain_of_aliases_is_gone_through_once() {
+        assert_linear(aliases);
+        assert_eq!(aliases(20).found().iter().filter(|(to, _)| to.ends_with("K::t")).count(), 20);
     }
 }

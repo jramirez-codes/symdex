@@ -132,7 +132,12 @@ impl<'r> Using<'r> {
     }
 
     pub fn is_alias(&self) -> bool {
-        !self.declaration && !self.is_glob()
+        !self.declaration && !self.is_glob() && self.of_type().is_none()
+    }
+
+    /// The path of the type that it is an alias of, in a block; `""` if that is not known.
+    pub fn of_type(&self) -> Option<&'r str> {
+        self.module.strip_prefix("typename ")
     }
 
     /// The line the block it is in ends on.

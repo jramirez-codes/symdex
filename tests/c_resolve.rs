@@ -1220,3 +1220,119 @@ fn a_reopened_namespace_that_is_another_one_or_may_be() {
         assert_eq!(repo.calls("main.cpp::go"), [to], "{home}{more}{source}");
     }
 }
+
+/// Classes with a `t` and a `k` of their own or a base's, and some to be mistaken for them.
+const ALIASED: &str = "namespace a {
+struct K { static void t(int); template <class V> static void k(); };
+struct E { static void t(int); template <class V> static void k(); };
+struct D : K { };
+template <class V> struct Q { static void t(int); template <class W> static void k(); };
+}
+namespace zz { struct K { static void t(int); template <class V> static void k(); }; struct T { static void t(int); template <class V> static void k(); }; }
+";
+
+#[test]
+fn a_static_call_through_an_alias_of_a_type() {
+    let body = "T::t(1); T::k<int>(); T::template k<int>();";
+    for (class, of) in [("a::K", "K"), ("::a::K", "K"), ("a::D", "K"), ("a::Q<int>", "Q"), ("struct a::K", "K")] {
+        let forms = [
+            format!("typedef {class} T;"),
+            format!("using S = {class}; typedef S T;"),
+            format!("using T = {class};"),
+            format!("typedef {class} S; using T = S;"),
+        ];
+        // All of them for one class, and for the others one that has another alias in it.
+        for alias in &forms[if class == "a::K" { 0..4 } else { 1..2 }] {
+            for (header, main) in [
+                (alias.clone(), format!("void go() {{ {body} }}")),
+                (String::new(), format!("{alias}\nvoid go() {{ {body} }}")),
+                (String::new(), format!("void go() {{ {alias} {body} }}")),
+                (String::new(), format!("void go() {{\n  {alias}\n  if (1) {{\n    {body}\n  }}\n}}")),
+                // The innermost of that name is meant.
+                ("using T = zz::K;".to_string(), format!("void go() {{\n  using T = zz::K;\n  {{\n    {alias}\n    {body}\n  }}\n}}")),
+                (
+                    format!("namespace n {{ {alias} }}"),
+                    format!("void go() {{ {} }}", body.replace("T::t", "n::T::t").replace("T::k", "n::T::k").replace("T::te", "n::T::te")),
+                ),
+                (format!("namespace n {{ {alias} }}"), format!("using namespace n;\nvoid go() {{ {body} }}")),
+                (format!("namespace n {{ {alias} }}"), format!("using n::T;\nvoid go() {{ {body} }}")),
+                (format!("struct N {{ {alias} static void go(); }};"), format!("void N::go() {{ {body} }}")),
+            ] {
+                let main = format!("#include \"home.h\"\n#include \"use.h\"\n{main}\n");
+                let header = format!("#include \"home.h\"\n{header}\n");
+                let mut repo = Repo::new(&[("home.h", ALIASED), ("use.h", &header), ("main.cpp", &main)]);
+                let from = if main.contains("N::go") { "main.cpp::N::go" } else { "main.cpp::go" };
+                let wanted = [format!("home.h::a::{of}::k"), format!("home.h::a::{of}::t")];
+                assert_eq!(repo.calls(from), wanted, "{header}{main}");
+                // `edit` compares with a fresh index each time.
+                for (file, text) in [("use.h", &header), ("main.cpp", &main)] {
+                    if text.contains(class) {
+                        repo.edit(file, &text.replace(class, "a::E"));
+                        assert_eq!(repo.calls(from), ["home.h::a::E::k", "home.h::a::E::t"], "{header}{main}");
+                        repo.edit(file, text);
+                    }
+                }
+                repo.edit("home.h", &ALIASED.replace("D : K", "D : E").replace("struct Q", "struct R"));
+                repo.edit("home.h", ALIASED);
+                assert_eq!(repo.calls(from), wanted, "{header}{main}");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_alias_of_what_is_not_here_or_not_known_leads_nowhere() {
+    let call = "T::t(1); T::k<int>(); T::template k<int>();";
+    for main in [
+        format!("using T = other::K;\nvoid go() {{ {call} }}"),
+        format!("typedef other::Q<a::K> T;\nvoid go() {{ {call} }}"),
+        format!("void go() {{ using T = other::K; {call} }}"),
+        format!("void go() {{ typedef other::Q<a::K> T; {call} }}"),
+        // What a local alias hides isn't meant, whatever it is itself.
+        format!("using T = a::K;\nvoid go() {{ using T = decltype(f()); {call} }}"),
+        format!("using T = a::K;\nvoid go() {{ using T = a::K *; {call} }}"),
+        format!("using T = a::K;\ntemplate <class V> void go() {{ using T = typename V::X; {call} }}"),
+        // A template's parameter may be anything.
+        format!("using T = a::K;\ntemplate <class T> void go() {{ {call} }}"),
+        format!("using U = a::K;\ntemplate <class U> void go() {{ using T = U; {call} }}"),
+        // One of another block, or of another function.
+        format!("void go() {{\n  {{\n    using T = a::K;\n  }}\n  {call}\n}}"),
+        format!("void of() {{\n  using T = a::K;\n}}\nvoid go() {{ {call} }}"),
+    ] {
+        let main = format!("#include \"home.h\"\n{main}\n");
+        let mut repo = Repo::new(&[("home.h", ALIASED), ("main.cpp", &main)]);
+        let calls = |repo: &Repo| repo.calls("main.cpp::go").into_iter().filter(|to| to.contains("::a::")).collect::<Vec<_>>();
+        assert!(calls(&repo).is_empty(), "{main}{:?}", calls(&repo));
+        repo.edit("home.h", "");
+        repo.edit("home.h", ALIASED);
+        assert!(calls(&repo).is_empty(), "{main}");
+    }
+    // A local alias is of no namespace: `T::f` is still a method.
+    let source = "struct T { void f(); };\nvoid T::f() { }\nvoid go() { using T = a::K; }\n";
+    let repo = Repo::new(&[("main.cpp", source)]);
+    let node = repo.store.nodes_named("T::f", None, 9).unwrap();
+    assert!(node.iter().all(|n| n.kind == symdex::model::NodeKind::Method), "{node:?}");
+}
+
+#[test]
+fn an_alias_called_like_a_class_that_a_macro_put_in_a_namespace() {
+    let home = "LIB_BEGIN\nstruct P { static void t(int); };\nLIB_END\n";
+    for (alias, path) in [("using P = ::lib::P;", "P"), ("typedef lib::P P;", "P"), ("using P = lib::P; using Q = P;", "Q")] {
+        let main = format!("#include \"home.h\"\nstruct N {{ {alias} void go() {{ {path}::t(1); }} }};\n");
+        let mut repo = Repo::new(&[("home.h", home), ("main.cpp", &main)]);
+        assert_eq!(repo.calls("main.cpp::N::go"), ["home.h::P::t"], "{main}");
+        repo.edit("home.h", "");
+        repo.edit("home.h", home);
+        assert_eq!(repo.calls("main.cpp::N::go"), ["home.h::P::t"], "{main}");
+        // An older one, not seen, that spells the namespace out isn't it.
+        repo.edit("old.h", "namespace lib { struct P { static void t(int); }; }\n");
+        assert_eq!(repo.calls("main.cpp::N::go"), ["home.h::P::t"], "{main}");
+    }
+    // By another name, it may as well be a class that isn't here.
+    let main = "#include \"home.h\"\nusing T = other::P;\nvoid go() { T::t(1); }\n";
+    assert!(Repo::new(&[("home.h", home), ("main.cpp", main)]).calls("main.cpp::go").is_empty());
+    // The type that a template's parameter has is still looked for by name.
+    let main = "struct Types { struct Head { }; };\ntemplate <class Types> void go() { typename Types::Head h; }\n";
+    let repo = Repo::new(&[("main.cpp", main)]);
+    assert_eq!(repo.store.edges_from("main.cpp::go", None, 9).unwrap().len(), 1);
+}

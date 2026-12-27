@@ -10,6 +10,7 @@
 //! | `using namespace a::b;` | `*` | `a::b` | |
 //! | `using a::b::f;` | `f` | `a::b` | `f` |
 //! | `namespace fs = a::b;` | `fs` | `a::b` | |
+//! | `using T = a::K<int>;` in a block, or the `typedef` | `T` | `typename a::K`; `typename ` if not a plain type | |
 //!
 //! The quotes and brackets are what tell a file from a namespace:
 //! [`module_files`](Language::module_files) gives files only for the first two.
@@ -118,7 +119,10 @@ impl Language for CFamily {
             Some(object) => Some(if object.kind() == "this" { "this" } else { "." }.to_string()),
             None => scopes_around(node, src, ancestry),
         };
-        if qualifier.is_none() && is_template_parameter(node, &text, src, ancestry) {
+        // Of a call `T::f()` too, a template's parameter may be anything.
+        let scope = qualifier.as_deref().filter(|_| node.kind() != "type_identifier").and_then(|q| q.split("::").next());
+        let is_parameter = |name| is_template_parameter(node, name, src, ancestry);
+        if object.is_none() && (qualifier.is_none() && is_parameter(&text) || scope.is_some_and(is_parameter)) {
             return None;
         }
         Some(Named { name: text, name_bytes: node.byte_range(), qualifier })
@@ -134,6 +138,7 @@ impl Language for CFamily {
 
     fn imports(&self, root: Node<'_>, src: &[u8]) -> Vec<Import> {
         let mut imports = Vec::new();
+        let ancestry = Ancestry::new(root, src);
         let mut stack: Vec<Around> = vec![(root, Rc::from(""), None, None)];
         while let Some((node, mut scope, mut block, mut function)) = stack.pop() {
             match node.kind() {
@@ -167,6 +172,10 @@ impl Language for CFamily {
                 }
                 "function_definition" => function = None,
                 "compound_statement" => block = Some(node.end_position().row as u32 + 1),
+                "alias_declaration" | "type_definition" => {
+                    let place = block.map(|end| format!("{}#{end}", function.as_deref().unwrap_or_default()));
+                    imports.extend(place.map(|place| local_aliases(node, src, &place, &ancestry)).unwrap_or_default());
+                }
                 _ => {}
             }
             stack.extend(named_children(node).into_iter().rev().map(|child| (child, scope.clone(), block, function.clone())));
@@ -746,6 +755,35 @@ fn doc(def: Node<'_>, src: &[u8]) -> Option<String> {
         let wraps = matches!(p.kind(), "template_declaration" | "declaration" | "field_declaration" | "type_definition") || is_braceless_linkage(p);
         wraps.then(|| doc(p, src))?
     })
+}
+
+/// The aliases of types that `node` declares in the block `place`, where they are no symbols. Each is
+/// the import of `typename ` and the type's path: none after it if that is not known, as of a pointer
+/// or a template's parameter.
+fn local_aliases<'t>(node: Node<'t>, src: &[u8], place: &str, ancestry: &Ancestry<'t>) -> Vec<Import> {
+    let Some(described) = node.child_by_field_name("type") else { return Vec::new() };
+    let target = described.child_by_field_name("type").filter(|_| described.kind() == "type_descriptor").unwrap_or(described);
+    // `typedef struct K T;`
+    let named = target.child_by_field_name("name").filter(|_| target.kind().ends_with("_specifier") && target.child_by_field_name("body").is_none());
+    let target = named.unwrap_or(target);
+    let is_path = matches!(target.kind(), "type_identifier" | "qualified_identifier" | "template_type");
+    let path = (is_path && described.child_by_field_name("declarator").is_none()).then(|| {
+        let Name { receiver, name, .. } = split_name(target, src);
+        let global = if node_text(target, src).starts_with("::") { "::" } else { "" };
+        format!("{global}{}", receiver.map_or(name.clone(), |scope| format!("{scope}::{name}")))
+    });
+    let path = path.filter(|p| !is_template_parameter(target, p.split("::").next().unwrap_or_default(), src, ancestry)).unwrap_or_default();
+    let field = if node.kind() == "alias_declaration" { "name" } else { "declarator" };
+    let mut cursor = node.walk();
+    let names = node.children_by_field_name(field, &mut cursor).filter_map(|mut name| {
+        let is_plain = name.kind() == "type_identifier";
+        while name.kind() != "type_identifier" {
+            name = name.child_by_field_name("declarator").or_else(|| name.named_child(0))?;
+        }
+        let module = format!("typename {}@{place}", if is_plain { &path } else { "" });
+        Some(Import { local: node_text(name, src), module, symbol: None, line: line(node) })
+    });
+    names.collect()
 }
 
 /// The import of all of `module` that `node` is.
@@ -5615,6 +5653,33 @@ mod tests {
         let index = index("a.h", src);
         for name in ["n", "most"] {
             assert!(index.refs.iter().any(|r| r.name == name), "{name}");
+        }
+    }
+
+    #[test]
+    fn an_alias_of_a_type_in_a_block_is_an_import() {
+        let imports = |src: &str| -> Vec<String> {
+            let index = extract("a.cpp", src.as_bytes(), &CPP).unwrap();
+            index.refs.iter().filter_map(Import::from_raw_ref).map(|i| format!("{} {}", i.local, i.module)).collect()
+        };
+        for (alias, stored) in [
+            ("using T = K;", &["T typename K"][..]),
+            ("using T = ::a::Q<int>;", &["T typename ::a::Q"]),
+            ("typedef a::Q<b::K> T;", &["T typename a::Q"]),
+            ("typedef struct K T;", &["T typename K"]),
+            ("typedef K T, *P;", &["T typename K", "P typename "]),
+            ("using T = const K;", &["T typename K"]),
+            ("using T = K *;", &["T typename "]),
+            ("using T = V;", &["T typename "]),
+            ("using T = typename V::X;", &["T typename "]),
+            ("using T = decltype(f());", &["T typename "]),
+            ("typedef struct { int a; } T;", &["T typename "]),
+            ("typedef void (*T)(int);", &["T typename "]),
+        ] {
+            let wanted: Vec<String> = stored.iter().map(|s| format!("{s}@#3")).collect();
+            assert_eq!(imports(&format!("template <class V> void go() {{\n  {alias}\n}}\n")), wanted, "{alias}");
+            // Elsewhere it is a symbol.
+            assert!(imports(&format!("template <class V> struct N {{\n  {alias}\n}};\n")).is_empty(), "{alias}");
         }
     }
 }

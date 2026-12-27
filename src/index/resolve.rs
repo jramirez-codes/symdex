@@ -218,7 +218,7 @@ pub struct Changes {
 /// - one of its old edges points at a node that is gone, or in a changed file;
 /// - in C and C++, a scope around it or around a node of the reference's name has a changed name, or
 ///   a using-declaration of the reference's name is in a class whose bases or aliases do
-///   ([`c::declared_through`]).
+///   or the path of a call has the name of such a class or alias ([`c::declared_through`]).
 ///
 /// Everything else resolution depends on is paths: which files there are decides what a module
 /// resolves to, and a change to that set sets `changes.full`. In C and C++ it depends on what
@@ -258,7 +258,7 @@ pub fn resolve_changed(nodes: &[Node], refs: &[RawRef], old: Vec<Edge>, changes:
             }
         }
     }
-    let declared = c::declared_through(&keys, refs, &names);
+    let (declared, types) = c::declared_through(&keys, refs, &names);
     // In C and C++ a changed name can also change what another node is paired to, or whether a
     // reference is inside a class, when it names one of the scopes around that node.
     // (`TEST_F(Fixture, Name)` is in the scope `Fixture`).
@@ -271,7 +271,8 @@ pub fn resolve_changed(nodes: &[Node], refs: &[RawRef], old: Vec<Edge>, changes:
     let in_scope = |r: &RawRef| {
         let scopes = || [Some(r.from.as_str()), friends.get(r.from.as_str()).copied()].into_iter().flatten();
         let by_name = |r: &RawRef| renamed_too.contains(r.name.as_str()) || declared.contains(r.name.as_str());
-        c::is_c_file(&r.file) && (by_name(r) || scopes().any(|id| id.strip_prefix(r.file.as_str()).is_some_and(scoped)))
+        let by_path = |r: &RawRef| r.kind == EdgeKind::Calls && r.qualifier.as_deref().is_some_and(|q| q.split("::").any(|s| types.contains(s)));
+        c::is_c_file(&r.file) && (by_name(r) || by_path(r) || scopes().any(|id| id.strip_prefix(r.file.as_str()).is_some_and(scoped)))
     };
     let mut dirty: HashSet<&str> = references()
         .filter(|r| changes.files.contains(&r.file) || changes.names.contains(&r.name) || import_hit.contains(r.file.as_str()) || in_scope(r))
