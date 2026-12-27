@@ -178,7 +178,8 @@ What it can't do:
   makes no edge to the `swap` in the namespace of `x`.
 - A method call on a value goes by the method's name; the value's type isn't worked out.
 - A static member called through a derived class (`Derived::create()`) makes no edge, not even with a
-  `using Base::create;` in `Derived`; nor does one called through a type alias (`typedef a::K T; T::make()`).
+  `using Base::create;` in `Derived`. Calls follow a type alias (`typedef a::K T; T::make()`), but types
+  in one don't (`T::Inner`).
 - `search_symbols` finds a definition by a name its declaration gives it (`ns::Foo::bar` above) only
   when that name is typed in full.
 - A definition in a file that doesn't include the header declaring it (an `.inl`) isn't paired with
