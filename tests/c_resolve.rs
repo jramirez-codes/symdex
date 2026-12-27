@@ -704,3 +704,76 @@ fn a_friend_follows_edits_to_its_class_and_around_it() {
     repo.edit("h.h", header);
     assert_eq!(repo.calls("s.cpp::go"), ["h.h::n::Foo::side"]);
 }
+
+/// Enough namespaces, each opening the next and the last the first, for a lookup to start from the
+/// name and not from them.
+#[test]
+fn names_in_a_large_web_of_namespaces() {
+    let web: String = (0..20).map(|i| format!("namespace n{i} {{ using namespace n{}; void f{i}(); }}\n", (i + 1) % 20)).collect();
+    let more = "namespace n3 { void twice(); namespace in { void deep(); } struct C { static void s(); }; }\n\
+                namespace n9 { void twice(int); }\n\
+                namespace out { void far(); void same(); struct D { static void s(); }; }\n\
+                namespace n5 { using out::far; namespace o = ::out; }\n\
+                namespace n6 { using out::D; namespace in { using namespace out; } }\n";
+    let calls = "#include \"web.h\"\n\
+                 namespace n12 { void a() { f3(); } void b() { far(); } void c() { in::deep(); } void d() { C::s(); } }\n\
+                 void e() { n12::f3(); }\nvoid f() { n12::far(); }\nvoid g() { n0::in::same(); }\nvoid h() { n12::D::s(); }\n\
+                 void i() { n12::o::same(); }\nvoid j() { n12::twice(); }\nvoid k() { same(); }\nvoid l() { n12::none(); }\n\
+                 void m() { using namespace n7; far(); }\nvoid n() { using n12::far; far(); }\n";
+    let mut repo = Repo::new(&[("web.h", &(web.clone() + more)), ("s.cpp", calls)]);
+    let expected = [
+        ("n12::a", "n3::f3"),
+        ("n12::b", "out::far"),
+        ("n12::c", "n3::in::deep"),
+        ("n12::d", "n3::C::s"),
+        ("e", "n3::f3"),
+        ("f", "out::far"),
+        ("g", "out::same"),
+        ("h", "out::D::s"),
+        ("i", "out::same"),
+        ("m", "out::far"),
+        ("n", "out::far"),
+    ];
+    let check = |repo: &Repo, expected: &[(&str, &str)]| {
+        for (from, to) in expected {
+            assert_eq!(repo.calls(&format!("s.cpp::{from}")), [format!("web.h::{to}")], "{from}");
+        }
+        assert!(repo.calls("s.cpp::l").is_empty());
+    };
+    check(&repo, &expected);
+    // `n3` is on the way from there to `n9`, and hides it.
+    assert_eq!(repo.calls("s.cpp::j"), ["web.h::n3::twice"]);
+    // What a namespace has itself hides what it opens.
+    let hiding = web.clone() + more + "namespace n12 { void twice(); void f3(); }\n";
+    repo.edit("web.h", &hiding);
+    assert_eq!(repo.calls("s.cpp::j"), ["web.h::n12::twice"]);
+    assert_eq!(repo.calls("s.cpp::e"), ["web.h::n12::f3"]);
+    repo.edit("web.h", &(web + more));
+    check(&repo, &expected);
+}
+
+#[test]
+fn a_name_through_many_using_declarations() {
+    let chain = |first: &str| {
+        let links: String = (1..30).map(|i| format!("namespace n{i} {{ using n{}::f; using n{}::T; }}\n", i - 1, i - 1)).collect();
+        format!("namespace n0 {{ {first} }}\n{links}namespace o {{ using namespace n29; }}\n")
+    };
+    let calls = "#include \"c.h\"\nvoid a() { n29::f(); }\nvoid b() { n3::f(); }\nvoid c() { o::f(); }\nvoid d() { n29::T::s(); }\n\
+                 namespace n17 { void e() { f(); } }\nvoid g() { using n20::f; f(); }\n";
+    let whole = chain("void f(); struct T { static void s(); };");
+    let mut repo = Repo::new(&[("c.h", &whole), ("s.cpp", calls), ("z.h", "namespace z { void f(); }\n")]);
+    let check = |repo: &Repo| {
+        for from in ["a", "b", "c", "n17::e", "g"] {
+            assert_eq!(repo.calls(&format!("s.cpp::{from}")), ["c.h::n0::f"], "{from}");
+        }
+        assert_eq!(repo.calls("s.cpp::d"), ["c.h::n0::T::s"]);
+    };
+    check(&repo);
+    // With nothing at its end it means nothing, not something else of the name.
+    repo.edit("c.h", &chain(""));
+    for from in ["a", "b", "c", "d", "n17::e", "g"] {
+        assert!(repo.calls(&format!("s.cpp::{from}")).is_empty(), "{from}");
+    }
+    repo.edit("c.h", &whole);
+    check(&repo);
+}

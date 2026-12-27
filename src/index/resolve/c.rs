@@ -44,8 +44,10 @@
 //! [`resolve_changed`](super::resolve_changed) redo only the references of changed names. What
 //! a file sees is the exception: see [`visibility_changed`] and [`namespaces_changed`].
 
+mod meaning;
 mod pair;
 mod pool;
+mod reach;
 mod spaces;
 
 use std::cell::{OnceCell, RefCell};
@@ -57,8 +59,9 @@ pub use pair::{Includes, is_c_file, namespaces, pairings, settle_kinds};
 use pair::{Place, class, join};
 use pool::{Group, is_callable, is_source_macro};
 pub use pool::{Pool, SharedPool};
+use reach::Opened;
 pub use spaces::Namespaces;
-use spaces::{Hits, Using, Usings, append, last_segment, scopes, split_first};
+use spaces::{Names, Start, Using, Usings, append, before, last_segment, scopes, split_first};
 
 use super::{
     CONFIDENCE_GLOB_IMPORT, CONFIDENCE_IMPORT, CONFIDENCE_MODULE, CONFIDENCE_QUALIFIED, CONFIDENCE_SAME_FILE, CONFIDENCE_UNIQUE, Key, MAX_CANDIDATES,
@@ -98,7 +101,7 @@ struct Site<'s> {
     /// The `using`s and aliases of the blocks it is in, in source order.
     blocks: Vec<&'s Using<'s>>,
     /// Every namespace that a `using namespace` opens there.
-    opened: BTreeSet<String>,
+    opened: Opened,
     in_class: bool,
 }
 
@@ -112,8 +115,8 @@ impl<'s> Site<'s> {
     }
 
     /// Where to look for `path` outside every other scope: in the global one, and in what is open.
-    fn outermost(&self, path: &str) -> Vec<(String, String)> {
-        [String::new()].into_iter().chain(self.opened.iter().cloned()).map(|scope| (scope, path.to_string())).collect()
+    fn outermost(&self, path: &str) -> Vec<Start> {
+        vec![Start::In(String::new(), path.to_string()), Start::Opened(path.to_string())]
     }
 }
 
@@ -241,11 +244,12 @@ impl<'r, 'a> View<'r, 'a> {
         let in_class = member || class.is_some() || scopes.iter().skip(1).any(|scope| !scope.is_empty() && self.is_class(scope));
         let blocks: Vec<&Using> = blocks.iter().map(|&i| &self.usings.blocks[i]).collect();
         for using in blocks.iter().filter(|u| u.is_glob()) {
-            let starts = self.usings.starts(&scopes[0], &unalias(&blocks, using.module), &opened, &self.visible);
-            for (scope, unknown) in starts {
-                let namespace = if unknown.is_empty() { scope } else { unknown };
-                opened.extend(self.usings.opened(&namespace).iter().cloned());
-                opened.insert(namespace);
+            let starts = self.usings.starts(&scopes[0], &unalias(&blocks, using.module), Some(&opened), &self.visible);
+            for start in starts {
+                match start {
+                    Start::In(scope, unknown) => opened.open(if unknown.is_empty() { &scope } else { &unknown }),
+                    Start::Opened(unknown) => opened.open(&unknown),
+                }
             }
         }
         let site = Site { scopes, blocks, opened, in_class };
@@ -282,7 +286,10 @@ impl<'r, 'a> View<'r, 'a> {
         slot.get_or_init(|| {
             let named = self.resolver.by_name.get(Some(FAMILY), &r.name);
             self.resolver.count(named.len());
-            Pool::new(named.iter().copied().filter(|n| fits(r.kind, n.kind) && !n.marks.constructor).collect())
+            Pool::new(
+                format!("{} {}", r.kind.as_str(), r.name),
+                named.iter().copied().filter(|n| fits(r.kind, n.kind) && !n.marks.constructor).collect(),
+            )
         });
         slot
     }
@@ -361,7 +368,7 @@ impl<'r, 'a> View<'r, 'a> {
             }
         }
 
-        let hits = self.find(pool, site.outermost(name), types);
+        let hits = self.find(pool, site.outermost(name), site, types);
         if !hits.found.is_empty() {
             return (self.all_of(hits.found, types), Found::Name);
         }
@@ -381,8 +388,9 @@ impl<'r, 'a> View<'r, 'a> {
     }
 
     /// The candidates that the paths `starts`, each from a scope, can stand for.
-    fn find<'p>(&self, pool: &'p Pool<'a>, starts: Vec<(String, String)>, types: bool) -> Hits<&'p Group<'a>> {
-        self.usings.find(starts, &self.visible, &|name| self.named(pool, name, types).into_iter().collect())
+    fn find<'p>(&self, pool: &'p Pool<'a>, starts: Vec<Start>, site: &Site, types: bool) -> Candidates<'p, 'a> {
+        let hits = self.usings.find(starts, &site.opened, &self.visible, &Named { view: self, pool, types });
+        Candidates { found: hits.found.iter().filter_map(|name| self.named(pool, name, types)).collect(), declared: hits.declared }
     }
 
     /// The candidates in any of `groups`.
@@ -399,7 +407,7 @@ impl<'r, 'a> View<'r, 'a> {
     /// What using-declarations in `scope` of `name` in one of `modules` mean.
     fn used<'p, M: AsRef<str>>(&self, pool: &'p Pool<'a>, name: &str, scope: &str, modules: &[M], site: &Site, types: bool) -> (Set<'p, 'a>, Found) {
         let starts = modules.iter().flat_map(|m| self.starts(scope, m.as_ref(), name, site)).collect();
-        let hits = self.find(pool, starts, types);
+        let hits = self.find(pool, starts, site, types);
         if !hits.found.is_empty() {
             return (self.all_of(hits.found, types), Found::Name);
         }
@@ -419,17 +427,16 @@ impl<'r, 'a> View<'r, 'a> {
         }
         // A macro may have opened the namespace, which puts its names at global scope in the
         // index. Nobody opens `std` that way.
-        let in_std = |path: &String| split_first(path.trim_start_matches("::")).0 == "std";
         match self.named(pool, name, types).filter(|global| self.sees(global)) {
-            Some(global) if of_namespace && !declared.iter().any(in_std) => (Set::Every(global, Which::Any), Found::Unspaced),
+            Some(global) if of_namespace && !declared.iter().any(|path| in_std(path)) => (Set::Every(global, Which::Any), Found::Unspaced),
             _ => (ending, Found::Name),
         }
     }
 
     /// Where to look for `name` in `module`, written in `scope`.
-    fn starts(&self, scope: &str, module: &str, name: &str, site: &Site) -> Vec<(String, String)> {
-        let starts = self.usings.starts(scope, module, &site.opened, &self.visible);
-        starts.into_iter().map(|(scope, path)| (scope, join(&path, name))).collect()
+    fn starts(&self, scope: &str, module: &str, name: &str, site: &Site) -> Vec<Start> {
+        let starts = self.usings.starts(scope, module, Some(&site.opened), &self.visible);
+        starts.into_iter().map(|start| start.then(name)).collect()
     }
 
     /// The candidates whose qualified name ends in one of `paths`.
@@ -442,15 +449,15 @@ impl<'r, 'a> View<'r, 'a> {
 
     /// Step 2 for a path `path::name`.
     fn path<'p>(&self, pool: &'p Pool<'a>, path: &str, name: &str, site: &Site, types: bool) -> (Set<'p, 'a>, Found) {
-        let look = |starts: Vec<(String, String)>| {
-            let found = self.find(pool, starts, types).found;
+        let look = |starts: Vec<Start>| {
+            let found = self.find(pool, starts, site, types).found;
             (!found.is_empty()).then(|| (self.all_of(found, types), Found::Path))
         };
         let scope = &site.scopes[0];
         let (base, real) = self.usings.unalias(scope, &site.unalias(path), &self.visible);
         let target = join(&real, name);
         if path.starts_with("::") {
-            return look(vec![(String::new(), target)]).unwrap_or((Set::These(Vec::new()), Found::Path));
+            return look(vec![Start::In(String::new(), target)]).unwrap_or((Set::These(Vec::new()), Found::Path));
         }
         // What an alias names is looked up from where the alias is.
         if real != path
@@ -466,11 +473,11 @@ impl<'r, 'a> View<'r, 'a> {
             return found;
         }
         for scope in site.scopes.iter().filter(|s| !s.is_empty()) {
-            if let Some(found) = look(vec![(scope.clone(), target.clone())]) {
+            if let Some(found) = look(vec![Start::In(scope.clone(), target.clone())]) {
                 return found;
             }
         }
-        let hits = self.find(pool, site.outermost(&target), types);
+        let hits = self.find(pool, site.outermost(&target), site, types);
         if !hits.found.is_empty() {
             return (self.all_of(hits.found, types), Found::Path);
         }
@@ -481,28 +488,23 @@ impl<'r, 'a> View<'r, 'a> {
 
     /// The classes a `TEST_F` of `fixture` is in: the fixture, or what it is another name for.
     /// `outer` are the scopes around the test, and `opened` the namespaces open there.
-    fn fixtures(&self, fixture: &str, outer: &[String], opened: &BTreeSet<String>) -> Vec<String> {
-        let types = |name: &str, scopes: &[&str], opened: &BTreeSet<String>| -> Hits<&'a Key<'a>> {
-            let lookup = |n: &str| -> Vec<&'a Key<'a>> {
-                let named = self.resolver.by_qual_name.get(Some(FAMILY), n);
-                named.iter().copied().filter(|n| n.kind.is_type()).collect()
-            };
+    fn fixtures(&self, fixture: &str, outer: &[String], opened: &Opened) -> Vec<String> {
+        let names = Types(self.resolver);
+        let types = |name: &str, scopes: &[&str], opened: &Opened| -> (Vec<&'a Key<'a>>, Vec<String>) {
             let name = name.trim_start_matches("::");
-            let inside = scopes.iter().map(|s| vec![(s.to_string(), name.to_string())]);
-            let opened = opened.iter().map(|o| (o.clone(), name.to_string())).collect();
-            let mut none = Hits { found: Vec::new(), declared: Vec::new() };
-            for starts in inside.chain([opened]) {
-                let hits = self.usings.find(starts, &self.visible, &lookup);
+            let inside = scopes.iter().map(|s| Start::In(s.to_string(), name.to_string()));
+            let mut declared = Vec::new();
+            for start in inside.chain([Start::Opened(name.to_string())]) {
+                let hits = self.usings.find(vec![start], opened, &self.visible, &names);
                 if !hits.found.is_empty() {
-                    return hits;
+                    return (hits.found.iter().flat_map(|name| names.named(name)).collect(), hits.declared);
                 }
-                none.declared.extend(hits.declared);
+                declared.extend(hits.declared);
             }
-            none
+            (Vec::new(), declared)
         };
         let outer: Vec<&str> = outer.iter().map(String::as_str).collect();
-        let hits = types(fixture, &outer, opened);
-        let mut queue = hits.found;
+        let (mut queue, declared) = types(fixture, &outer, opened);
         let mut seen = HashSet::new();
         let mut classes = Vec::new();
         while let Some(node) = queue.pop() {
@@ -516,12 +518,12 @@ impl<'r, 'a> View<'r, 'a> {
             let around = &scopes(node.qual_name)[1..];
             let opened = self.usings.opened_by(around);
             for r in self.resolver.aliased.get(node.id).into_iter().flatten() {
-                queue.extend(types(&join(r.qualifier.as_deref().unwrap_or_default(), &r.name), around, &opened).found);
+                queue.extend(types(&join(r.qualifier.as_deref().unwrap_or_default(), &r.name), around, &opened).0);
             }
         }
         if classes.is_empty() {
             // A fixture that isn't indexed still says whose members its tests name.
-            classes = hits.declared.into_iter().chain(outer.iter().map(|s| join(s, fixture))).take(1).collect();
+            classes = declared.into_iter().chain(outer.iter().map(|s| join(s, fixture))).take(1).collect();
         }
         classes.sort();
         classes.dedup();
@@ -652,6 +654,73 @@ impl<'r, 'a> View<'r, 'a> {
         found.dedup_by(|later, first| later.file == first.file && !overloads(later));
         found
     }
+}
+
+/// The candidates that were found, and what using-declarations say of the name.
+struct Candidates<'p, 'a> {
+    found: Vec<&'p Group<'a>>,
+    /// See [`Hits::declared`](spaces::Hits::declared).
+    declared: Vec<String>,
+}
+
+/// The names of the candidates of a pool.
+struct Named<'v, 'r, 'p, 'a> {
+    view: &'v View<'r, 'a>,
+    pool: &'p Pool<'a>,
+    types: bool,
+}
+
+impl Names for Named<'_, '_, '_, '_> {
+    fn has(&self, qual_name: &str) -> bool {
+        self.view.named(self.pool, qual_name, self.types).is_some()
+    }
+
+    fn scopes_of(&self, path: &str, most: usize) -> Option<Vec<&str>> {
+        let Some(group) = self.pool.ending(path) else { return Some(Vec::new()) };
+        (group.nodes.len() <= most).then(|| group.nodes.iter().filter_map(|n| before(n.qual_name, path)).collect())
+    }
+
+    fn matters(&self, qual_name: &str) -> bool {
+        in_std(qual_name) || self.pool.ending(qual_name).is_some()
+    }
+
+    fn key(&self) -> String {
+        format!("{} {}", self.pool.key, self.types)
+    }
+}
+
+/// The names of the C and C++ types.
+struct Types<'r, 'a>(&'r Resolver<'a>);
+
+impl<'a> Types<'_, 'a> {
+    fn named(&self, qual_name: &str) -> Vec<&'a Key<'a>> {
+        self.0.by_qual_name.get(Some(FAMILY), qual_name).iter().copied().filter(|n| n.kind.is_type()).collect()
+    }
+}
+
+impl Names for Types<'_, '_> {
+    fn has(&self, qual_name: &str) -> bool {
+        !self.named(qual_name).is_empty()
+    }
+
+    fn scopes_of(&self, path: &str, most: usize) -> Option<Vec<&str>> {
+        let named = self.0.by_name.get(Some(FAMILY), last_segment(path));
+        (named.len() <= most).then(|| named.iter().filter_map(|n| before(n.qual_name, path)).collect())
+    }
+
+    /// Only the first is asked for.
+    fn matters(&self, _: &str) -> bool {
+        false
+    }
+
+    fn key(&self) -> String {
+        "types".to_string()
+    }
+}
+
+/// Whether `path` starts in `std`.
+fn in_std(path: &str) -> bool {
+    split_first(path.trim_start_matches("::")).0 == "std"
 }
 
 /// Whether a `reference` edge may point at a C or C++ node of kind `target`.
@@ -1203,5 +1272,97 @@ mod tests {
         assert!(changed(&one, &one.clone().def("a.h", "n::m", NodeKind::Module)));
         assert!(changed(&one, &repo().def("a.h", "f", Function)));
         assert!(!changed(&repo().def("a.rs", "n", NodeKind::Module), &repo()));
+    }
+
+    /// `n` namespaces in one file, each opening what `opens` says by number.
+    fn web(n: usize, opens: impl Fn(usize) -> Vec<String>) -> Repo {
+        (0..n).fold(repo().def("a.cpp", "m", NodeKind::Module), |repo, i| {
+            let repo = repo.def("a.cpp", &format!("n{i}"), NodeKind::Module).def("a.cpp", &format!("n{i}::f{i}"), Function);
+            opens(i).iter().fold(repo, |repo, directive| repo.using_namespace("a.cpp", directive))
+        })
+    }
+
+    /// `n` namespaces, each opening the next and the last the first.
+    fn cycle(n: usize) -> Repo {
+        web(n, |i| vec![format!("n{}@n{i}", (i + 1) % n)])
+    }
+
+    /// `n` namespaces that one opens, each opening that one.
+    fn dense(n: usize) -> Repo {
+        web(n, |i| vec![format!("n{i}@m"), format!("m@n{i}")])
+    }
+
+    /// `of` with, for each number, a reference to `name` from `from`, by the path `path`.
+    fn calling(n: usize, of: Repo, call: impl Fn(usize) -> (String, String, Option<String>)) -> Repo {
+        (0..n).fold(of, |repo, i| {
+            let (from, name, path) = call(i);
+            repo.call("a.cpp", &from, &name, path.as_deref())
+        })
+    }
+
+    #[test]
+    fn a_cycle_of_using_directives_is_not_gone_through_for_every_call() {
+        assert_linear(|n| calling(n, cycle(n).using_namespace("a.cpp", "n0"), |i| ("g".into(), format!("f{i}"), None)));
+        // Names that are only elsewhere.
+        assert_linear(|n| {
+            let lost = (0..n).fold(cycle(n), |repo, i| repo.def("z.cpp", &format!("z::lost{i}"), Function));
+            calling(n, lost.using_namespace("a.cpp", "n0"), |i| ("g".into(), format!("lost{i}"), None))
+        });
+        // From inside each, and by the path of one.
+        assert_linear(|n| calling(n, cycle(n), |i| (format!("n{i}::g"), format!("f{}", i * 7 % 100), None)));
+        assert_linear(|n| calling(n, cycle(n), |i| ("g".into(), format!("f{i}"), Some("n0".into()))));
+        let mut found = calling(50, cycle(50).using_namespace("a.cpp", "n0"), |i| ("g".into(), format!("f{i}"), None)).found();
+        found.sort_by_key(|(to, _)| to.rsplit('f').next().and_then(|i| i.parse::<usize>().ok()));
+        assert_eq!(found, (0..50).map(|i| (format!("a.cpp::n{i}::f{i}"), CONFIDENCE_SAME_FILE)).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn namespaces_that_all_open_each_other_are_not_gone_through_for_every_call() {
+        assert_linear(|n| calling(n, dense(n).using_namespace("a.cpp", "m"), |i| ("g".into(), format!("f{i}"), None)));
+        assert_linear(|n| calling(n, dense(n), |i| (format!("n{i}::g"), format!("f{}", (i + 1) % n), None)));
+        assert_linear(|n| calling(n, dense(n), |i| ("g".into(), format!("f{i}"), Some("m".into()))));
+        // Definitions of what is declared in them.
+        let methods = |n: usize| {
+            (0..n).fold(dense(n).using_namespace("a.cpp", "m"), |repo, i| {
+                let repo = repo.def("a.cpp", &format!("n{i}::C{i}"), Class).decl("a.cpp", &format!("n{i}::C{i}::get"), Method);
+                repo.add("a.cpp", &format!("C{i}::get"), Method, Marks { written: 1, ..Marks::default() })
+            })
+        };
+        let (small, large) = (pairing_work(&methods(200)), pairing_work(&methods(400)));
+        assert!(large < small * 5 / 2, "{small} then {large}");
+    }
+
+    /// `n` scopes of a `kind`, each with a using-declaration of `f` for each of those before it that
+    /// `from` says, and calls of every one's `f`.
+    fn declaring(n: usize, kind: NodeKind, last: &str, from: impl Fn(usize) -> Vec<String>) -> Repo {
+        let repo = (0..n).fold(repo().def("a.cpp", last, Function), |repo, i| {
+            let repo = repo.def("a.cpp", &format!("n{i}"), kind);
+            from(i).iter().fold(repo, |repo, module| repo.import("a.cpp", "f", &format!("{module}@n{i}"), Some("f")))
+        });
+        calling(n, repo, |i| ("g".into(), "f".into(), Some(format!("n{i}"))))
+    }
+
+    fn the_one_before(i: usize) -> Vec<String> {
+        i.checked_sub(1).map(|i| format!("n{i}")).into_iter().collect()
+    }
+
+    #[test]
+    fn a_chain_of_using_declarations_is_followed_once() {
+        assert_linear(|n| declaring(n, NodeKind::Module, "n0::f", the_one_before));
+        // Of classes; from inside each; one with nothing at its end, and one with no end.
+        assert_linear(|n| declaring(n, Class, "n0::f", the_one_before));
+        assert_linear(|n| {
+            let chain = declaring(n, NodeKind::Module, "n0::f", the_one_before);
+            calling(n, chain, |i| (format!("n{i}::g"), "f".into(), None))
+        });
+        assert_linear(|n| declaring(n, NodeKind::Module, "z::f", the_one_before).call("a.cpp", "g", "f", Some("z")));
+        assert_linear(|n| declaring(n, NodeKind::Module, "z::f", |i| vec![format!("n{}", (i + 1) % n)]).call("a.cpp", "g", "f", Some("z")));
+        // Two ways to each.
+        assert_linear(|n| {
+            declaring(n, NodeKind::Module, "n0::f", |i| [1, 2].iter().filter_map(|back| i.checked_sub(*back)).map(|i| format!("n{i}")).collect())
+        });
+        let found = declaring(50, NodeKind::Module, "n0::f", the_one_before).found();
+        assert!(found.iter().all(|e| *e == ("a.cpp::n0::f".to_string(), CONFIDENCE_IMPORT)), "{found:?}");
+        assert!(!found.is_empty());
     }
 }

@@ -5,11 +5,13 @@
 //! namespaces and the `using`s, aliases and declarations the file sees. The resolver
 //! and name lookups both use it; node names and ids stay as they are.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::cell::OnceCell;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use super::super::Key;
-use super::spaces::{Namespaces, Usings, scopes};
+use super::reach::Opened;
+use super::spaces::{Names, Namespaces, Start, Usings, before, last_segment, scopes};
 use crate::lang::{Language, c, modules::FileSet};
 use crate::model::{Import, Marks, Node, NodeKind, RawRef};
 
@@ -169,6 +171,8 @@ pub fn settle_kinds(nodes: &mut [Node], refs: &[RawRef]) {
 /// What the definitions of a file can be paired through.
 struct Scope<'k, 'a> {
     by_qual: &'k HashMap<&'a str, Vec<&'k Key<'a>>>,
+    /// The qualified names by their last segment and by their last two, worked out when asked.
+    by_name: &'k OnceCell<HashMap<&'a str, Vec<&'a str>>>,
     /// The files it sees.
     seen: &'k HashSet<&'k str>,
     usings: Usings<'k>,
@@ -197,21 +201,66 @@ impl Scope<'_, '_> {
         let enclosing = enclosing.join("::");
         let around = scopes(&enclosing);
         let name = join(&written.join("::"), definition.name);
-        let declared = |starts: Vec<(String, String)>| -> BTreeSet<String> {
-            let lookup = |n: &str| if self.declares(definition, n) { vec![n.to_string()] } else { Vec::new() };
-            self.usings.find(starts, self.seen, &lookup).found.into_iter().collect()
-        };
+        let declared = |starts, opened: &Opened| self.usings.find(starts, opened, self.seen, &Declared { scope: self, definition }).found;
 
         // The innermost enclosing namespace that declares it wins, then whatever is in reach.
-        let mut inside = around.iter().filter(|s| !s.is_empty()).map(|s| declared(vec![(s.to_string(), name.clone())]));
+        let none = Opened::default();
+        let mut inside = around.iter().filter(|s| !s.is_empty()).map(|s| declared(vec![Start::In(s.to_string(), name.clone())], &none));
         let mut found = inside.find(|names| !names.is_empty()).unwrap_or_else(|| {
-            let opened = self.usings.opened_by(&around);
-            declared([String::new()].into_iter().chain(opened).map(|scope| (scope, name.clone())).collect())
+            let starts = vec![Start::In(String::new(), name.clone()), Start::Opened(name.clone())];
+            declared(starts, &self.usings.opened_by(&around))
         });
         // One that could be two things is neither.
-        if found.len() == 1 { found.pop_first() } else { None }
+        if found.len() == 1 { found.pop() } else { None }
     }
 }
+/// The last two segments of a path that has as many.
+fn last_two(path: &str) -> Option<&str> {
+    let (outer, _) = path.rsplit_once("::")?;
+    Some(&path[outer.len() - last_segment(outer).len()..])
+}
+
+/// What `definition` may be the definition of.
+struct Declared<'s, 'k, 'a> {
+    scope: &'s Scope<'k, 'a>,
+    definition: &'s Key<'s>,
+}
+
+impl Names for Declared<'_, '_, '_> {
+    fn has(&self, qual_name: &str) -> bool {
+        self.scope.declares(self.definition, qual_name)
+    }
+
+    /// Where a declaration is, or the class it could be in.
+    fn scopes_of(&self, path: &str, most: usize) -> Option<Vec<&str>> {
+        let (class, _) = path.rsplit_once("::")?;
+        let by_name = self.scope.by_name.get_or_init(|| {
+            let mut by_name: HashMap<&str, Vec<&str>> = HashMap::new();
+            for &name in self.scope.by_qual.keys() {
+                by_name.entry(last_segment(name)).or_default().push(name);
+                if let Some(two) = last_two(name) {
+                    by_name.entry(two).or_default().push(name);
+                }
+            }
+            by_name
+        });
+        let named = |end: &str| by_name.get(end).map(Vec::as_slice).unwrap_or_default();
+        let (own, classes) = (named(last_two(path)?), named(last_segment(class)));
+        let scopes = || own.iter().filter_map(|n| before(n, path)).chain(classes.iter().filter_map(|n| before(n, class)));
+        (own.len() + classes.len() <= most).then(|| scopes().collect())
+    }
+
+    fn matters(&self, _: &str) -> bool {
+        false
+    }
+
+    /// A type may be the class of its own qualified name, which doesn't declare it.
+    fn key(&self) -> String {
+        let kind = class(self.definition.kind);
+        format!("{kind} {}", if kind == 1 { self.definition.id } else { "" })
+    }
+}
+
 /// What [`pairings`] found, and what that took.
 #[derive(Default)]
 pub struct Pairings {
@@ -249,6 +298,7 @@ pub fn pairings<'a>(keys: &[Key<'a>], refs: impl Iterator<Item = &'a RawRef>, fi
     }
     let spaces = namespaces(keys);
 
+    let by_name = OnceCell::new();
     let mut walked = 0;
     let mut paired = HashMap::new();
     // The types among them, by file and written name: their members are named under them.
@@ -259,7 +309,7 @@ pub fn pairings<'a>(keys: &[Key<'a>], refs: impl Iterator<Item = &'a RawRef>, fi
         let seen = includes.closure(file);
         walked += 1;
         let usings = Usings::new(&spaces, file, &seen, |f| usings_of.get(f).into_iter().flatten().copied());
-        let scope = Scope { by_qual: &by_qual, seen: &seen, usings };
+        let scope = Scope { by_qual: &by_qual, by_name: &by_name, seen: &seen, usings };
         for key in of_file {
             if let Some(name) = scope.pair(key).filter(|name| name != key.qual_name) {
                 if key.kind.is_type() {

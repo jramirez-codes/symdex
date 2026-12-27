@@ -16,6 +16,8 @@ pub type SharedPool<'a> = Arc<OnceLock<Pool<'a>>>;
 
 /// The nodes of one name that one kind of reference may mean.
 pub struct Pool<'a> {
+    /// The kind and name of the references it is for.
+    pub key: String,
     pub all: Group<'a>,
     by_qual: HashMap<&'a str, Group<'a>>,
     /// By every `::` suffix of the qualified name shorter than the whole, built when asked.
@@ -75,7 +77,7 @@ fn groups<'a>(nodes: HashMap<&'a str, Vec<&'a Key<'a>>>) -> HashMap<&'a str, Gro
 }
 
 impl<'a> Pool<'a> {
-    pub fn new(nodes: Vec<&'a Key<'a>>) -> Self {
+    pub fn new(key: String, nodes: Vec<&'a Key<'a>>) -> Self {
         let mut by_qual: HashMap<&str, Vec<&Key>> = HashMap::new();
         for &node in &nodes {
             by_qual.entry(node.qual_name).or_default().push(node);
@@ -85,7 +87,7 @@ impl<'a> Pool<'a> {
         let source_macros = nodes.iter().filter(|n| is_source_macro(n)).map(|n| n.file).collect();
         let has_types = nodes.iter().any(|n| !is_callable(n.kind));
         let by_qual = groups(by_qual);
-        Pool { all: Group::new(nodes), by_qual, by_suffix: OnceLock::new(), callable, internal_callables, source_macros, has_types }
+        Pool { key, all: Group::new(nodes), by_qual, by_suffix: OnceLock::new(), callable, internal_callables, source_macros, has_types }
     }
 
     /// The nodes whose qualified name is `qual_name`, if there are any.
