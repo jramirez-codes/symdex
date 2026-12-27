@@ -172,24 +172,30 @@ itself, and a macro named like a declared function gives way to it; only when on
 includes others do the later ones see the macros of the earlier (and in C their `static` functions
 too). A qualified name given to a tool may leave out outer namespaces (`Foo::bar` for `ns::Foo::bar`).
 
-What it can't do: overloads stay ambiguous; argument types aren't looked at, so after `using std::swap;` a
-`swap(x, y)` makes no edge to the `swap` in the namespace of `x`; a method call on a value goes by the method's name (the
-value's type isn't worked out); a base class's static member called through a derived class
-(`Derived::create()`) makes no edge; `search_symbols` finds a definition by a name its declaration
-gives it (`ns::Foo::bar` above) only when that name is typed in full, not part of it; a definition
-in a file that doesn't include the header declaring it (an `.inl`) isn't paired with that
-declaration unless its name is written in full; `Derived::f()` doesn't follow a `using Base::f;` in
-`Derived`, nor `T::make()` a `typedef a::K T;`; calls inside a `#define`, names in the arguments of an annotation macro
-(`GUARDED_BY(mu)`) and macro calls on lines of their own above a method (`Q_PROPERTY(...)`) aren't
-seen. Macros aren't expanded: the usual export macros are read past, but code the parser can't read
-without expanding them, such as a comparison in a macro's arguments inside `template <...>`, or an
-`#if` in the middle of an expression or whose branches leave different numbers of braces open, can
-cost the symbols around it their namespace, or hide them. An old definition without a result type (`find(b) char *b; { }`)
-is no symbol in a `.c` file, nor is an `extern template` line in C++. In a `.c` file, what `#ifdef
-__cplusplus` holds is skipped. A namespace opened by a macro isn't known. A `using
-fmt::detail::cast;` whose full path finds nothing then means the visible `detail::cast` or `cast`, so
-a `using boost::swap;` without boost in the repository can mean a global `swap` of your own, and
-`namespace fs = boost::filesystem;` your own `filesystem` (`std` is left out of this).
+What it can't do:
+
+- Overloads stay ambiguous, and argument types aren't looked at: after `using std::swap;`, `swap(x, y)`
+  makes no edge to the `swap` in the namespace of `x`.
+- A method call on a value goes by the method's name; the value's type isn't worked out.
+- A static member called through a derived class (`Derived::create()`) makes no edge, not even with a
+  `using Base::create;` in `Derived`; nor does one called through a type alias (`typedef a::K T; T::make()`).
+- `search_symbols` finds a definition by a name its declaration gives it (`ns::Foo::bar` above) only
+  when that name is typed in full.
+- A definition in a file that doesn't include the header declaring it (an `.inl`) isn't paired with
+  that declaration unless its name is written in full.
+- Not seen: calls inside a `#define`; names in the arguments of an annotation macro (`GUARDED_BY(mu)`);
+  an annotation macro on a line above a declaration in a namespace; macro calls on lines of their own
+  above a method (`Q_PROPERTY(...)`).
+- Macros aren't expanded. The usual export macros are read past, but code the parser can't read without
+  expanding them can cost the symbols around it their namespace, or hide them: a comparison in a macro's
+  arguments inside `template <...>`, or an `#if` in the middle of an expression or whose branches leave
+  different numbers of braces open.
+- An old definition without a result type (`find(b) char *b; { }`) is no symbol in a `.c` file, nor is
+  an `extern template` line in C++. In a `.c` file, what `#ifdef __cplusplus` holds is skipped.
+- A namespace opened by a macro isn't known. A `using fmt::detail::cast;` whose full path finds nothing
+  then means the visible `detail::cast` or `cast`, so without boost in the repository `using boost::swap;`
+  can mean a global `swap` of your own, and `namespace fs = boost::filesystem;` your own `filesystem`
+  (`std` is left out of this).
 
 ## Command-line usage
 
