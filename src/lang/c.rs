@@ -1318,6 +1318,10 @@ impl<'s> Code<'s> {
             return None;
         }
         let end = self.macro_end(i + 1)?;
+        // `typedef struct ALIGNED(32) {`: what takes arguments is not the struct's name.
+        if end > i + 1 && self.text(end + 1) == b"{" {
+            return Some((i + 1, end));
+        }
         let mut name = end + 1;
         // `class API [[nodiscard]] Foo {`
         while self.text(name) == b"[" && self.text(name + 1) == b"[" && name < end + MAX_HEAD_TOKENS {
@@ -3204,6 +3208,58 @@ mod tests {
             let found = symbols_in(file, &format!("{src}int after(void) {{ return 1; }}\n#define LATER 1\n"));
             assert_eq!(found.len(), 3, "{file}: {found:?}");
             assert!(found[0].ends_with(" all") && found[1] == "function after" && found[2] == "macro LATER", "{file}: {found:?}");
+        }
+    }
+
+    #[test]
+    fn a_prototype_behind_several_macros_is_found_in_every_form() {
+        let macros = ["API", "API OLD", "API OLD NOINLINE", "API OLD_FOR(3) NOINLINE"];
+        let results = ["PKCS7 *", "const RSA *", "RSA **", "RSA *const *", "int ", "STACK_OF(X) *", "const STACK_OF(X) *", "struct foo *", "DWORD "];
+        let parameters = [
+            "void",
+            "X509 *cert, int flags",
+            "X509 *cert, EVP_PKEY *pkey, STACK_OF(X509) *certs, BIO *data, int flags",
+            "const STACK_OF(X509) *certs",
+            "X509 *cert,\n    STACK_OF(X509) *certs,\n    int (*cb)(int, void *)",
+        ];
+        for before in macros {
+            for result in results {
+                for parameters in parameters {
+                    for gap in [" ", "\n"] {
+                        let one = format!("{before}{gap}{result}made({parameters});\nint after(int x);\n");
+                        in_each(&one, &["function made", "function after"]);
+                        in_each(&format!("int first(void);\n\n// Makes one.\n{one}"), &["function first", "function made", "function after"]);
+                        for file in ["a.h", "a.cpp"] {
+                            assert_eq!(
+                                symbols_in(file, &format!("namespace n {{\n{one}}}\n")),
+                                ["module n", "function n::made", "function n::after"],
+                                "{one}"
+                            );
+                            assert_eq!(
+                                symbols_in(file, &format!("class W {{\n public:\n{one}}};\n")),
+                                ["class W", "method W::made", "method W::after"],
+                                "{one}"
+                            );
+                            assert_eq!(symbols_in(file, &format!("extern \"C\" {{\n{one}}}\n")), ["function made", "function after"], "{one}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_struct_named_by_its_typedef_is_found_among_macros() {
+        for before in ["", "#define mat_eager NS(mat_eager)\n", "REGISTER(a)\nREGISTER(b)\n", "#if !defined(LAZY)\n"] {
+            for body in ["{\n  vecl vec[K];\n}", "ALIGNED(32)\n{\n  vecl vec[K];\n}", "{ int a; }"] {
+                let after = if before.starts_with("#if") { "\n#endif\n" } else { "\n" };
+                for file in ["a.c", "a.h", "a.cpp"] {
+                    let src =
+                        format!("{before}typedef struct {body} mat_eager;{after}API\nvoid use(mat_eager *m)\n__contract__(\n  requires(ok(m))\n);\n");
+                    let found: Vec<_> = symbols_in(file, &src).into_iter().filter(|s| !s.starts_with("macro ")).collect();
+                    assert_eq!(found, ["struct mat_eager", "function use"], "{file}: {src}");
+                }
+            }
         }
     }
 }
