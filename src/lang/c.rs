@@ -2259,6 +2259,86 @@ impl<'s> Code<'s> {
         lines
     }
 
+    /// `#if A\nTEST(S, Old) {\n#else\nTEST(S, New) {\n#endif\n ... }`: branches that each leave the same
+    /// braces open share what closes them, and the grammar, which reads every branch, takes all that
+    /// follows for the first one's body. Each but the last is closed on the line of the directive
+    /// that ends it: the bytes to blank, and the braces to write. A branch that is only part of a
+    /// statement, `&& a) {`, is blanked instead.
+    fn shared_bodies(&self) -> (Vec<Range<usize>>, Vec<(usize, u8)>) {
+        struct Part {
+            tokens: Range<usize>,
+            /// The braces it leaves open; none where it closes one that was open before it.
+            open: Option<usize>,
+            /// Whether its parentheses are all its own.
+            whole: bool,
+        }
+        let read = |tokens: Range<usize>, inner: &[(Range<usize>, Option<usize>)]| {
+            let (mut braces, mut parens, mut at) = (Some(0_usize), Some(0_usize), tokens.start);
+            let mut inner = inner.iter().peekable();
+            while at < tokens.end {
+                // An `#if` in this one, whose branches all leave the same open, if that is known.
+                if let Some((group, open)) = inner.next_if(|(group, _)| group.start == at) {
+                    braces = braces.zip(*open).map(|(n, open)| n + open);
+                    at = group.end;
+                    continue;
+                }
+                match self.text(at) {
+                    b"{" => braces = braces.map(|n| n + 1),
+                    b"}" => braces = braces.and_then(|n| n.checked_sub(1)),
+                    b"(" => parens = parens.map(|n| n + 1),
+                    b")" => parens = parens.and_then(|n| n.checked_sub(1)),
+                    _ => {}
+                }
+                at += 1;
+            }
+            Part { tokens, open: braces, whole: parens == Some(0) }
+        };
+        let (mut blank, mut put) = (Vec::new(), Vec::new());
+        // For each `#if` that is open: its lines, its branches, and the groups in the last of them.
+        type Group<'a> = (Vec<&'a Branch>, Vec<Part>, Vec<(Range<usize>, Option<usize>)>);
+        let mut stack: Vec<Group> = Vec::new();
+        for branch in &self.branches {
+            if branch.opens {
+                stack.push((vec![branch], Vec::new(), Vec::new()));
+                continue;
+            }
+            let Some((lines, parts, inner)) = stack.last_mut() else { continue };
+            parts.push(read(lines[lines.len() - 1].at..branch.at, inner));
+            lines.push(branch);
+            inner.clear();
+            if !branch.closes {
+                continue;
+            }
+            let Some((lines, parts, _)) = stack.pop() else { continue };
+            // What an `#if` alone leaves open is only there with it, so nothing is known of that.
+            let same = parts[0].open.filter(|open| parts.iter().all(|part| part.open == Some(*open)));
+            if let Some((_, _, around)) = stack.last_mut() {
+                around.push((lines[0].at..branch.at, same.filter(|&open| open == 0 || parts.len() > 1)));
+            }
+            let Some(open) = same.filter(|open| parts.len() > 1 && (1..=3).contains(open)) else { continue };
+            let first = lines[0].at;
+            let begins = |part: &Part| {
+                let word = self.text(part.tokens.start);
+                let after = first == 0 || matches!(self.text(first - 1), b";" | b"{" | b"}" | b":" | b"else" | b"do");
+                part.whole && self.is_word(part.tokens.start) && (after || self.text(first - 1) == b")" && !is_qualifier(word))
+            };
+            let all_begin = parts.iter().all(begins);
+            blank.extend(lines.iter().map(|line| line.line.clone()));
+            for (part, line) in parts.iter().zip(&lines[1..]).take(parts.len() - 1) {
+                let (start, last) = (part.tokens.start, part.tokens.end - 1);
+                if all_begin {
+                    // `struct A {` needs a `;` after its brace.
+                    let class = is_tag_key(self.text(start)) && self.text(last) == b"{" && self.text(last - 1) != b")";
+                    let ends = std::iter::repeat_n(b'}', open).chain(class.then_some(b';'));
+                    put.extend((line.line.start..).zip(ends));
+                } else {
+                    blank.push(self.tokens[start].start..self.tokens[last].end);
+                }
+            }
+        }
+        (blank, put)
+    }
+
     /// `ERR(X)\nERR(Y)\n}` in a body: a call on lines of its own, where a statement starts and with
     /// another or the end of the block after it, is a whole one, whose `;` is in the macro. After
     /// some of them the grammar takes one for a function's head, and all that follows for its body.
@@ -3009,6 +3089,9 @@ fn blank_macros(src: &[u8], cpp: bool) -> Cow<'_, [u8]> {
         tokens(first, last);
     }
     put.extend(code.statement_ends().into_iter().map(|at| (at, b';')));
+    let (shared, closed) = code.shared_bodies();
+    lines.extend(shared);
+    put.extend(closed);
     let unclosed = code.unclosed_calls(&claimed);
     blank.extend(lines);
     if blank.is_empty() && unclosed.is_empty() && put.is_empty() {
@@ -4667,5 +4750,58 @@ mod tests {
     fn a_result_type_that_is_worked_out_is_no_scope() {
         let src = "namespace ns {\ntemplate <typename T>\nAPI constexpr decltype(std::make(std::declval<T>())) make(T&& v) {\n  return v;\n}\n}\n";
         assert_eq!(symbols(src), ["module ns", "function ns::make"]);
+    }
+
+    #[test]
+    fn branches_that_share_a_body_each_end_before_the_next() {
+        let after = "\n  run(1);\n}\nint after(void) { return 0; }\n";
+        let two = |a: &str, b: &str| format!("#ifdef X\n{a}\n#else // no X\n{b}\n#endif{after}");
+        let tests = two("TEST(S, Old) {", "TEST(S, New) {");
+        assert_eq!(symbols(&tests), ["function TEST(S, Old)", "function TEST(S, New)", "function after"]);
+        let tests = two("TEST(S, Old) NO_ANALYSIS {", "TEST(S, New) NO_ANALYSIS {");
+        assert_eq!(symbols(&tests), ["function TEST(S, Old)", "function TEST(S, New)", "function after"]);
+        let functions = two("static void f(int a) {", "static void g(void) {");
+        for language in [&C, &CPP] {
+            let prepared = language.prepare(functions.as_bytes());
+            let text = String::from_utf8_lossy(&prepared);
+            assert_eq!(text.len(), functions.len());
+            assert_eq!(text.matches('\n').count(), functions.matches('\n').count());
+            assert_eq!(text.matches('{').count(), text.matches('}').count(), "{text}");
+            assert!(!text.contains('#'), "{text}");
+        }
+        assert_eq!(symbols(&functions), ["function f", "function g", "function after"]);
+        let classes = two("struct A : B {", "struct A {").replace("  run(1);\n}", "  int x;\n};");
+        assert_eq!(symbols(&classes).last().unwrap(), "function after");
+
+        // In a body, with more branches, one in another, and a condition that began before them.
+        let within = |code: &str| format!("void f(int a) {{\n{code}\n}}\nint after(void) {{ return 0; }}\n");
+        for code in [
+            "#if X\n  if (a) {\n#elif Y\n  if (a > 1) {\n#else\n  if (a > 2) {\n#endif\n    g();\n  }",
+            "#if X\n#if Y\n  if (a) {\n#else\n  if (!a) {\n#endif\n#else\n  for (;;) {\n#endif\n    g();\n  }",
+            "  if (a\n#if X\n      && a > 1) {\n#else\n      && a > 2) {\n#endif\n    g();\n  }",
+            "  if (!a) {\n  } else\n#if X\n  if (a) {\n#else\n  {\n#endif\n    g();\n  }",
+        ] {
+            assert_eq!(symbols(&within(code)), ["function f", "function after"], "{code}");
+        }
+        // Each of these closes what it opens, or the branches differ: nothing is known of them.
+        for src in [
+            "#if X\nvoid f(void) {\n}\n#else\nvoid g(void) {\n}\n#endif\n",
+            "void f(int a) {\n#if X\n  if (a) {\n#endif\n    g();\n#if X\n  }\n#endif\n}\n",
+            "void f(int a) {\n#if X\n  if (a) {\n#else\n  g();\n#endif\n  g();\n}\n",
+        ] {
+            assert_eq!(prepared(src), src);
+        }
+    }
+
+    #[test]
+    fn many_branches_that_share_a_body_are_read_once() {
+        let deep = |n: usize| format!("{}{}", "#if A\nf(a) {\n#else\n".repeat(n), "f(b) {\n#endif\n".repeat(n));
+        let looks = |n: usize| {
+            LOOKS.with(|l| l.set(0));
+            CPP.prepare(deep(n).as_bytes());
+            LOOKS.with(|l| l.get())
+        };
+        let (few, many) = (looks(200), looks(800));
+        assert!(many < few * 6, "{few} looks for 200, {many} for 800");
     }
 }
