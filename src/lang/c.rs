@@ -4805,6 +4805,13 @@ mod tests {
             "[[",
             "a::b<",
             "int ff(T *API a, ",
+            "f() {\n  ERR(a)\n  ERR(b)\n",
+            "f() { }\nFLAG(int, a, 1);\n",
+            "FLAG(int, ",
+            "POP\n\n  int ",
+            "#if X\nf() {\n#else\nf(a) {\n#endif\n",
+            "#if X\nf() {\n#else\n",
+            "f(unsigned(a) < ",
         ];
         for shape in shapes {
             for cpp in [false, true] {

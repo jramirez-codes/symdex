@@ -181,8 +181,8 @@ declaration unless its name is written in full; `Derived::f()` doesn't follow a 
 (`GUARDED_BY(mu)`) and macro calls on lines of their own above a method (`Q_PROPERTY(...)`) aren't
 seen. Macros aren't expanded: the usual export macros are read past, but code the parser can't read
 without expanding them, such as a comparison in a macro's arguments inside `template <...>`, or an
-`#if` in the middle of a statement or whose branches each open a brace, can cost the symbols around
-it their namespace, or hide them. An old definition without a result type (`find(b) char *b; { }`)
+`#if` in the middle of an expression or whose branches leave different numbers of braces open, can
+cost the symbols around it their namespace, or hide them. An old definition without a result type (`find(b) char *b; { }`)
 is no symbol in a `.c` file, nor is an `extern template` line in C++. In a `.c` file, what `#ifdef
 __cplusplus` holds is skipped. A namespace opened by a macro isn't known. A `using
 fmt::detail::cast;` whose full path finds nothing then means the visible `detail::cast` or `cast`, so
