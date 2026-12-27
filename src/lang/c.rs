@@ -1168,6 +1168,8 @@ fn is_builtin_type(word: &[u8]) -> bool {
 }
 
 const MAX_HEAD_TOKENS: usize = 64;
+/// The same for what is between the `<` and the `>` of `template <...>`.
+const MAX_HEADER_TOKENS: usize = 512;
 
 /// How many macro calls in a row without a `;` the C++ grammar is left to read.
 const MAX_OPEN_CALLS: usize = 8;
@@ -1241,6 +1243,7 @@ impl<'s> Code<'s> {
                 _ => {}
             }
         }
+        code.join_specifiers();
         code.types = code.declared_types();
         let file = Scope { declarations: true, outside: true, class: None };
         let mut around = vec![file];
@@ -1432,8 +1435,15 @@ impl<'s> Code<'s> {
 
     /// The `>` that closes the template parameters or arguments the `<` at `open` starts.
     fn angle_end(&self, open: usize) -> Option<usize> {
+        self.angle_close(open, false)
+    }
+
+    /// The same, where `across` says whether directives may stand between the two.
+    fn angle_close(&self, open: usize, across: bool) -> Option<usize> {
         let (mut depth, mut at) = (0u32, open);
-        while at < open + MAX_HEAD_TOKENS && (at == open || !*self.after_directive.get(at)?) {
+        // The header of a template can be longer than all the rest of a declaration.
+        let most = if open > 0 && self.text(open - 1) == b"template" { MAX_HEADER_TOKENS } else { MAX_HEAD_TOKENS };
+        while at < open + most && (at == open || !*self.after_directive.get(at)? || across) {
             match self.text(at) {
                 b"<" => depth += 1,
                 b">" if self.text(at - 1) != b"-" => {
@@ -1694,6 +1704,7 @@ impl<'s> Code<'s> {
             }
             match self.text(at) {
                 b"template" if self.text(at + 1) == b"<" => at = self.angle_end(at + 1)?,
+                b"requires" => at = self.constraint_end(at)?,
                 b"extern" if self.tokens.get(at + 1).is_some_and(|t| t.what == Lexeme::Literal) => at += 1,
                 b"*" | b"&" => star = star.or(Some(parts.len())),
                 // `[[nodiscard]]`
@@ -1737,6 +1748,110 @@ impl<'s> Code<'s> {
                 }
             }
             at += 1;
+        }
+        None
+    }
+
+    /// `template <class T>\n#if CPP14\nconstexpr\n#endif\nauto get()`: specifiers alone are no item, so an
+    /// `#if` with nothing else in its branches is inside what they specify, where no grammar reads
+    /// one. So is one between the `<` and the `>` of `template <...>`. The first branch that isn't
+    /// empty stays; the others and the directives go.
+    fn join_specifiers(&mut self) {
+        let mut headers: Vec<Range<usize>> = Vec::new();
+        for at in (0..self.tokens.len()).filter(|_| self.cpp && !self.branches.is_empty()) {
+            if self.text(at) == b"template"
+                && self.text(at + 1) == b"<"
+                && headers.last().is_none_or(|header| header.end < at)
+                && let Some(end) = self.angle_close(at + 1, true)
+            {
+                headers.push(at + 1..end);
+            }
+        }
+        let mut kept = Vec::with_capacity(self.branches.len());
+        for branch in std::mem::take(&mut self.branches) {
+            let closes = branch.closes;
+            kept.push(branch);
+            let Some(first) = kept.iter().rposition(|b: &Branch| b.opens).filter(|_| closes) else { continue };
+            let group = &kept[first..];
+            // An `#endif` between them ends a group that stays.
+            let whole = group[1..group.len() - 1].iter().all(|b| !b.closes);
+            let parts: Vec<_> = group.windows(2).map(|pair| pair[0].at..pair[1].at).collect();
+            let from = group[0].at;
+            let to = group[group.len() - 1].at;
+            let in_header = headers.get(headers.partition_point(|header| header.end < to)).is_some_and(|header| header.start < from);
+            if !whole || to == from || !in_header && !parts.iter().all(|part| self.are_specifiers(part)) {
+                continue;
+            }
+            let goes_on = in_header || from > 0 && (matches!(self.text(from - 1), b">" | b"]") || is_qualifier(self.text(from - 1)));
+            if goes_on {
+                self.after_directive[from] = false;
+            }
+            for part in parts.iter().filter(|part| part.end > from && part.end < self.tokens.len()) {
+                self.after_directive[part.end] = false;
+            }
+            let left_out = parts.iter().filter(|part| !part.is_empty()).skip(1);
+            self.foreign.extend(left_out.map(|part| self.tokens[part.start].start..self.tokens[part.end - 1].end));
+            self.foreign.extend(kept.drain(first..).map(|b| b.line));
+        }
+        self.branches = kept;
+    }
+
+    /// Whether these tokens are only `constexpr`, `[[nodiscard]]` and the like, or a `requires` clause.
+    fn are_specifiers(&self, part: &Range<usize>) -> bool {
+        let mut at = part.start;
+        while at < part.end {
+            at = match self.text(at) {
+                b"[" if self.text(at + 1) == b"[" => {
+                    let Some(end) = (at..part.end).find(|&j| self.text(j) == b"]" && self.text(j + 1) == b"]") else { return false };
+                    end + 2
+                }
+                b"requires" if self.cpp => match self.constraint_end(at) {
+                    Some(end) => end + 1,
+                    None => return false,
+                },
+                word if is_qualifier(word) => at + 1,
+                _ => return false,
+            };
+        }
+        at == part.end
+    }
+
+    /// `PRIVATE_UNLESS_TESTED:`, `signals:` or `public slots:` on a line of a class: a macro that says who
+    /// may use what follows, or the part of the label that is one. `UINT : 3;` is a field.
+    fn access_label(&self, i: usize) -> Option<(usize, usize)> {
+        let starts = self.after_directive[i] || i > 0 && matches!(self.text(i - 1), b";" | b"{" | b"}" | b":");
+        if !starts || !self.starts_line(i) || !self.is_word(i) || self.scope[i].class.is_none() {
+            return None;
+        }
+        let known = matches!(self.text(i), b"public" | b"private" | b"protected");
+        let name = i + usize::from(known && self.is_word(i + 1));
+        let ends = self.text(name + 1) == b":" && self.text(name + 2) != b":" && (name + 2 >= self.tokens.len() || self.starts_line(name + 2));
+        (ends && !(known && name == i)).then_some((name, if known { name } else { name + 1 }))
+    }
+
+    /// The last token of the `requires` clause at `at`: what C++ allows there without parentheses is
+    /// names, `(...)` and `requires (T t) { ... }`, joined by `&&` and `||`.
+    fn constraint_end(&self, at: usize) -> Option<usize> {
+        let mut at = at + 1;
+        while at < self.tokens.len() {
+            let last = match self.text(at) {
+                b"(" => self.partner[at]?,
+                b"requires" => {
+                    let open = if self.text(at + 1) == b"(" { self.partner[at + 1]? + 1 } else { at + 1 };
+                    let mut depth = 0;
+                    (open..open + MAX_HEAD_TOKENS).take_while(|&j| j > open || self.text(j) == b"{").find(|&j| {
+                        depth += i32::from(self.text(j) == b"{") - i32::from(self.text(j) == b"}");
+                        depth == 0
+                    })?
+                }
+                b":" if self.text(at + 1) == b":" => self.path(at + 2)?.1,
+                _ => self.path(at)?.1,
+            };
+            let joins = matches!(self.text(last + 1), b"&" | b"|") && self.text(last + 1) == self.text(last + 2);
+            if !joins {
+                return Some(last);
+            }
+            at = last + 3;
         }
         None
     }
@@ -2450,7 +2565,12 @@ impl<'s> Code<'s> {
     /// nothing, and is no expression either. The `)` of such a call; `static_assert(` is none.
     fn call_of_types_and_values(&self, i: usize) -> Option<usize> {
         let first = i == 0 || self.after_directive[i] || matches!(self.text(i - 1), b";" | b"{" | b"}" | b":");
-        if !(first || self.is_set_apart(i - 1)) || !self.scope[i].declarations || !is_macro(self.text(i)) || self.text(i + 1) != b"(" {
+        if !(first || self.is_set_apart(i - 1))
+            || !self.scope[i].declarations
+            || !self.is_word(i)
+            || self.text(i + 1) != b"("
+            || self.text(i) == b"static_assert"
+        {
             return None;
         }
         let close = self.partner[i + 1].filter(|&close| self.text(close + 1) == b";")?;
@@ -3123,8 +3243,6 @@ fn blank_macros(src: &[u8], cpp: bool) -> Cow<'_, [u8]> {
     let mut read = 0;
     let (mut put, mut lines, mut angled) = (Vec::new(), Vec::new(), Vec::new());
     for i in 0..code.tokens.len() {
-        // `A<T>::template make<int>(x)`: the word only says that a `<` follows, and the grammar's node
-        // for such a call hides the name. That of a type, `typename A::template B<int>`, does not.
         if cpp && code.casts_to_sized(i) {
             tokens(i, i);
         }
@@ -3134,12 +3252,20 @@ fn blank_macros(src: &[u8], cpp: bool) -> Cow<'_, [u8]> {
             inside = i + 1;
             continue;
         }
+        if let Some((first, last)) = Some(i).filter(|_| cpp).and_then(|i| code.access_label(i)) {
+            tokens(first, last);
+            claimed[i..=last].fill(true);
+            inside = last + 1;
+            continue;
+        }
         if let Some(close) = Some(i).filter(|&i| cpp && i >= inside).and_then(|i| code.call_of_types_and_values(i)) {
             tokens(i + 2, close - 1);
             claimed[i..=close].fill(true);
             inside = close + 1;
             continue;
         }
+        // `A<T>::template make<int>(x)`: the word only says that a `<` follows, and the grammar's node
+        // for such a call hides the name. That of a type, `typename A::template B<int>`, does not.
         let within = |i: usize| match code.text(i - 1) {
             b"." => true,
             b":" => i > 1 && code.text(i - 2) == b":",
@@ -5053,6 +5179,86 @@ mod tests {
         assert_eq!(symbols("static inline void z(STACK_OF(X) *a);\nint after();\n"), ["function z", "function after"]);
         let c = "void z(STACK_OF(X) *a);\n";
         assert_eq!(String::from_utf8_lossy(&C.prepare(c.as_bytes())), c);
+    }
+
+    #[test]
+    fn calls_of_types_and_values_leave_the_functions_after_them() {
+        for name in ["D", "Make", "DECORATOR"] {
+            for calls in 1..3 {
+                let src = format!("{}X int f(int a);\nint g(int v)\n{{\n}}\n", format!("{name}(a, int, 0);\n").repeat(calls));
+                assert_eq!(symbols(&src), ["function f", "function g"], "{src}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_requires_clause_is_no_part_of_what_it_constrains() {
+        let clauses = [
+            "std::is_scalar_v<T>",
+            "::a::Small<T>",
+            "(sizeof(T) > 4)",
+            "Yes<T>::value && (N > 1) || Other<T>",
+            "requires (T t) { t.size(); }",
+            "requires { typename T::type; } && Small<T>",
+            "true",
+        ];
+        for clause in clauses {
+            for head in ["bool operator==(T a, S b)", "friend bool same(T a, S b)", "std::string name(T a)", "API S *made(T a)"] {
+                let src = format!("struct S {{\ntemplate<typename T>\nrequires {clause}\n{head} {{ return 0; }}\nint after();\n}};\nint last();\n");
+                let out = prepared(&src);
+                assert!(out.contains(&format!("requires {clause}\n")), "{out}");
+                assert_eq!(out.contains(head), !head.starts_with("API"), "{out}");
+                let found = symbols(&src);
+                assert_eq!((found.len(), found[0].as_str(), found[3].as_str()), (4, "struct S", "function last"), "{src}{found:?}");
+            }
+        }
+        let class = "template<typename T>\nrequires Small<T>\nclass API Box {\nint f();\n};\n";
+        assert_eq!(prepared(class), class.replace("API", "   "));
+    }
+
+    #[test]
+    fn an_if_around_specifiers_is_inside_the_declaration() {
+        let groups = [
+            ("#if A\nconstexpr\n#endif\n", "     \nconstexpr\n      \n"),
+            ("#if A\n#else\ninline\n#endif\n", "     \n     \ninline\n      \n"),
+            ("#ifdef A\nstatic inline\n#elif B\nstatic\n#endif\n", "        \nstatic inline\n       \n      \n      \n"),
+            ("#if A\n[[nodiscard]]\n#endif\n", "     \n[[nodiscard]]\n      \n"),
+        ];
+        for (group, left) in groups {
+            for before in ["", "template <class T>\n", "extern\n"] {
+                let src = format!("struct S {{\n{before}{group}int get(int a) {{ return a; }}\nint after();\n}};\n{group}int last(void);\n");
+                assert_eq!(prepared(&src), src.replace(group, left));
+                assert_eq!(symbols(&src), ["struct S", "method S::get", "method S::after", "function last"], "{src}");
+            }
+        }
+        let clause = "template <class T>\n#if A\nrequires Small<T>\n#endif\nint get(T a) { return 1; }\nint after();\n";
+        assert_eq!(symbols(clause), ["function get", "function after"]);
+        let header = "template <class T, enable_if<\n#if A\nBig<T>,\n#else\nSmall<T>,\n#endif\n#ifdef B\nOdd<T>,\n#endif\nYes<T> >::type = 0>\nexplicit operator T() const { return 1; }\n";
+        let src = format!("class S {{\n{header}int after();\n}};\n");
+        assert_eq!(symbols(&src), ["class S", "method S::operator T", "method S::after"], "{}", prepared(&src));
+        assert!(prepared(&src).contains("Big<T>,\n     \n         \n"));
+        let long = src.replace("Odd<T>,", &"Odd<T>,\n".repeat(40));
+        assert_eq!(symbols(&long), ["class S", "method S::operator T", "method S::after"]);
+        // With anything else in it a branch is an item, or part of an expression.
+        for kept in ["#if A\nstatic int a;\n#endif\nint b;\n", "int a = b >\n#if A\nC\n#else\nD\n#endif\n;\n", "#if A\n#endif\nint f();\n"] {
+            assert_eq!(prepared(kept), kept);
+        }
+    }
+
+    #[test]
+    fn a_macro_may_be_an_access_label() {
+        for (label, left) in
+            [("PRIVATE_UNLESS_TESTED:", ""), ("signals:", ""), ("public slots:", "public      :"), ("private Q_SLOTS :", "private         :")]
+        {
+            let src = format!(
+                "class A {{\n{label}\n  template <class T>\n  static bool f(T a, int b = 0) {{ return a; }}\n{label} // why\n  using U = int;\n  int g();\n}};\n"
+            );
+            assert_eq!(symbols(&src), ["class A", "method A::f", "type_alias A::U", "method A::g"], "{src}");
+            assert_eq!(prepared(&src), src.replace(label, &format!("{left:0$}", label.len())));
+        }
+        for kept in ["struct A {\nUINT : 3;\nint a : 2;\npublic:\nA() :\nb(1) {}\n};\n", "void f() {\nDONE:\nreturn;\n}\n", "enum E {\nA\n};\n"] {
+            assert_eq!(prepared(kept), kept);
+        }
     }
 
     #[test]
