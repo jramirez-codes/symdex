@@ -777,3 +777,78 @@ fn a_name_through_many_using_declarations() {
     repo.edit("c.h", &whole);
     check(&repo);
 }
+
+/// `fmt::detail::cast` is `detail::cast` in the index where a macro opened `fmt`.
+#[test]
+fn a_using_of_an_inner_namespace_of_one_that_a_macro_opened() {
+    let header = "#define BEGIN namespace fmt {\n#define END }\nBEGIN\n\
+                  namespace detail { int cast(int); struct big { static void s(); }; namespace in { void deep(int); } }\nint top(int);\nEND\n";
+    let real = "namespace real { namespace detail { int cast(int); } }\n";
+    let known = "namespace fmt { void other(); }\n";
+    // What else a header has, the source, what it calls, and how sure that is.
+    let cases = [
+        ("", "using fmt::detail::cast;\nvoid go() { cast(1); }\n", "detail::cast", 0.85),
+        ("", "namespace z { namespace detail { using fmt::detail::cast;\nvoid go() { cast(1); } } }\n", "detail::cast", 0.6),
+        ("", "namespace z { using ::fmt::detail::cast; }\nnamespace z { void go() { cast(1); } }\n", "detail::cast", 0.6),
+        ("", "void go() { using fmt::detail::cast; cast(1); }\n", "detail::cast", 0.6),
+        ("", "using a::fmt::detail::cast;\nvoid go() { cast(1); }\n", "detail::cast", 0.85),
+        ("", "namespace z { using a::b::fmt::detail::cast;\nvoid go() { cast(1); } }\n", "detail::cast", 0.6),
+        ("", "void go() { using fmt::detail::in::deep; deep(1); }\n", "detail::in::deep", 0.6),
+        ("", "using namespace fmt::detail;\nvoid go() { cast(1); }\n", "detail::cast", 0.85),
+        ("", "namespace d = fmt::detail;\nvoid go() { d::cast(1); }\n", "detail::cast", 0.6),
+        ("", "void go() { namespace f = fmt; f::detail::cast(1); }\n", "detail::cast", 0.6),
+        ("", "namespace z { using fmt::detail::cast; }\nvoid go() { z::cast(1); }\n", "detail::cast", 0.6),
+        // Beside a real namespace of the same inner name, whichever is meant.
+        (real, "namespace z { using fmt::detail::cast;\nvoid go() { cast(1); } }\n", "detail::cast", 0.6),
+        (real, "namespace z { using real::detail::cast;\nvoid go() { cast(1); } }\n", "real::detail::cast", 0.85),
+        // Where something does open `fmt`, and before a global one of the last name.
+        (known, "using fmt::detail::cast;\nvoid go() { cast(1); }\n", "detail::cast", 0.85),
+        (known, "namespace z { using fmt::detail::cast;\nvoid go() { cast(1); } }\n", "detail::cast", 0.6),
+        ("int cast(int);\n", "namespace z { using fmt::detail::cast;\nvoid go() { cast(1); } }\n", "detail::cast", 0.6),
+        // With no `detail::top`, the last name.
+        ("", "namespace z { using fmt::detail::top;\nvoid go() { top(1); } }\n", "top", 0.6),
+    ];
+    let calls = |files: &[(&str, &str)]| -> Vec<(String, f32)> {
+        let repo = Repo::new(files);
+        let from = ["m.cpp::go", "m.cpp::z::go", "m.cpp::z::detail::go"].into_iter().find(|f| repo.store.node(f).unwrap().is_some()).unwrap();
+        repo.store.edges_from(from, Some(EdgeKind::Calls), 100).unwrap().into_iter().map(|e| (e.to, e.confidence)).collect()
+    };
+    for (more, source, to, confidence) in cases {
+        let found = calls(&[("f.h", &format!("{header}{more}")), ("m.cpp", &format!("#include \"f.h\"\n{source}"))]);
+        assert_eq!(found, [(format!("f.h::{to}"), confidence)], "{more}{source}");
+    }
+    // What the file sees comes before the whole path where it doesn't.
+    let far = "namespace fmt { namespace detail { int cast(int) { return 1; } } }\n";
+    let source = "#include \"f.h\"\nnamespace z { using fmt::detail::cast;\nvoid go() { cast(1); } }\n";
+    assert_eq!(calls(&[("f.h", header), ("far.cpp", far), ("m.cpp", source)]), [("f.h::detail::cast".to_string(), 0.6)]);
+    let nothing = [
+        "using std::detail::cast;\nvoid go() { cast(1); }\n",
+        "void go() { using ::std::a::detail::cast; cast(1); }\n",
+        "namespace s = std;\nnamespace z { using s::detail::cast;\nvoid go() { cast(1); } }\n",
+        "namespace s = std;\nvoid go() { s::detail::cast(1); }\n",
+        "void go() { std::detail::cast(1); }\n",
+        // The last name alone isn't enough for an alias.
+        "namespace d = other::json;\nvoid go() { d::top(1); }\n",
+    ];
+    for source in nothing {
+        assert_eq!(calls(&[("f.h", header), ("m.cpp", &format!("#include \"f.h\"\n{source}"))]), [], "{source}");
+    }
+    assert_eq!(calls(&[("f.h", header), ("m.cpp", "void go() { using fmt::detail::cast; cast(1); }\n")]), []);
+}
+
+#[test]
+fn edits_to_an_inner_namespace_of_one_that_a_macro_opened() {
+    let inner = "OPEN\nnamespace detail { int cast(int); }\nCLOSE\n";
+    let source = "#include \"f.h\"\nnamespace z { using fmt::detail::cast;\nvoid go() { cast(1); } }\n";
+    let mut repo = Repo::new(&[("f.h", inner), ("m.cpp", source), ("g.h", "int g;\n")]);
+    assert_eq!(repo.calls("m.cpp::z::go"), ["f.h::detail::cast"]);
+    repo.edit("f.h", "namespace fmt { namespace detail { int cast(int); } }\n");
+    assert_eq!(repo.calls("m.cpp::z::go"), ["f.h::fmt::detail::cast"]);
+    repo.edit("f.h", "OPEN\nint cast(int);\nCLOSE\n");
+    assert_eq!(repo.calls("m.cpp::z::go"), ["f.h::cast"]);
+    repo.edit("g.h", inner);
+    repo.edit("f.h", "#include \"g.h\"\nint cast(int);\n");
+    assert_eq!(repo.calls("m.cpp::z::go"), ["g.h::detail::cast"]);
+    repo.edit("f.h", "int other;\n");
+    assert!(repo.calls("m.cpp::z::go").iter().all(|to| to != "g.h::cast"));
+}

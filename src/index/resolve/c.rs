@@ -13,7 +13,8 @@
 //!    (a method only from inside a class, whichever file declares it). `this->f` looks in
 //!    the enclosing scopes, then like `obj.f`, which means any method. A path `a::f` is looked
 //!    for in the enclosing scopes and the open namespaces, then as the end of a longer name; a
-//!    path nothing matches makes no edge, so `std::move` is never some unrelated `move`.
+//!    path nothing matches makes no edge, so `std::move` is never some unrelated `move`. A
+//!    `using` or alias of `a::b::f` may also mean `b::f` where a macro opened `a` ([`View::settle`]).
 //! 3. The nearest of those: in the reference's file, else in the files it sees, else any.
 //! 4. A declaration stands for its definition. A prototype in a header is what an includer
 //!    sees, but the code it means is in a source file nothing includes, so each entity (one
@@ -154,6 +155,12 @@ enum Set<'p, 'a> {
     Every(&'p Group<'a>, Which),
 }
 
+impl Set<'_, '_> {
+    fn is_empty(&self) -> bool {
+        matches!(self, Set::These(none) if none.is_empty())
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Which {
     Any,
@@ -180,7 +187,7 @@ enum Found {
     Path,
     /// By a path that leaves out an outer namespace.
     Suffix,
-    /// At global scope, though a using-declaration says it is in a namespace.
+    /// Without the outer namespaces that a using-declaration or alias says it is in.
     Unspaced,
 }
 
@@ -369,11 +376,11 @@ impl<'r, 'a> View<'r, 'a> {
         }
 
         let hits = self.find(pool, site.outermost(name), site, types);
+        if !hits.declared.is_empty() {
+            return self.settle(pool, hits, Found::Unspaced, true, types);
+        }
         if !hits.found.is_empty() {
             return (self.all_of(hits.found, types), Found::Name);
-        }
-        if !hits.declared.is_empty() {
-            return self.unfound(pool, name, &hits.declared, true, types);
         }
 
         // An inherited method is called bare only from inside a class.
@@ -407,30 +414,52 @@ impl<'r, 'a> View<'r, 'a> {
     /// What using-declarations in `scope` of `name` in one of `modules` mean.
     fn used<'p, M: AsRef<str>>(&self, pool: &'p Pool<'a>, name: &str, scope: &str, modules: &[M], site: &Site, types: bool) -> (Set<'p, 'a>, Found) {
         let starts = modules.iter().flat_map(|m| self.starts(scope, m.as_ref(), name, site)).collect();
-        let hits = self.find(pool, starts, site, types);
-        if !hits.found.is_empty() {
-            return (self.all_of(hits.found, types), Found::Name);
-        }
-        let mut declared: Vec<String> = modules.iter().map(|m| join(&self.usings.unalias(scope, m.as_ref(), &self.visible).1, name)).collect();
-        declared.extend(hits.declared);
+        let mut hits = self.find(pool, starts, site, types);
+        hits.declared.extend(modules.iter().map(|m| join(&self.usings.unalias(scope, m.as_ref(), &self.visible).1, name)));
         // In a block or a namespace, it is of a namespace.
         let of_namespace = scope == site.scopes[0] || !self.usings.is_class(scope);
-        self.unfound(pool, name, &declared, of_namespace, types)
+        // At file scope the name is as good as declared there.
+        let unspaced = if scope.is_empty() { Found::Name } else { Found::Unspaced };
+        self.settle(pool, hits, unspaced, of_namespace, types)
     }
 
-    /// What `name` means when using-declarations say it is one of `declared`, of a namespace or
-    /// else of a class, and none is indexed under that name.
-    fn unfound<'p>(&self, pool: &'p Pool<'a>, name: &str, declared: &[String], of_namespace: bool, types: bool) -> (Set<'p, 'a>, Found) {
-        let ending = self.ending(pool, declared, types);
-        if !matches!(&ending, Set::These(none) if none.is_empty()) {
-            return (ending, Found::Name);
+    /// What a name means when using-declarations say it is one of `hits.declared`, of a namespace or
+    /// else of a class, and `hits.found` is what there is under those names.
+    ///
+    /// A macro may have opened the outer namespaces, or closed them early, which the index doesn't
+    /// know. What the file sees under the rest of the path comes before what it doesn't see, and
+    /// was found as `unspaced` says; at global scope only what is of a namespace, and nothing else has.
+    fn settle<'p>(&self, pool: &'p Pool<'a>, hits: Candidates<'p, 'a>, unspaced: Found, of_namespace: bool, types: bool) -> (Set<'p, 'a>, Found) {
+        let Candidates { found, declared } = hits;
+        if !found.iter().any(|group| self.sees(group)) {
+            let inner: Vec<_> = declared.iter().filter_map(|path| self.inner(pool, path, types)).collect();
+            if !inner.is_empty() {
+                return (self.all_of(inner, types), unspaced);
+            }
         }
-        // A macro may have opened the namespace, which puts its names at global scope in the
-        // index. Nobody opens `std` that way.
-        match self.named(pool, name, types).filter(|global| self.sees(global)) {
-            Some(global) if of_namespace && !declared.iter().any(|path| in_std(path)) => (Set::Every(global, Which::Any), Found::Unspaced),
-            _ => (ending, Found::Name),
+        if !found.is_empty() {
+            return (self.all_of(found, types), Found::Name);
         }
+        let ending = self.ending(pool, &declared, types);
+        let last = |path: &String| self.named(pool, last_segment(path), types).filter(|global| self.sees(global));
+        if ending.is_empty()
+            && of_namespace
+            && !declared.iter().any(|path| in_std(path))
+            && let Some(global) = declared.first().and_then(last)
+        {
+            return (Set::Every(global, Which::Any), unspaced);
+        }
+        (ending, Found::Name)
+    }
+
+    /// What the file sees under the longest end of `path` that has a scope in it: `b::f` of
+    /// `a::b::f`. Nobody opens `std` with a macro.
+    fn inner<'p>(&self, pool: &'p Pool<'a>, path: &str, types: bool) -> Option<&'p Group<'a>> {
+        if in_std(path) {
+            return None;
+        }
+        let ends = path.match_indices("::").map(|(at, _)| &path[at + 2..]).filter(|end| end.contains("::"));
+        ends.filter_map(|end| self.named(pool, end, types)).find(|group| self.sees(group))
     }
 
     /// Where to look for `name` in `module`, written in `scope`.
@@ -482,8 +511,15 @@ impl<'r, 'a> View<'r, 'a> {
             return (self.all_of(hits.found, types), Found::Path);
         }
         // Else what a using-declaration in the scope named says it is.
+        let used = real != path || !hits.declared.is_empty();
         let paths = if hits.declared.is_empty() { vec![target] } else { hits.declared };
-        (self.ending(pool, &paths, types), Found::Suffix)
+        let ending = self.ending(pool, &paths, types);
+        if ending.is_empty() && used {
+            // An alias or using-declaration of what a macro opened; here the last name alone would be
+            // too little to go by: `namespace b = boost::json;` and some global `parse`.
+            return self.settle(pool, Candidates { found: Vec::new(), declared: paths }, Found::Unspaced, false, types);
+        }
+        (ending, Found::Suffix)
     }
 
     /// The classes a `TEST_F` of `fixture` is in: the fixture, or what it is another name for.
@@ -681,7 +717,7 @@ impl Names for Named<'_, '_, '_, '_> {
     }
 
     fn matters(&self, qual_name: &str) -> bool {
-        in_std(qual_name) || self.pool.ending(qual_name).is_some()
+        in_std(qual_name) || self.pool.ending(qual_name).is_some() || self.view.inner(self.pool, qual_name, self.types).is_some()
     }
 
     fn key(&self) -> String {
@@ -718,7 +754,7 @@ impl Names for Types<'_, '_> {
     }
 }
 
-/// Whether `path` starts in `std`.
+/// Whether `path` starts in `std`, whose names are never somewhere else.
 fn in_std(path: &str) -> bool {
     split_first(path.trim_start_matches("::")).0 == "std"
 }
