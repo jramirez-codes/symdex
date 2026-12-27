@@ -918,6 +918,11 @@ struct Code<'s> {
     scope: Vec<Scope>,
     /// Whether a preprocessor line comes between each token and the one before.
     after_directive: Vec<bool>,
+    /// The `}` of each `{`.
+    closing: Vec<Option<usize>>,
+    /// What stands where the grammar can't read it: what a C file holds for C++ alone, which is in
+    /// none of the above, and the `#define` and `#undef` lines between an initializer's braces.
+    foreign: Vec<Range<usize>>,
 }
 
 /// What the braces around a token make of it, as far as their heads tell.
@@ -925,6 +930,8 @@ struct Code<'s> {
 struct Scope {
     /// The file, a namespace or a type, where no statement can stand.
     declarations: bool,
+    /// The file, a namespace or an `extern "C"` block, and not a type.
+    outside: bool,
     /// The token naming the class, struct or union around.
     class: Option<usize>,
 }
@@ -967,6 +974,13 @@ fn is_qualifier(word: &[u8]) -> bool {
             | b"__vectorcall"
             | b"__clrcall"
     )
+}
+
+/// Whether a directive, without its `#`, opens a branch that only a C++ compiler reads.
+fn is_for_cpp(directive: &[u8]) -> bool {
+    let text: Vec<u8> = directive.iter().copied().filter(|b| !b.is_ascii_whitespace() && !matches!(b, b'(' | b')')).collect();
+    let rest = text.strip_prefix(b"ifdef__cplusplus").or_else(|| text.strip_prefix(b"ifdefined__cplusplus"));
+    rest.is_some_and(|rest| !rest.first().is_some_and(|&b| is_word_byte(b)) && !rest.contains(&b'|'))
 }
 
 /// Whether a word that isn't spelled like a macro reads as an annotation: `__init`, and not
@@ -1059,8 +1073,13 @@ impl<'s> Code<'s> {
         let mut directive = false;
         // The `#if`, `#else`, `#elif` and `#endif` lines, by the token each comes before.
         let mut branches = Vec::new();
+        let mut foreign = Vec::new();
+        let mut defines = Vec::new();
+        // How many `#if`s are open inside an `#ifdef __cplusplus` of a C file, itself included.
+        let mut skipped = 0;
         for &t in all {
             match t.what {
+                Lexeme::Word | Lexeme::Punct | Lexeme::Literal if skipped > 0 => foreign.push(t.start..t.end),
                 Lexeme::Word | Lexeme::Punct | Lexeme::Literal => {
                     tokens.push(t);
                     after_directive.push(directive);
@@ -1070,17 +1089,42 @@ impl<'s> Code<'s> {
                     directive = true;
                     let line = src[t.start + 1..t.end].trim_ascii_start();
                     let word = &line[..line.iter().position(|&b| !is_word_byte(b)).unwrap_or(line.len())];
+                    if matches!(word, b"define" | b"undef") {
+                        defines.push((tokens.len(), t.start..t.end));
+                    }
                     if matches!(word, b"if" | b"ifdef" | b"ifndef" | b"else" | b"elif" | b"elifdef" | b"elifndef" | b"endif") {
                         branches.push((tokens.len(), word[0] == b'i', word == b"endif"));
+                        skipped = match skipped {
+                            0 => usize::from(!cpp && is_for_cpp(line)),
+                            1 if word[0] == b'e' => 0,
+                            _ if word[0] == b'i' => skipped + 1,
+                            _ => skipped - usize::from(word == b"endif"),
+                        };
                     }
                 }
                 Lexeme::LineComment | Lexeme::BlockComment => {}
             }
         }
-        let mut code = Code { src, cpp, partner: vec![None; tokens.len()], scope: Vec::new(), after_directive, tokens };
-        let mut open = Vec::new();
+        let mut code = Code {
+            src,
+            cpp,
+            partner: vec![None; tokens.len()],
+            scope: Vec::new(),
+            after_directive,
+            closing: vec![None; tokens.len()],
+            foreign,
+            tokens,
+        };
+        code.foreign.extend(code.in_initializers(defines));
+        let (mut open, mut braces) = (Vec::new(), Vec::new());
         for i in 0..code.tokens.len() {
             match code.text(i) {
+                b"{" => braces.push(i),
+                b"}" => {
+                    if let Some(o) = braces.pop() {
+                        code.closing[o] = Some(i);
+                    }
+                }
                 b"(" => open.push(i),
                 b")" => {
                     if let Some(o) = open.pop() {
@@ -1090,7 +1134,7 @@ impl<'s> Code<'s> {
                 _ => {}
             }
         }
-        let file = Scope { declarations: true, class: None };
+        let file = Scope { declarations: true, outside: true, class: None };
         let mut around = vec![file];
         // Where the head of the next `{` starts.
         let mut head = 0;
@@ -1123,15 +1167,36 @@ impl<'s> Code<'s> {
         code
     }
 
+    /// Which of the lines, each with the token it comes before, are in `= { ... }`.
+    fn in_initializers(&self, lines: Vec<(usize, Range<usize>)>) -> Vec<Range<usize>> {
+        let mut depth = 0u32;
+        let mut lines = lines.into_iter().peekable();
+        let mut found = Vec::new();
+        for i in 0..self.tokens.len() {
+            while let Some((_, line)) = lines.next_if(|line| line.0 <= i) {
+                found.extend((depth > 0).then_some(line));
+            }
+            match self.text(i) {
+                b"{" if depth > 0 || i > 0 && self.text(i - 1) == b"=" => depth += 1,
+                b"}" => depth = depth.saturating_sub(1),
+                // None is in an initializer: braces that `#if` leaves open end here.
+                b";" => depth = 0,
+                _ => {}
+            }
+        }
+        found
+    }
+
     /// The scope a `{` at `brace` opens, given the tokens from `head` on before it.
     fn opened(&self, head: usize, brace: usize) -> Scope {
-        let mut scope = Scope { declarations: false, class: None };
+        let mut scope = Scope { declarations: false, outside: false, class: None };
         let mut keyed = false;
         let mut i = head;
         while i < brace {
             match self.text(i) {
-                b"namespace" | b"extern" | b"enum" => scope.declarations = true,
-                b"class" | b"struct" | b"union" => (keyed, scope.declarations) = (true, true),
+                b"namespace" | b"extern" => (scope.declarations, scope.outside) = (true, true),
+                b"enum" => (scope.declarations, scope.outside) = (true, false),
+                b"class" | b"struct" | b"union" => (keyed, scope.declarations, scope.outside) = (true, true, false),
                 b":" if keyed && self.text(i + 1) != b":" && self.text(i - 1) != b":" => keyed = false,
                 b"final" => keyed = false,
                 // A macro's arguments are not a parameter list.
@@ -1140,7 +1205,7 @@ impl<'s> Code<'s> {
                 {
                     i = self.partner[i + 1].unwrap_or(i);
                 }
-                b"(" => return Scope { declarations: false, class: None },
+                b"(" => return Scope { declarations: false, outside: false, class: None },
                 _ if keyed && self.is_word(i) => scope.class = Some(i),
                 _ => {}
             }
@@ -1859,6 +1924,84 @@ impl<'s> Code<'s> {
         (ends_line && unreadable && !self.is_constructor(i) && !matches!(self.text(close + 1), b";" | b"{")).then_some(close)
     }
 
+    /// The first and last token of the macro's call at `i`, if it is an item of its own with no `;` after it:
+    /// `IMPLEMENT(T)` on its own lines, or the `END(T)` of `} END(T)`, and then another item. With
+    /// no type before it and no body after it, a macro is all it can be, however it is spelled.
+    fn unclosed_call(&self, i: usize, claimed: &[bool]) -> Option<(usize, usize)> {
+        if i + 1 >= self.tokens.len() {
+            return None;
+        }
+        let word = self.text(i);
+        let own_word = is_operator_word(word) || is_qualifier(word) || is_builtin_type(word) || follows_parameters(word);
+        if !self.is_word(i) || own_word || self.text(i + 1) != b"(" || claimed[i] {
+            return None;
+        }
+        let close = self.partner[i + 1]?;
+        let ends = self.tokens.get(close + 1).is_none_or(|next| self.is_word(close + 1) && next.line != self.tokens[close].line);
+        let own = (self.starts_line(i) || self.text(i - 1) == b"}") && !self.after_directive[i + 1..=close].contains(&true);
+        (ends && own && self.old_parameters(i + 1).is_none() && self.around_type(i).is_none()).then_some((i, close))
+    }
+
+    /// The last token of the table that starts at `i` in a C file with a call of two arguments or
+    /// more: `SEQUENCE(T, cb) = { ... } SEQUENCE_END(T)`. With one, the grammar reads a type.
+    fn table_end(&self, i: usize, claimed: &[bool]) -> Option<usize> {
+        if self.cpp || !self.is_word(i) || self.text(i + 1) != b"(" {
+            return None;
+        }
+        let close = self.partner[i + 1].filter(|&c| self.text(c + 1) == b"=" && self.text(c + 2) == b"{")?;
+        let mut at = i + 2;
+        while at < close && self.text(at) != b"," {
+            at = if self.text(at) == b"(" { self.partner[at]? } else { at } + 1;
+        }
+        let end = self.closing[close + 2].filter(|_| at < close)?;
+        let call = self.unclosed_call(end + 1, claimed).map(|(_, last)| last);
+        let closed = || self.partner.get(end + 2).copied().flatten().filter(|&c| self.is_word(end + 1) && self.text(c + 1) == b";").map(|c| c + 1);
+        Some(call.or_else(closed).unwrap_or(end + usize::from(self.text(end + 1) == b";")))
+    }
+
+    /// R8: calls in a row with no `;` after them, from which neither grammar surely finds its way
+    /// back: the C one takes `IMPLEMENT(T)\nIMPLEMENT(U)\nint *f(void) {` for one function. The
+    /// first and last tokens of those to close: in C all, and also the one after a table's `}`; in
+    /// C++, which reads one of them well, the last.
+    fn unclosed_calls(&self, claimed: &[bool]) -> Vec<(usize, usize)> {
+        let mut found = Vec::new();
+        let mut i = 0;
+        while i < self.tokens.len() {
+            let after_brace = i > 0 && self.text(i - 1) == b"}";
+            // `TEMPLATE(T) =\n  TYPE(0, T)\nTEMPLATE_END(T)`: a table of one call.
+            let after_value = i > 0
+                && self.text(i - 1) == b")"
+                && self.partner[i - 1].is_some_and(|open| open >= 3 && self.text(open - 2) == b"=" && self.text(open - 3) == b")");
+            let mut run = Vec::new();
+            if self.scope[i].outside && (i == 0 || after_brace || after_value || matches!(self.text(i - 1), b";" | b"{")) {
+                let table = after_value || after_brace && !self.starts_line(i);
+                let mut tables = false;
+                loop {
+                    if let Some(last) = self.table_end(i, claimed) {
+                        run.push((i, last));
+                        i = last + 1;
+                        tables = true;
+                    } else if let Some((first, close)) = self.unclosed_call(i, claimed) {
+                        run.push((first, close));
+                        i = close + 1;
+                    } else if self.is_alone(i) {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if !table && !tables && run.len() < 2 {
+                    run.clear();
+                } else if self.cpp {
+                    run = if run.len() < 2 { Vec::new() } else { run.split_off(run.len() - 1) };
+                }
+            }
+            found.extend(run);
+            i += 1;
+        }
+        found
+    }
+
     /// R2: lines holding only a macro, between two declarations. The ranges of tokens to blank.
     /// A word that [`Code::declaration`] read as part of a head is that rule's to judge.
     fn lone_macros(&self, claimed: &[bool]) -> Vec<(usize, usize)> {
@@ -1937,13 +2080,14 @@ fn is_export(word: &[u8]) -> bool {
     last.ends_with(b"API") || last.ends_with(b"EXPORT") || matches!(last, b"EXPORTS" | b"DLL" | b"VISIBLE" | b"VISIBILITY" | b"IMPORT")
 }
 
-/// Overwrite with spaces the macros the grammar can't read past, by the rules R1 to R6 named
-/// on their matchers, so that what is around them still parses. Nothing moves. A macro that may
-/// be a type, or a call, is left: a wrong blank loses a symbol, which is worse.
+/// Overwrite with spaces the macros the grammar can't read past, by the rules R1 to R8 named
+/// on their matchers, so that what is around them still parses. Nothing moves; the `;` that R8
+/// adds takes the place of a byte of the call. A macro that may be a type, or a call, is left: a
+/// wrong blank loses a symbol, which is worse.
 fn blank_macros(src: &[u8], cpp: bool) -> Cow<'_, [u8]> {
     let all = lex(src);
     let code = Code::new(src, &all, cpp);
-    let mut blank: Vec<Range<usize>> = Vec::new();
+    let mut blank: Vec<Range<usize>> = code.foreign.clone();
     let mut tokens = |first: usize, last: usize| blank.push(code.tokens[first].start..code.tokens[last].end);
     let mut claimed = vec![false; code.tokens.len()];
     // Where the last head read ends: none starts inside it.
@@ -1993,10 +2137,26 @@ fn blank_macros(src: &[u8], cpp: bool) -> Cow<'_, [u8]> {
     for (first, last) in code.lone_macros(&claimed) {
         tokens(first, last);
     }
-    if blank.is_empty() {
+    let unclosed = code.unclosed_calls(&claimed);
+    if blank.is_empty() && unclosed.is_empty() {
         return Cow::Borrowed(src);
     }
     let mut out = src.to_vec();
+    let mut put = Vec::new();
+    for (first, close) in unclosed {
+        if cpp {
+            let (open, end) = (code.tokens[first + 1], code.tokens[close]);
+            // `NAME(T)` becomes `NAME( );`, on the lines it was on.
+            if let Some(last) = (open.end..end.start).rev().find(|&at| !matches!(src[at], b'\n' | b'\r')) {
+                blank.push(open.end..last);
+                put.extend([(last, b')'), (end.start, b';')]);
+            }
+        } else {
+            // No edge comes from a call there. What stands before it, as a table does, ends here.
+            blank.extend(code.tokens[first..=close].iter().map(|t| t.start..t.end));
+            put.push((code.tokens[first].start, b';'));
+        }
+    }
     // Ranges from different rules may overlap; each byte is written once all the same.
     blank.sort_by_key(|r| r.start);
     let mut done = 0;
@@ -2007,6 +2167,9 @@ fn blank_macros(src: &[u8], cpp: bool) -> Cow<'_, [u8]> {
             }
         }
         done = done.max(range.end);
+    }
+    for (at, b) in put {
+        out[at] = b;
     }
     Cow::Owned(out)
 }
@@ -2947,5 +3110,100 @@ mod tests {
             "local ATTR unsigned int f(int x) { return x; }\nlocal int g(void);\nlocal ATTR void h(void) { }\n",
             &["function f", "function g", "function h"],
         );
+    }
+
+    #[test]
+    fn a_function_after_tables_and_calls_without_semicolons_is_found() {
+        let table = |name: &str, end: &str| {
+            format!("ASN1_SEQUENCE({name}) = {{\n  ASN1_OPT({name}, a, B),\n  ASN1_OPT({name}, e, C),\n}} ASN1_SEQUENCE_END({name}){end}\n")
+        };
+        let implement = "IMPLEMENT_FUNCTIONS(NN)\n";
+        let before = [
+            table("NN", ""),
+            table("NN", ";"),
+            table("NN", "") + implement,
+            table("NN", ";") + implement,
+            table("NN", "") + implement + "\n" + &table("MM", "") + implement,
+            table("NN", "") + "\n" + implement + "IMPLEMENT_DUP(\n  NN,\n  MM)\n" + &table("MM", ";"),
+            implement.repeat(2),
+            implement.repeat(3) + "DEFINE_STACK_OF(NN)\n",
+            "ASN1_TEMPLATE(NN) =\n  ASN1_EX(0, NN)\nASN1_TEMPLATE_END(NN)\n".to_string() + implement,
+        ];
+        for file in ["a.c", "a.h", "a.cpp"] {
+            for before in &before {
+                for head in ["int find(int a)", "static void *find(const T *m,\n    const char *value)", "API DWORD find(void)", "API T *find(T *p)"]
+                {
+                    let found = index(file, &format!("{before}{head} {{\n  mark(1);\n}}\nvoid mark(int a) {{ }}\n"));
+                    let functions: Vec<_> = found.nodes.iter().filter(|n| n.kind == NodeKind::Function).map(|n| n.qual_name.as_str()).collect();
+                    assert_eq!(functions, ["find", "mark"], "{file}: {before}{head}");
+                    assert!(found.refs.iter().any(|r| r.kind == EdgeKind::Calls && r.name == "mark"), "{file}: {before}{head}");
+                }
+            }
+        }
+        in_each("DECLARE(NN)\nDECLARE(MM)\nAPI OLD T *dup(T *p);\nint after(int x);\n", &["function dup", "function after"]);
+    }
+
+    #[test]
+    fn only_a_call_that_is_an_item_of_its_own_is_closed() {
+        let unchanged = [
+            "enum E {\n  ITEM(a)\n  ITEM(b)\n  LAST\n};\n",
+            "struct S {\n  FIELD(a)\n  FIELD(b)\n  int x;\n};\n",
+            "const char s[] =\n  PART(a)\n  PART(b)\n  PART(c);\n",
+            "void f(int a) {\n  CHECK(a)\n  CHECK(b)\n  g(a);\n}\n",
+            "REGISTER(a);\nREGISTER(b);\nint x;\n",
+            "TEST(Foo, Bar)\n{ run(); }\n",
+        ];
+        for language in [&C, &CPP] {
+            for src in unchanged {
+                assert_eq!(String::from_utf8_lossy(&language.prepare(src.as_bytes())), src);
+            }
+        }
+        let calls = "REGISTER(\r\n  a, b\r\n)\r\nREGISTER(b)\r\nint x;\r\n";
+        assert_eq!(String::from_utf8_lossy(&C.prepare(calls.as_bytes())), ";        \r\n      \r\n \r\n;          \r\nint x;\r\n");
+        assert_eq!(prepared("REGISTER(aa)\nREGISTER(bb)\nint x;\n"), "REGISTER(aa)\nREGISTER( );\nint x;\n");
+    }
+
+    #[test]
+    fn a_function_after_tables_with_a_callback_is_found() {
+        let table = |end: &str| format!("SEQUENCE_cb(NN, check) = {{\n  OPT(NN, a, B),\n  {{1, 2}},\n}} SEQUENCE_END_cb(NN, NN){end}\n");
+        let plain = "SEQUENCE_cb(NN, check) = {\n  OPT(NN, a, B),\n};\n".to_string();
+        let befores = [table(""), table(";"), table("") + "\nIMPLEMENT(NN)\nIMPLEMENT_DUP(NN)\n", table("") + &table(""), plain];
+        for before in befores {
+            for head in ["int find(int a)", "static void *find(const T *m)", "API T *find(T *p)"] {
+                let src = format!("int first(void) {{ return 1; }}\n{before}{head} {{\n  mark(1);\n}}\nvoid mark(int a) {{ }}\n");
+                let found = index("a.c", &src);
+                let functions: Vec<_> = found.nodes.iter().filter(|n| n.kind == NodeKind::Function).map(|n| n.qual_name.as_str()).collect();
+                assert_eq!(functions, ["first", "find", "mark"], "{before}{head}");
+            }
+        }
+    }
+
+    #[test]
+    fn what_a_c_file_holds_for_cpp_alone_is_read_past() {
+        for (open, close) in [
+            ("#ifdef __cplusplus", "#endif"),
+            ("#if defined(__cplusplus)", "#endif"),
+            ("# if defined __cplusplus && __cplusplus > 1", "#else\n#endif"),
+        ] {
+            let src = format!(
+                "{open}\nextern \"C\" {{\nnamespace n {{\n#if X\n#endif\n{close}\nint f(void) {{ return g(); }}\n{open}\n}}\n}}\n{close}\nint after(void);\n"
+            );
+            assert_eq!(symbols_in("a.c", &src), ["function f", "function after"], "{src}");
+        }
+        // The C branch, and one that C may take too, are the file's.
+        let branches = "#ifdef __cplusplus\nclass A;\n#else\nint f(void);\n#endif\n#if defined(__cplusplus) || defined(X)\nint g(void);\n#endif\n#ifdef __cplusplus_x\nint h(void);\n#endif\n";
+        assert_eq!(symbols_in("a.c", branches), ["function f", "function g", "function h"]);
+        assert_eq!(symbols("#ifdef __cplusplus\nnamespace n { int f(); }\n#endif\n"), ["module n", "function n::f"]);
+    }
+
+    #[test]
+    fn a_define_among_an_initializers_values_leaves_what_follows() {
+        let src =
+            "static const node_t all[] = {\n#define OP(m) {NAME(#m), CHILD(named, m##_x)},\nEVERY_ONE\n#undef OP\n  {NAME(\"r\"), CTL(r)}\n};\n";
+        for file in ["a.c", "a.h", "a.cpp"] {
+            let found = symbols_in(file, &format!("{src}int after(void) {{ return 1; }}\n#define LATER 1\n"));
+            assert_eq!(found.len(), 3, "{file}: {found:?}");
+            assert!(found[0].ends_with(" all") && found[1] == "function after" && found[2] == "macro LATER", "{file}: {found:?}");
+        }
     }
 }
