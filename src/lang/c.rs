@@ -1027,6 +1027,46 @@ fn is_type_like(word: &[u8]) -> bool {
     is_builtin_type(word) || word.ends_with(b"_t") || word.first().is_some_and(u8::is_ascii_uppercase) && word.iter().any(u8::is_ascii_lowercase)
 }
 
+/// A plain name in place of a word that is a keyword, or means something, in C++ only; each has its
+/// own, so that two are the same name only where they were. C23 has `constexpr`, `bool` and the like.
+fn plain_in_c(word: &[u8]) -> Option<&'static [u8]> {
+    Some(match word {
+        b"template" => b"template_",
+        b"class" => b"class_",
+        b"namespace" => b"namespace_",
+        b"typename" => b"typename_",
+        b"using" => b"using_",
+        b"operator" => b"operator_",
+        b"new" => b"new_",
+        b"delete" => b"delete_",
+        b"friend" => b"friend_",
+        b"virtual" => b"virtual_",
+        b"public" => b"public_",
+        b"private" => b"private_",
+        b"protected" => b"protected_",
+        b"explicit" => b"explicit_",
+        b"concept" => b"concept_",
+        b"requires" => b"requires_",
+        b"this" => b"this_",
+        b"try" => b"try_",
+        b"catch" => b"catch_",
+        b"throw" => b"throw_",
+        b"mutable" => b"mutable_",
+        b"export" => b"export_",
+        b"final" => b"final_",
+        b"override" => b"override_",
+        b"noexcept" => b"noexcept_",
+        b"decltype" => b"decltype_",
+        b"typeid" => b"typeid_",
+        b"consteval" => b"consteval_",
+        b"constinit" => b"constinit_",
+        b"co_return" => b"co_return_",
+        b"co_await" => b"co_await_",
+        b"co_yield" => b"co_yield_",
+        _ => return None,
+    })
+}
+
 /// Words a `(` may follow that do not name a function.
 fn is_operator_word(word: &[u8]) -> bool {
     matches!(
@@ -1214,18 +1254,15 @@ impl<'s> Code<'s> {
         scope
     }
 
-    /// The text of token `i`, empty past the end.
+    /// The text of token `i`, empty past the end. In a C file a word that only C++ keeps for
+    /// itself is given as another one, so that every rule reads it as the name it is there.
     fn text(&self, i: usize) -> &'s [u8] {
-        self.tokens.get(i).map_or(b"", |t| &self.src[t.start..t.end])
+        let word = self.tokens.get(i).map_or(b"".as_slice(), |t| &self.src[t.start..t.end]);
+        if self.cpp { word } else { plain_in_c(word).unwrap_or(word) }
     }
 
     fn is_word(&self, i: usize) -> bool {
         self.tokens.get(i).is_some_and(|t| t.what == Lexeme::Word && !self.src[t.start].is_ascii_digit())
-    }
-
-    /// Whether what follows the C++ keyword at `i` shows that it is a name: C has `T new, *old;`.
-    fn is_declared(&self, i: usize) -> bool {
-        matches!(self.text(i + 1), b";" | b"," | b"=" | b"[" | b")")
     }
 
     fn starts_line(&self, i: usize) -> bool {
@@ -1369,7 +1406,7 @@ impl<'s> Code<'s> {
                     at += 1;
                 }
                 _ if !self.is_word(at) => break,
-                word if is_statement_word(word) && !(matches!(word, b"new" | b"delete") && self.is_declared(at)) => {
+                word if is_statement_word(word) => {
                     // `TAIL return x;`: the grammar can't read past a macro before a statement.
                     let macros = !words.is_empty() && calls.is_empty() && words.iter().all(|&w| is_macro(self.text(w)));
                     let blanked = words.iter().map(|&w| (w, w)).collect();
@@ -1888,7 +1925,7 @@ impl<'s> Code<'s> {
         }
         let opens = || self.is_word(end + 2) && matches!(self.text(end + 3), b"{" | b":");
         match self.text(end + 1) {
-            b"template" | b"namespace" | b"typedef" | b"using" => !self.is_declared(end + 1),
+            b"template" | b"namespace" | b"typedef" | b"using" => true,
             b"class" | b"struct" | b"union" | b"enum" => opens(),
             _ => false,
         }
@@ -3412,5 +3449,108 @@ mod tests {
         }
         assert_eq!(symbols_in("a.c", "CONF_VALUE template;\nint after(void);\n"), ["variable template", "function after"]);
         assert_eq!(symbols("API template <class T> T f(T x);\nTAIL namespace n { int g(); }\n"), ["function f", "module n", "function n::g"]);
+    }
+
+    #[test]
+    fn a_word_that_is_a_keyword_in_cpp_only_is_a_name_in_c() {
+        let words = [
+            "template",
+            "class",
+            "namespace",
+            "typename",
+            "using",
+            "operator",
+            "new",
+            "delete",
+            "friend",
+            "virtual",
+            "public",
+            "private",
+            "protected",
+            "explicit",
+            "concept",
+            "requires",
+            "this",
+            "try",
+            "catch",
+            "throw",
+            "mutable",
+            "export",
+            "final",
+            "override",
+            "noexcept",
+            "decltype",
+            "typeid",
+            "consteval",
+            "constinit",
+            "co_return",
+            "co_await",
+            "co_yield",
+        ];
+        // What the same source gives with an ordinary name, but for that name, and what is left for the parser.
+        let seen = |src: &str, word: &str| {
+            let found = index("a.c", src);
+            let plain = |name: &str| if name == word { "NAME".to_string() } else { name.to_string() };
+            let nodes: Vec<_> = found.nodes.iter().map(|n| (n.kind, plain(&n.qual_name))).collect();
+            let refs: Vec<_> = found.refs.iter().map(|r| (r.kind, plain(&r.name))).collect();
+            let text = String::from_utf8_lossy(&C.prepare(src.as_bytes())).replace(word, "NAME");
+            (nodes, refs, text)
+        };
+        let forms = [
+            "CONF_VALUE @;",
+            "CONF_VALUE @, *value;",
+            "CONF_VALUE a, @;",
+            "CONF_VALUE *@ = 0;",
+            "static CONF_VALUE @[2];",
+            "const CONF_VALUE @ = {0};",
+            "conf_t @;",
+            "struct st @, *old;",
+            "STACK_OF(X) *@;",
+        ];
+        let file_forms = [
+            "typedef CONF_VALUE @;",
+            "typedef STACK_OF(X) @;",
+            "API CONF_VALUE *@(int x);",
+            "API int @(CONF_VALUE a) { return g(a); }",
+            "CONF_VALUE @(void) { return 0; }",
+            "int WINAPI @(int x);",
+            "CONF_VALUE\n@(int x) { return 0; }",
+            "API CONF_VALUE *f(CONF_VALUE *@, int b);",
+            "int f(CONF_VALUE @) { return g(@); }",
+            "int f(@, b)\n  CONF_VALUE @;\n  int b;\n{ return g(b); }",
+            "struct st { CONF_VALUE @; CONF_VALUE *b, @2; int (*@3)(int x); };",
+            "struct @ { int a; };\nstruct @ *f(struct @ *x);",
+            "enum @ { ONE, TWO };",
+            "union API @ { int a; };",
+            "DEFINE(X)\nstatic CONF_VALUE @;",
+            "REGISTER(a)\nREGISTER(b)\nCONF_VALUE @;",
+        ];
+        let body_forms = [
+            "@ = g(1);",
+            "@->a = 1;",
+            "TRACE_ENTER\n  @ = g(1);",
+            "if (x)\n    TRACE\n  g(@);",
+            "return @;",
+            "return g(@, x);",
+            "@(x);",
+            "x = (CONF_VALUE)@;",
+            "LOCK(a)\n  @(x);",
+            "goto @;\n@:\n  g(x);",
+            "for (CONF_VALUE *@ = x; @; @ = g(@)) { }",
+        ];
+        let mut sources: Vec<String> = forms.iter().chain(&file_forms).map(|f| format!("int first(void);\n{f}\nint after(void);\n")).collect();
+        sources.extend(forms.iter().chain(&body_forms).map(|f| format!("int run(int x) {{\n  {f}\n  return set(&x);\n}}\nint after(void);\n")));
+        let mut wrong = Vec::new();
+        for source in &sources {
+            let expected = seen(&source.replace('@', "ordinary"), "ordinary");
+            for word in words {
+                let src = source.replace('@', word);
+                let found = seen(&src, word);
+                if found != expected {
+                    wrong.push(format!("{src}\n  {found:?}\n  {expected:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{} of {}:\n{}", wrong.len(), sources.len() * words.len(), wrong[..wrong.len().min(12)].join("\n"));
     }
 }
