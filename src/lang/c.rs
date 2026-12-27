@@ -1316,8 +1316,17 @@ impl<'s> Code<'s> {
                     found.insert(self.text(i + 1));
                 }
                 b"struct" | b"union" | b"enum" | b"class" | b"typename" if self.is_word(i + 1) => {
+                    // `class EXPORT Cache;`, `class EXPORT ALIGNED Cache`, `class EXPORT Cache<int>`. `struct RECT r;` has a type.
+                    let word = self.text(i + 1);
+                    let two = is_macro(word) && self.is_word(i + 2) && !is_qualifier(self.text(i + 2));
+                    let forward = self.text(i + 3) == b";" && (self.text(i) == b"class" || is_export(word));
+                    // `class EXPORT [[nodiscard]] Cache {`
+                    let attribute = matches!(self.text(i + 2), b"alignas" | b"__attribute__" | b"__declspec")
+                        || self.text(i + 2) == b"[" && self.text(i + 3) == b"[";
                     // `struct __packed x {`
-                    let annotation = self.text(i + 2) == b"("
+                    let annotation = attribute
+                        || self.text(i + 2) == b"("
+                        || two && self.text(i) != b"typename" && (forward || self.is_word(i + 3) || self.text(i + 3) == b"<")
                         || self.is_word(i + 2) && self.text(i + 2) != b"final" && matches!(self.text(i + 3), b"{" | b":")
                         || self.is_word(i + 2) && is_annotation(self.text(i + 1)) && self.text(i) != b"typename";
                     if !annotation {
@@ -2425,10 +2434,10 @@ impl<'s> Code<'s> {
     }
 
     /// `DEFINE_FLAG(name, bool, true);` among declarations: with a type and a value it declares
-    /// nothing, and is no expression either. The `)` of such a call.
+    /// nothing, and is no expression either. The `)` of such a call; `static_assert(` is none.
     fn call_of_types_and_values(&self, i: usize) -> Option<usize> {
         let first = i == 0 || self.after_directive[i] || matches!(self.text(i - 1), b";" | b"{" | b"}" | b":");
-        if !(first || self.is_set_apart(i - 1)) || !self.scope[i].declarations || !self.is_word(i) || self.text(i + 1) != b"(" {
+        if !(first || self.is_set_apart(i - 1)) || !self.scope[i].declarations || !is_macro(self.text(i)) || self.text(i + 1) != b"(" {
             return None;
         }
         let close = self.partner[i + 1].filter(|&close| self.text(close + 1) == b";")?;
@@ -3102,7 +3111,7 @@ fn blank_macros(src: &[u8], cpp: bool) -> Cow<'_, [u8]> {
     let (mut put, mut lines) = (Vec::new(), Vec::new());
     for i in 0..code.tokens.len() {
         // `A<T>::template make<int>(x)`: the word only says that a `<` follows, and the grammar's node
-        // for it hides the name.
+        // for such a call hides the name. That of a type, `typename A::template B<int>`, does not.
         if cpp && code.casts_to_sized(i) {
             tokens(i, i);
         }
@@ -3124,7 +3133,14 @@ fn blank_macros(src: &[u8], cpp: bool) -> Cow<'_, [u8]> {
             b">" => i > 1 && code.text(i - 2) == b"-",
             _ => false,
         };
-        if cpp && i > 0 && code.text(i) == b"template" && within(i) && code.is_word(i + 1) {
+        if cpp
+            && i > 0
+            && code.text(i) == b"template"
+            && within(i)
+            && code.is_word(i + 1)
+            && code.text(i + 2) == b"<"
+            && code.angle_end(i + 2).is_some_and(|end| code.text(end + 1) == b"(")
+        {
             tokens(i, i);
         }
         if !cpp && code.lacks_semicolon(i) {
@@ -4926,7 +4942,7 @@ mod tests {
         for (src, plain) in [
             ("int u() { return D<G>::template Call<\n    int>(0); }\n", "int u() { return D<G>::         Call<\n    int>(0); }\n"),
             ("void u() { a.template f<1>(); p->template f<1>(); }\n", "void u() { a.         f<1>(); p->         f<1>(); }\n"),
-            ("using R = typename T::template rebind<U>;\n", "using R = typename T::         rebind<U>;\n"),
+            ("using R = typename T::template rebind<U>;\n", "using R = typename T::template rebind<U>;\n"),
         ] {
             assert_eq!(prepared(src), plain);
         }
@@ -4961,7 +4977,13 @@ mod tests {
         ] {
             assert_eq!(symbols(&src), expected, "{src}");
         }
-        for kept in ["RGB(int r, int g);\nint x;\n", "REGISTER(a, 0);\nint x;\n", "struct A {\n  A(int a, bool b = true);\n};\n"] {
+        for kept in [
+            "static_assert(is_same<bool, T>::value, \"no\");\n",
+            "static_assert(std::is_void<A>::value, \"no\");\n",
+            "RGB(int r, int g);\nint x;\n",
+            "REGISTER(a, 0);\nint x;\n",
+            "struct A {\n  A(int a, bool b = true);\n};\n",
+        ] {
             assert_eq!(prepared(kept), kept);
         }
     }
@@ -4991,6 +5013,29 @@ mod tests {
         let class = format!("class A {{\npublic:\n{apart}  static INLINE int GET(int a) __nothrow;\n}};\n");
         assert_eq!(symbols(&class), ["class A", "method A::GET"]);
         assert_eq!(symbols("BOOL\n\nf(int a) {\n  return 0;\n}\nint after();\n"), ["function f", "function after"]);
+    }
+
+    #[test]
+    fn a_macro_before_a_class_declared_ahead_is_no_type() {
+        for class in [
+            "class LIB_EXPORT Cache;",
+            "struct LIB_EXPORT Cache;",
+            "class LIB_EXPORT Cache {};",
+            "class LIB_EXPORT ALIGNED Cache {};",
+            "class LIB_EXPORT Cache final {};",
+            "template <> class LIB_EXPORT Cache<int> {};",
+            "class LIB_EXPORT [[nodiscard]] Cache {};",
+            "class LIB_EXPORT alignas(8) Cache {};",
+            "struct LIB_EXPORT __attribute__((packed)) Cache {};",
+        ] {
+            for head in ["LIB_EXPORT Cache* f(int n);", "LIB_EXPORT Cache f(int n) {}", "LIB_EXPORT const Cache& f(int n);"] {
+                let out = prepared(&format!("{class}\n{head}\n"));
+                let head = out.lines().nth(1).unwrap();
+                assert!(head.contains("Cache") && !head.contains("LIB_EXPORT"), "{class} {head}");
+            }
+        }
+        let typed = "struct RECT r;\nstatic INLINE RECT f(int a);\n";
+        assert!(prepared(typed).contains(" RECT f("));
     }
 
     #[test]
