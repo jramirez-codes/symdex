@@ -506,13 +506,15 @@ fn edits_to_namespaces_and_usings_reach_the_files_that_depend_on_them() {
     assert_eq!(repo.calls("m.cpp::go"), ["h.h::a::f"]);
     repo.edit("u.h", using);
     // One that `m.cpp` doesn't see changes nothing.
-    let inner = "namespace x { namespace b { int other; } }\n";
+    let through = "#include \"o.h\"\n#include \"h.h\"\nnamespace w { using namespace b; }\nnamespace x { using namespace w; }\n";
+    let inner = "namespace x { namespace w { int other; } }\n";
+    repo.edit("u.h", &through.replace("#include \"o.h\"\n", ""));
     repo.edit("o.h", inner);
     assert_eq!(repo.calls("m.cpp::go"), ["h.h::b::f"]);
-    // When it does, `b` is another namespace there, with nothing of that name in it: nothing
-    // `m.cpp` names and no file its edges lead to has changed.
+    // When it does, `w` is another namespace there, and opens nothing: neither what `m.cpp`
+    // names nor any scope of it has changed.
     repo.edit("o.h", "namespace o { int n; }\n");
-    repo.edit("u.h", &format!("#include \"o.h\"\n{using}"));
+    repo.edit("u.h", through);
     assert_eq!(repo.calls("m.cpp::go"), ["h.h::b::f"]);
     repo.edit("o.h", inner);
     assert_ne!(repo.calls("m.cpp::go"), ["h.h::b::f"]);
