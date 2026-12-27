@@ -238,9 +238,12 @@ struct Scope<'k, 'a> {
     /// The files it sees.
     seen: Rc<HashSet<&'k str>>,
     usings: Usings<'k>,
+    written: &'k Written<'k>,
+    /// What [`Written::apart`] gives.
+    apart: &'k HashMap<&'k str, HashSet<&'k str>>,
 }
 
-impl Scope<'_, '_> {
+impl<'k> Scope<'k, '_> {
     /// Whether the files seen declare the `qual_name` that `definition` could define: a
     /// declaration of it, or for what has none of its own (a static member, a nested type) the
     /// class it is in.
@@ -255,6 +258,14 @@ impl Scope<'_, '_> {
         class(definition.kind) != 0 && sees(member_of, &|n| matches!(n.kind, NodeKind::Struct | NodeKind::Class | NodeKind::Union))
     }
 
+    /// The namespaces seen that `namespace scope` in `file` opens again, where it leaves out an
+    /// inline one: none if there is one of that very name.
+    fn reopened(&self, scope: &str, file: &str) -> Vec<&'k str> {
+        let is_apart = self.apart.get(scope).is_some_and(|files| files.iter().any(|&f| f != file && self.seen.contains(f)));
+        let may = if is_apart { &[] } else { self.written.short(scope) };
+        may.iter().copied().filter(|n| self.usings.seen(n)).collect()
+    }
+
     /// The qualified name `definition` defines, if a declaration says it is one other than
     /// could be told from its file alone.
     fn pair(&self, definition: &Key) -> Option<String> {
@@ -263,11 +274,16 @@ impl Scope<'_, '_> {
         let enclosing = enclosing.join("::");
         let around = scopes(&enclosing);
         let name = join(&written.join("::"), definition.name);
+        if definition.marks.written == 0 {
+            let is_own = self.declares(definition, definition.qual_name);
+            return self.reopened(&enclosing, definition.file).into_iter().map(|s| join(s, &name)).find(|n| !is_own && self.declares(definition, n));
+        }
         let declared = |starts, opened: &Opened| self.usings.find(starts, opened, &Declared { scope: self, definition }).found;
 
         // The innermost enclosing namespace that declares it wins, then whatever is in reach.
         let none = Opened::default();
-        let mut inside = around.iter().filter(|s| !s.is_empty()).map(|s| declared(vec![Start::In(s.to_string(), name.clone())], &none));
+        let each = around.iter().flat_map(|&s| std::iter::once(s).chain(self.reopened(s, definition.file)));
+        let mut inside = each.filter(|s| !s.is_empty()).map(|s| declared(vec![Start::In(s.to_string(), name.clone())], &none));
         let mut found = inside.find(|names| !names.is_empty()).unwrap_or_else(|| {
             let starts = vec![Start::In(String::new(), name.clone()), Start::Opened(name.clone())];
             declared(starts, &self.usings.opened_by(&around))
@@ -335,18 +351,33 @@ pub struct Pairings {
     pub work: usize,
 }
 
-/// The qualified name each out-of-line definition among `keys` defines, where it isn't the
+/// Whether `key` may define what is declared in a namespace that is written without an inline one
+/// around it.
+pub fn may_reopen(key: &Key) -> bool {
+    let is_open = !key.marks.internal && !key.marks.declaration && key.kind != NodeKind::Module;
+    is_open && is_c_file(key.file) && key.qual_name.contains("::")
+}
+
+/// The qualified name each out-of-line definition among `keys` defines, and each in a namespace
+/// opened again without an inline one around it, where it isn't the
 /// node's own; only of those in `only`, if given. `keys` has every namespace, `refs` holds the
 /// files' imports (and may hold anything else), and `files` lists the indexed C and C++ files.
 pub fn pairings<'a>(keys: &[Key<'a>], refs: impl Iterator<Item = &'a RawRef>, files: &'a [String], only: Option<&HashSet<&str>>) -> Pairings {
-    let written = |k: &Key| k.marks.written > 0 && !k.marks.declaration && is_c_file(k.file) && only.is_none_or(|o| o.contains(k.id));
-    let mut definitions: Vec<&Key> = keys.iter().filter(|k| written(k)).collect();
+    let written = |k: &Key| k.marks.written > 0 && !k.marks.declaration && is_c_file(k.file);
+    let mut definitions: Vec<&Key> = keys.iter().filter(|k| (written(k) || may_reopen(k)) && only.is_none_or(|o| o.contains(k.id))).collect();
+    // Without a namespace there is none to open again.
+    if definitions.is_empty() || !definitions.iter().any(|k| written(k)) && !keys.iter().any(|k| k.kind == NodeKind::Module && is_c_file(k.file)) {
+        return Pairings::default();
+    }
+    let imports: Vec<(&str, Import)> =
+        refs.filter(|r| is_c_file(&r.file)).filter_map(|r| Some((r.file.as_str(), Import::from_raw_ref(r)?))).collect();
+    let spaces = namespaces(keys);
+    let usings = Written::new(&spaces, imports.iter().map(|(file, import)| (*file, import)));
+    definitions.retain(|k| written(k) || !usings.short(scope_of(k)).is_empty());
     if definitions.is_empty() {
         return Pairings::default();
     }
     definitions.sort_by_key(|k| (k.file, k.id));
-    let imports: Vec<(&str, Import)> =
-        refs.filter(|r| is_c_file(&r.file)).filter_map(|r| Some((r.file.as_str(), Import::from_raw_ref(r)?))).collect();
     let known: HashSet<&str> = keys.iter().map(|k| k.file).chain(imports.iter().map(|(f, _)| *f)).collect();
     let all = FileSet::new(known.iter().copied().chain(files.iter().map(String::as_str)));
     let includes = Includes::new(imports.iter().map(|(f, i)| (*f, i)), &known, &all);
@@ -354,8 +385,7 @@ pub fn pairings<'a>(keys: &[Key<'a>], refs: impl Iterator<Item = &'a RawRef>, fi
     for key in keys.iter().filter(|k| is_c_file(k.file)) {
         by_qual.entry(key.qual_name).or_default().push(key);
     }
-    let spaces = namespaces(keys);
-    let usings = Written::new(&spaces, imports.iter().map(|(file, import)| (*file, import)));
+    let apart = usings.apart(|file| includes.closure(file));
 
     let by_name = OnceLock::new();
     // A file at a time, so that only as many files' includes are held as there are threads.
@@ -365,7 +395,14 @@ pub fn pairings<'a>(keys: &[Key<'a>], refs: impl Iterator<Item = &'a RawRef>, fi
         .map(|of_file| {
             let file = of_file[0].file;
             let seen = Rc::new(includes.closure(file));
-            let scope = Scope { by_qual: &by_qual, by_name: &by_name, usings: Usings::new(&usings, file, seen.clone()), seen };
+            let scope = Scope {
+                by_qual: &by_qual,
+                by_name: &by_name,
+                usings: Usings::new(&usings, file, seen.clone()),
+                seen,
+                written: &usings,
+                apart: &apart,
+            };
             of_file.iter().filter_map(|&key| Some((key, scope.pair(key).filter(|name| name != key.qual_name)?))).collect()
         })
         .collect();

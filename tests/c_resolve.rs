@@ -1145,3 +1145,78 @@ fn a_namespace_of_many_segments_opens_those_around_it() {
         }
     }
 }
+
+#[test]
+fn a_definition_in_a_namespace_reopened_without_its_inline_one() {
+    let inside = "void t(int); template <class T> void m(T); struct K { static void s(); }; struct F; extern int n;";
+    let other = "namespace zz { void t(int); template <class T> void m(T); struct K { static void s(); }; struct F { int z; }; }\n";
+    let defined = "void t(int) { } template <class T> void m(T) { } void K::s() { } struct F { static void r() { } };";
+    let homes = [
+        (format!("namespace a {{ inline namespace v {{ namespace b {{ {inside} }} }} }}\n"), "a::v::b"),
+        (format!("namespace a {{ inline namespace v {{ inline namespace w {{ namespace b {{ {inside} }} }} }} }}\n"), "a::v::w::b"),
+        (format!("namespace a::inline v::b {{ {inside} }}\n"), "a::v::b"),
+        (format!("inline namespace v {{ namespace a {{ namespace b {{ {inside} }} }} }}\n"), "v::a::b"),
+    ];
+    let source = |open: &str, close: &str| format!("#include \"home.h\"\n{open} {defined} {close}\n");
+    for (home, full) in &homes {
+        for source in [
+            source("namespace a { namespace b {", "} }"),
+            source("namespace a::b {", "}"),
+            source("namespace a { namespace b { void own(); } } namespace a::b {", "}"),
+        ] {
+            for (using, body) in [
+                ("using namespace a::b;", "t(1); m(1); K::s(); F::r();"),
+                ("", "a::b::t(1); a::b::m(1); a::b::K::s(); a::b::F::r();"),
+                ("namespace q = a::b;", "q::t(1); q::m(1); q::K::s(); q::F::r();"),
+            ] {
+                let main = format!("#include \"home.h\"\n#include \"other.h\"\n{using}\nvoid go() {{ {body} }}\n");
+                let mut repo = Repo::new(&[("home.h", home), ("other.h", other), ("main.cpp", &main), ("def.cpp", &source)]);
+                let all = ["def.cpp::a::b::F::r", "def.cpp::a::b::K::s", "def.cpp::a::b::m", "def.cpp::a::b::t"];
+                assert_eq!(repo.calls("main.cpp::go"), all, "{home}{source}{main}");
+                // Asked for by the full name, it is found too.
+                let named = repo.store.nodes_named(&format!("{full}::t"), None, 9).unwrap();
+                assert!(named.iter().any(|n| n.id == "def.cpp::a::b::t"), "{home}{source}");
+                // `edit` compares with a fresh index each time.
+                repo.edit("home.h", &home.replace("inline ", ""));
+                repo.edit("home.h", home);
+                repo.edit("def.cpp", &source.replace("#include \"home.h\"\n", ""));
+                repo.edit("def.cpp", &source);
+                assert_eq!(repo.calls("main.cpp::go"), all, "{home}{source}{main}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_reopened_namespace_that_is_another_one_or_may_be() {
+    let home = "namespace a { inline namespace v { namespace b { void t(int); } } }\n";
+    let main = "#include \"home.h\"\nvoid go() { a::v::b::t(1); }\n";
+    let body = "namespace a { namespace b { void t(int) { } } }\n";
+    let sees = format!("#include \"home.h\"\n{body}");
+    let both = format!("#include \"home.h\"\n#include \"more.h\"\n{body}");
+    let more = "namespace a { namespace b { void u(); } }\n";
+    let reopens = format!("#include \"home.h\"\n{more}");
+    for (home, more, source, to) in [
+        (home, "", sees.as_str(), "def.cpp::a::b::t"),
+        // Another header that sees the first only opens the same again.
+        (home, reopens.as_str(), both.as_str(), "def.cpp::a::b::t"),
+        // One that doesn't has an `a::b` of its own.
+        (home, more, both.as_str(), "home.h::a::v::b::t"),
+        // The file doesn't see the header.
+        (home, "", body, "home.h::a::v::b::t"),
+        // Not inline; and one of this file alone.
+        (&home.replace("inline ", ""), "", sees.as_str(), "home.h::a::v::b::t"),
+        (home, "", &sees.replace("void t(int) { }", "static void t(int) { }"), "home.h::a::v::b::t"),
+        (home, "", &sees.replace("void t(int) { }", "namespace { void t(int) { } }"), "home.h::a::v::b::t"),
+        // Nothing declares it there.
+        (home, "", &sees.replace("void t(", "void w("), "home.h::a::v::b::t"),
+    ] {
+        let mut repo = Repo::new(&[("home.h", home), ("more.h", more), ("main.cpp", main), ("def.cpp", source)]);
+        assert_eq!(repo.calls("main.cpp::go"), [to], "{home}{more}{source}");
+        repo.edit("more.h", "");
+        repo.edit("more.h", more);
+        repo.edit("def.cpp", "");
+        repo.edit("def.cpp", source);
+        assert_eq!(repo.calls("main.cpp::go"), [to], "{home}{more}{source}");
+    }
+}

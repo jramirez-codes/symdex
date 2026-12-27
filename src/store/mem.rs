@@ -146,7 +146,9 @@ impl MemIndex {
         let mut names: HashSet<&str> = nodes.iter().map(|n| n.name.as_str()).collect();
         let scopes: HashSet<&str> = nodes.iter().flat_map(|n| n.qual_name.split("::")).collect();
         only.extend(scopes.iter().flat_map(|s| named(s)).filter(|n| n.kind.is_type()).map(|n| n.id.as_str()));
-        if only.iter().all(|id| self.marks(id).written == 0) {
+        let imports = || self.snap.refs.iter().filter(|r| r.kind == EdgeKind::Imports);
+        let reopens = || nodes.iter().any(|n| resolve::may_reopen(n, self.marks(&n.id), imports()));
+        if only.iter().all(|id| self.marks(id).written == 0) && !reopens() {
             return HashMap::new();
         }
         // What pairing them reads: every node of their names, and of the names of their scopes.

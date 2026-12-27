@@ -163,6 +163,14 @@ pub fn pairings<'a>(
 
 pub use c::settle_kinds;
 
+/// Whether `node` is in a namespace that one of `refs` opens another inside of, as an inline one is:
+/// then [`pairings`] may pair it though it isn't out of line.
+pub fn may_reopen<'a>(node: &Node, marks: Marks, refs: impl Iterator<Item = &'a RawRef>) -> bool {
+    let key = Key { id: &node.id, kind: node.kind, name: &node.name, qual_name: &node.qual_name, file: &node.file, marks };
+    let opens_again = |scope: &str| node.qual_name.strip_prefix(scope).is_some_and(|rest| scope.is_empty() || rest.starts_with("::"));
+    c::may_reopen(&key) && refs.filter_map(opening).any(|(scope, module)| !module.contains("::") && opens_again(scope))
+}
+
 /// The paths among `files` that are C or C++: an `#include` may name one with no symbols.
 pub fn c_family_files<'a>(files: impl IntoIterator<Item = &'a str>) -> Vec<String> {
     files.into_iter().filter(|f| c::is_c_file(f)).map(str::to_string).collect()

@@ -76,6 +76,29 @@ impl<'a> Namespaces<'a> {
     }
 }
 
+impl<'r> Written<'r> {
+    /// The namespaces that `name` may be, written without an inline one they are in.
+    pub fn short(&self, name: &str) -> &[&'r str] {
+        self.short.get(name).map(Vec::as_slice).unwrap_or_default()
+    }
+
+    /// The files that have a namespace of their own by such a name, by the name. One that sees the
+    /// namespace it may be only opens that again; of one that has both, no telling. `closure` gives
+    /// the files a file sees.
+    pub fn apart(&self, closure: impl Fn(&'r str) -> HashSet<&'r str>) -> HashMap<&str, HashSet<&'r str>> {
+        let opens = |file: &str, names: &[&str]| names.iter().any(|n| self.spaces.files[n].contains(file));
+        let sees = |file: &'r str, names: &[&str]| {
+            let seen = closure(file);
+            names.iter().any(|n| self.spaces.seen(n, &seen))
+        };
+        let of = |name: &str, may: &[&str]| -> HashSet<&'r str> {
+            let files = self.spaces.files.get(name).into_iter().flatten().copied();
+            files.filter(|file| opens(file, may) || !sees(file, may)).collect()
+        };
+        self.short.iter().map(|(name, may)| (name.as_str(), of(name, may))).collect()
+    }
+}
+
 /// Whether `a` and `b` have a file in common.
 pub fn share(a: &HashSet<&str>, b: &HashSet<&str>) -> bool {
     let (few, many) = if a.len() < b.len() { (a, b) } else { (b, a) };
@@ -341,7 +364,7 @@ impl<'r> Usings<'r> {
         }
     }
 
-    fn seen(&self, namespace: &str) -> bool {
+    pub fn seen(&self, namespace: &str) -> bool {
         self.spaces.seen(namespace, &self.visible)
     }
 
