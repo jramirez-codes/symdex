@@ -171,7 +171,8 @@ Foo::bar() {}` under `using namespace ns` is the definition of `ns::Foo::bar`. A
 itself, and a macro named like a declared function gives way to it. A
 qualified name given to a tool may leave out outer namespaces (`Foo::bar` for `ns::Foo::bar`).
 
-What it can't do: overloads stay ambiguous; a method call on a value goes by the method's name (the
+What it can't do: overloads stay ambiguous; argument types aren't looked at, so after `using std::swap;` a
+`swap(x, y)` makes no edge to the `swap` in the namespace of `x`; a method call on a value goes by the method's name (the
 value's type isn't worked out); a base class's static member called through a derived class
 (`Derived::create()`) makes no edge; `search_symbols` finds a definition by a name its declaration
 gives it (`ns::Foo::bar` above) only when that name is typed in full, not part of it; a definition
