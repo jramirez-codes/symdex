@@ -1657,7 +1657,7 @@ impl<'s> Code<'s> {
             || match self.text(i - 1) {
                 b";" | b"{" | b"}" => true,
                 b":" => i > 1 && self.text(i - 2) != b":",
-                _ => false,
+                _ => self.is_set_apart(i - 1),
             };
         if !(starts && self.scope[i].declarations) {
             return None;
@@ -2408,6 +2408,48 @@ impl<'s> Code<'s> {
         found
     }
 
+    /// `unsigned(i) < n` in a body: the C++ grammar reads such a cast for types of one word only, and
+    /// takes the `<` for a template's. Without the word it is `(i)`.
+    fn casts_to_sized(&self, i: usize) -> bool {
+        if i < 2 || self.scope[i].declarations || !matches!(self.text(i), b"unsigned" | b"signed" | b"long" | b"short") {
+            return false;
+        }
+        // Not `long (*f)(int)` or `function<long(int)>`.
+        let compares = || self.text(i - 2) == b")" || self.text(i - 2)[0].is_ascii_digit();
+        let in_expression = match self.text(i - 1) {
+            b"<" => compares(),
+            b"(" | b"=" | b"+" | b"-" | b"/" | b"%" | b"!" | b"&" | b"|" | b"?" | b"return" => true,
+            _ => false,
+        };
+        in_expression && self.text(i + 1) == b"(" && !matches!(self.text(i + 2), b"*" | b"&" | b")")
+    }
+
+    /// `DEFINE_FLAG(name, bool, true);` among declarations: with a type and a value it declares
+    /// nothing, and is no expression either. The `)` of such a call.
+    fn call_of_types_and_values(&self, i: usize) -> Option<usize> {
+        let first = i == 0 || self.after_directive[i] || matches!(self.text(i - 1), b";" | b"{" | b"}" | b":");
+        if !(first || self.is_set_apart(i - 1)) || !self.scope[i].declarations || !self.is_word(i) || self.text(i + 1) != b"(" {
+            return None;
+        }
+        let close = self.partner[i + 1].filter(|&close| self.text(close + 1) == b";")?;
+        let (mut types, mut values, mut at) = (false, false, i + 2);
+        while at < close {
+            if matches!(self.text(at - 1), b"(" | b",") {
+                let word = self.text(at);
+                let ends = matches!(self.text(at + 1), b"," | b")");
+                // `{}` is a value too, and in no expression.
+                let braces = word == b"{" && self.text(at + 1) == b"}";
+                types |= braces || is_builtin_type(word) || is_qualifier(word) || is_tag_key(word) || word.ends_with(b"_t");
+                types |= self.is_word(at) && self.text(at + 1) == b":" && self.text(at + 2) == b":";
+                values |= braces;
+                let literal = matches!(self.tokens[at].what, Lexeme::Literal) || word[0].is_ascii_digit();
+                values |= ends && (literal || matches!(word, b"true" | b"false" | b"nullptr" | b"NULL"));
+            }
+            at = self.partner[at].filter(|&end| end > at).unwrap_or(at) + 1;
+        }
+        (types && values).then_some(close)
+    }
+
     /// `extern template void f<int>(T &x);` names what another file instantiates and declares
     /// nothing; the C++ grammar doesn't know it, and takes its parameters for variables. The `;`
     /// that ends one which starts at `i`.
@@ -2682,6 +2724,24 @@ impl<'s> Code<'s> {
             _ => false,
         }
         .then_some((i, end))
+    }
+
+    /// `WARNINGS_POP\n\n  int f();`: a macro alone on its line, with a line between it and the next, is no
+    /// part of what follows. `BOOL\n\nf(int a)` is.
+    fn is_set_apart(&self, i: usize) -> bool {
+        // `CALL(a, b);` is an item of its own.
+        let call = || is_macro(self.text(i + 1)) && self.partner[i + 2].is_some_and(|close| self.text(close + 1) == b";");
+        self.is_alone(i)
+            && self.tokens.get(i + 1).is_some_and(|next| next.line > self.tokens[i].line + 1)
+            && self.scope[i].declarations
+            && self.is_word(i + 1)
+            && !matches!(self.text(i + 2), b";" | b"=" | b"," | b"[")
+            && (self.text(i + 2) != b"(" || call())
+            && match i.checked_sub(1).map(|before| self.text(before)) {
+                None | Some(b";" | b"{" | b"}") => true,
+                Some(b":") => i > 1 && self.text(i - 2) != b":",
+                _ => self.after_directive[i],
+            }
     }
 
     /// Whether token `i` is a macro's name with nothing else on its line.
@@ -3043,6 +3103,21 @@ fn blank_macros(src: &[u8], cpp: bool) -> Cow<'_, [u8]> {
     for i in 0..code.tokens.len() {
         // `A<T>::template make<int>(x)`: the word only says that a `<` follows, and the grammar's node
         // for it hides the name.
+        if cpp && code.casts_to_sized(i) {
+            tokens(i, i);
+        }
+        if i >= inside && code.is_set_apart(i) {
+            tokens(i, i);
+            claimed[i] = true;
+            inside = i + 1;
+            continue;
+        }
+        if let Some(close) = Some(i).filter(|&i| cpp && i >= inside).and_then(|i| code.call_of_types_and_values(i)) {
+            tokens(i + 2, close - 1);
+            claimed[i..=close].fill(true);
+            inside = close + 1;
+            continue;
+        }
         let within = |i: usize| match code.text(i - 1) {
             b"." => true,
             b":" => i > 1 && code.text(i - 2) == b":",
@@ -4866,6 +4941,49 @@ mod tests {
         ] {
             assert_eq!(prepared(kept), kept);
         }
+    }
+
+    #[test]
+    fn a_call_of_types_and_values_among_declarations_is_a_macro() {
+        let calls = "DECORATOR(a, int, 0);\nDECORATOR(b, bool, true);\nDECORATOR(c, const char*, \"d\");\n\
+                     FLAG(int64_t, d, 1L,\n     \"help\");\nFLAG(std::string, e, \"\", \"help\");\nFLAG(UDT, f, {}, \"help\");\n";
+        for (src, expected) in [
+            (format!("{calls}int f(int a);\nint after(int b) {{\n  return 0;\n}}\n"), vec!["function f", "function after"]),
+            (format!("namespace n {{\nvoid f() {{ g(); }}\n{calls}}}\nint after();\n"), vec!["module n", "function n::f", "function after"]),
+            (format!("class A {{\n{calls}  void f();\n}};\nint after();\n"), vec!["class A", "method A::f", "function after"]),
+        ] {
+            assert_eq!(symbols(&src), expected, "{src}");
+        }
+        for kept in ["RGB(int r, int g);\nint x;\n", "REGISTER(a, 0);\nint x;\n", "struct A {\n  A(int a, bool b = true);\n};\n"] {
+            assert_eq!(prepared(kept), kept);
+        }
+    }
+
+    #[test]
+    fn a_cast_to_a_type_of_one_word_or_more_is_read_alike() {
+        let src = "class A {\n  void f() {\n    if (p) {\n      if (unsigned(i) < unsigned(m)) a = b;\n    }\n    if (t.u != d::v::w) a = b;\n  }\n};\n\
+                   struct S {\n  template <size_t N>\n  ALWAYS_INLINE S2(const char (&s)[N]) : str(s, N - 1) {\n    (void)unused;\n  }\n};\n";
+        assert_eq!(symbols(src)[..3], ["class A", "method A::f", "struct S"]);
+        for kept in ["void f() { long (*g)(int) = h; }\n", "void f() { std::function<unsigned(int)> g; }\n", "void f() { sizeof(long (*)(int)); }\n"]
+        {
+            assert_eq!(prepared(kept), kept);
+        }
+    }
+
+    #[test]
+    fn a_macro_set_apart_from_a_declaration_is_no_part_of_it() {
+        let apart = "WARNINGS_POP\n\n  // about f\n";
+        for (declared, name) in [
+            ("static int GET(int a) PURE noexcept;", "function GET"),
+            ("static INLINE XPORT(m_t) f(int a);", "function f"),
+            ("DECORATOR(a, int, 0);\nint f(int a);", "function f"),
+        ] {
+            let src = format!("int before;\n{apart}{declared}\nint after(int b) {{\n  return 0;\n}}\n");
+            assert_eq!(symbols(&src), ["variable before", name, "function after"], "{src}");
+        }
+        let class = format!("class A {{\npublic:\n{apart}  static INLINE int GET(int a) __nothrow;\n}};\n");
+        assert_eq!(symbols(&class), ["class A", "method A::GET"]);
+        assert_eq!(symbols("BOOL\n\nf(int a) {\n  return 0;\n}\nint after();\n"), ["function f", "function after"]);
     }
 
     #[test]
