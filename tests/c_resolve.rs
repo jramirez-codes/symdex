@@ -344,3 +344,172 @@ fn a_using_in_a_one_line_test_holds_in_that_test() {
     let twice = "#include \"f.h\"\nTEST(Foo, B) { }\nTEST(Foo, B) { using a::f; f(1); }\n";
     assert_eq!(Repo::new(&[("f.h", header), ("t.cpp", twice)]).calls("t.cpp::TEST(Foo, B)#2"), ["f.h::a::f"]);
 }
+
+/// Three functions of one name, so that only the right `using` tells which is meant.
+const THREE: &str = "namespace a { void f(int); struct K { static void make(); }; }\n\
+                     namespace b { void f(int); struct K { static void make(); }; }\n\
+                     namespace c { void f(int); struct K { static void make(); }; }\n";
+
+#[test]
+fn a_using_inside_a_namespace_holds_wherever_that_is_opened_or_named() {
+    let call = "void go() { f(1); }\n";
+    let cases = [
+        ("namespace x { using namespace b; }", "using namespace x;", call),
+        ("namespace x { using b::f; }", "using namespace x;", call),
+        ("namespace x { using namespace b; }", "", "void go() { x::f(1); }\n"),
+        ("namespace x { using b::f; }", "", "void go() { ::x::f(1); }\n"),
+        ("namespace x { using b::f; }", "using x::f;", call),
+        ("namespace x { using b::f; }", "namespace n = x;", "void go() { n::f(1); }\n"),
+        ("namespace x { namespace n = b; }", "", "void go() { x::n::f(1); }\n"),
+        ("namespace x { using b::K; }", "", "void go() { x::K::make(); }\n"),
+        ("namespace x { using namespace b; }", "", "void go() { using namespace x; f(1); }\n"),
+        ("namespace x { using namespace b; }", "", "void go() {\n  namespace n = x;\n  using namespace n;\n  f(1);\n}\n"),
+        ("namespace x { using namespace b; }", "", "namespace x { void go() { f(1); } }\n"),
+        ("namespace x { using namespace b; }", "", "namespace x { namespace y {\nvoid go() { f(1); }\n} }\n"),
+        // Two and three steps, and round in circles.
+        ("namespace x { using namespace b; }\nnamespace y { using namespace x; }", "using namespace y;", call),
+        ("namespace x { using b::f; }\nnamespace y { using x::f; }\nnamespace z { using namespace y; }", "using namespace z;", call),
+        ("namespace y { }\nnamespace x { using namespace y; }\nnamespace y { using namespace x; using namespace b; }", "using namespace x;", call),
+        ("namespace x { using x::f; using namespace x; using b::f; }", "using namespace x;", call),
+        // One names a namespace that another opens.
+        ("namespace x { namespace y { using namespace b; } }", "using namespace y;\nusing namespace x;", call),
+        ("namespace x { inline namespace y { using b::f; } using namespace y; }", "", "void go() { x::f(1); }\n"),
+    ];
+    for (header, opening, body) in cases {
+        for ext in ["h", "hpp"] {
+            let header = format!("{THREE}{header}\n");
+            let include = format!("h.{ext}");
+            let source = format!("#include \"{include}\"\n{opening}\n{body}");
+            let repo = Repo::new(&[(&include, &header), ("m.cpp", &source)]);
+            let from = ["m.cpp::go", "m.cpp::x::go", "m.cpp::x::y::go"].into_iter().find(|f| repo.store.node(f).unwrap().is_some()).unwrap();
+            let to = if body.contains("make") { "b::K::make" } else { "b::f" };
+            assert_eq!(repo.calls(from), [format!("{include}::{to}")], "{header}{source}");
+        }
+    }
+    // What a namespace declares itself comes before what it opens.
+    let header = format!("{THREE}namespace c {{ using namespace b; }}\n");
+    let repo = Repo::new(&[("h.h", &header), ("m.cpp", "#include \"h.h\"\nvoid go() { c::f(1); }\n")]);
+    assert_eq!(repo.calls("m.cpp::go"), ["h.h::c::f"]);
+    // One of something that isn't indexed leaves nothing else to mean.
+    let header = format!("{THREE}namespace x {{ using std::f; }}\n");
+    let repo = Repo::new(&[("h.h", &header), ("m.cpp", "#include \"h.h\"\nvoid go() { x::f(1); }\nvoid to() { using namespace x; f(1); }\n")]);
+    assert_eq!((repo.calls("m.cpp::go"), repo.calls("m.cpp::to")), (Vec::new(), Vec::new()));
+}
+
+#[test]
+fn a_fixture_is_looked_up_like_any_other_name() {
+    let header = "namespace lib { struct FooTest { void Put(int k); }; }\nstruct Other { void Put(int k); };\n\
+                  namespace more { using lib::FooTest; }\nnamespace all { using namespace lib; }\n";
+    let cases = [
+        ("", "using lib::FooTest;", ""),
+        ("", "using namespace lib;", ""),
+        ("", "using more::FooTest;", ""),
+        ("", "using namespace all;", ""),
+        ("v", "", "using namespace lib;"),
+        ("v", "", "using lib::FooTest;"),
+        ("v", "", "using namespace more;"),
+        ("v", "using namespace lib;", ""),
+        ("v::w", "", "using all::FooTest;"),
+        ("v", "namespace l = lib;", "using l::FooTest;"),
+        ("v", "", "using Mine = lib::FooTest;"),
+        ("lib::inner", "", ""),
+        ("all", "", ""),
+    ];
+    for (namespace, before, inside) in cases {
+        for kind in ["TEST_F", "TEST_P"] {
+            let fixture = if inside.contains("Mine") { "Mine" } else { "FooTest" };
+            let (open, close) = if namespace.is_empty() { (String::new(), "") } else { (format!("namespace {namespace} {{"), "}") };
+            let source = format!("#include \"f.h\"\n{before}\n{open}\n{inside}\n{kind}({fixture}, Works) {{ Put(4); }}\n{close}\n");
+            let repo = Repo::new(&[("f.h", header), ("t.cpp", &source)]);
+            let scope = if namespace.is_empty() { String::new() } else { format!("{namespace}::") };
+            assert_eq!(repo.calls(&format!("t.cpp::{scope}{kind}({fixture}, Works)")), ["f.h::lib::FooTest::Put"], "{source}");
+        }
+    }
+}
+
+#[test]
+fn a_global_of_its_own_comes_before_a_using_declaration_at_file_scope() {
+    for header in ["using std::isnan;\nbool isnan(int x);\n", "bool isnan(int x);\nusing std::isnan;\n", "#define isnan(x) (x)\nusing std::isnan;\n"]
+    {
+        let repo = Repo::new(&[("h.h", header), ("m.cpp", "#include \"h.h\"\nvoid go() { isnan(1); }\n")]);
+        assert_eq!(repo.calls("m.cpp::go"), ["h.h::isnan"], "{header}");
+    }
+    let repo = Repo::new(&[("a.cpp", "using std::swap;\nstatic void swap(int, int) {}\nnamespace n { void go() { swap(1, 2); } }\n")]);
+    assert_eq!(repo.calls("a.cpp::n::go"), ["a.cpp::swap"]);
+    // Not one the file doesn't see.
+    let repo = Repo::new(&[("a.cpp", "using std::swap;\nvoid go() { swap(1, 2); }\n"), ("b.c", "void swap(int a, int b) {}\n")]);
+    assert_eq!(repo.calls("a.cpp::go"), [""; 0]);
+    // Nor where a nearer scope says otherwise.
+    let source = "void swap(int, int) {}\nnamespace n { using std::swap; void go() { swap(1, 2); } }\nvoid to() { using std::swap; swap(1, 2); }\n";
+    let repo = Repo::new(&[("a.cpp", source)]);
+    assert_eq!((repo.calls("a.cpp::n::go"), repo.calls("a.cpp::to")), (Vec::new(), Vec::new()));
+}
+
+#[test]
+fn an_inner_alias_or_using_hides_an_outer_one() {
+    let bodies = [
+        "namespace n = a;\nvoid go() {\n  namespace n = b;\n  n::f(1);\n}\n",
+        "namespace n = a;\nvoid go() { namespace n = b; n::f(1); }\n",
+        "namespace n = a;\nvoid go() {\n  namespace n = c;\n  {\n    namespace n = b;\n    n::f(1);\n  }\n}\n",
+        "namespace n = a;\nnamespace z {\nnamespace n = b;\nvoid go() { n::f(1); }\n}\n",
+        "namespace n = a;\nstruct z { void go() {\n  namespace n = b;\n  n::K::make();\n} };\n",
+        "namespace n = a;\nvoid go() {\n  namespace n = b;\n  using n::f;\n  f(1);\n}\n",
+        "namespace n = a;\nvoid go() {\n  namespace n = b;\n  using namespace n;\n  f(1);\n}\n",
+        "namespace n = a;\nvoid go() {\n  namespace n = b;\n  namespace m = n;\n  m::f(1);\n}\n",
+        "using a::f;\nvoid go() {\n  using c::f;\n  {\n    using b::f;\n    f(1);\n  }\n}\n",
+        // A namespace of that name is as good as an alias.
+        "namespace n = a;\nnamespace z { namespace n { using b::f; }\nvoid go() { n::f(1); }\n}\n",
+    ];
+    for body in bodies {
+        let source = format!("{THREE}{body}");
+        let repo = Repo::new(&[("a.cpp", &source)]);
+        let from = ["a.cpp::go", "a.cpp::z::go"].into_iter().find(|f| repo.store.node(f).unwrap().is_some()).unwrap();
+        let to = if body.contains("make") { "a.cpp::b::K::make" } else { "a.cpp::b::f" };
+        assert_eq!(repo.calls(from), [to], "{source}");
+    }
+    // Outside the block the outer one holds.
+    let source = format!("{THREE}namespace n = a;\nvoid one() {{\n  {{\n    namespace n = b;\n  }}\n  n::f(1);\n}}\nvoid two() {{ n::f(1); }}\n");
+    let repo = Repo::new(&[("a.cpp", &source)]);
+    assert_eq!((repo.calls("a.cpp::one"), repo.calls("a.cpp::two")), (vec!["a.cpp::a::f".to_string()], vec!["a.cpp::a::f".to_string()]));
+}
+
+#[test]
+fn a_definition_pairs_through_the_usings_of_other_files_and_namespaces() {
+    let header = "namespace a { namespace b { class Foo { public: void f(); }; } }\nnamespace c { class Foo { public: void f(); }; }\n";
+    let cases = [
+        ("using namespace a::b;", "", "Foo::f"),
+        ("namespace x { using namespace a::b; }", "using namespace x;", "Foo::f"),
+        ("namespace x { using a::b::Foo; }", "using namespace x;", "Foo::f"),
+        ("namespace x { using a::b::Foo; }", "using x::Foo;", "Foo::f"),
+        ("namespace n = a::b;", "", "n::Foo::f"),
+        ("namespace n = a;", "using namespace n;\nusing namespace b;", "Foo::f"),
+        ("namespace n = a;", "namespace n2 = n::b;\nusing n2::Foo;", "Foo::f"),
+    ];
+    for (more, opening, name) in cases {
+        let source = format!("#include \"u.h\"\n{opening}\nvoid {name}() {{}}\n");
+        let using = format!("#include \"h.h\"\n{more}\n");
+        let repo = Repo::new(&[("h.h", header), ("u.h", &using), ("s.cpp", &source), ("m.cpp", "#include \"h.h\"\nvoid go() { a::b::Foo::f(); }\n")]);
+        assert_eq!(repo.calls("m.cpp::go"), [format!("s.cpp::{name}")], "{using}{source}");
+        assert_eq!(repo.find("a::b::Foo::f"), format!("s.cpp::{name}"), "{using}{source}");
+    }
+}
+
+#[test]
+fn edits_to_namespaces_and_usings_reach_the_files_that_depend_on_them() {
+    let using = "#include \"h.h\"\nnamespace x { using namespace b; }\n";
+    let main = "#include \"u.h\"\nusing namespace x;\nvoid go() { f(1); }\n";
+    let mut repo = Repo::new(&[("h.h", THREE), ("u.h", using), ("m.cpp", main), ("o.h", "namespace o { int n; }\n")]);
+    assert_eq!(repo.calls("m.cpp::go"), ["h.h::b::f"]);
+    repo.edit("u.h", &using.replace("namespace b", "namespace c"));
+    assert_eq!(repo.calls("m.cpp::go"), ["h.h::c::f"]);
+    repo.edit("u.h", &using.replace("using namespace b", "using a::f"));
+    assert_eq!(repo.calls("m.cpp::go"), ["h.h::a::f"]);
+    repo.edit("u.h", using);
+    // Now `b` is another namespace there, with nothing of that name in it.
+    repo.edit("h.h", &format!("{THREE}namespace x {{ namespace b {{ int other; }} }}\n"));
+    assert_ne!(repo.calls("m.cpp::go"), ["h.h::b::f"]);
+    // One that `m.cpp` doesn't see changes nothing.
+    repo.edit("h.h", THREE);
+    repo.edit("o.h", "namespace x { namespace b { int other; } }\n");
+    assert_eq!(repo.calls("m.cpp::go"), ["h.h::b::f"]);
+}

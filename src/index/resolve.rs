@@ -50,7 +50,7 @@ use rayon::prelude::*;
 
 use crate::lang::{FileSet, Language, Languages, go};
 use crate::model::{Edge, EdgeKind, Import, Marks, Node, NodeKey, NodeKind, RawRef};
-pub use c::visibility_changed;
+pub use c::{namespaces_changed, visibility_changed};
 
 /// Bump when resolution changes (which edges a reference makes, or their confidence): the
 /// snapshot records the version its edges were resolved by, and edges from another version
@@ -129,7 +129,7 @@ pub fn go_modules<'f>(root: &Path, files: impl IntoIterator<Item = &'f str>) -> 
 /// [`resolve`] over borrowed nodes: every reference but the imports.
 fn resolve_all(keys: &[Key], refs: &[RawRef], langs: &Languages, go_modules: &[(String, String)], c_files: &[String]) -> Vec<Edge> {
     let selected: Vec<&RawRef> = refs.iter().filter(|r| r.kind.is_reference()).collect();
-    let paired = c::pairings(keys, refs.iter(), c_files, None).0;
+    let paired = c::pairings(keys, refs.iter(), c_files, None).names;
     Resolver::new(&renamed(keys, &paired), refs, langs, go_modules, c_files, &paired).edges(&selected)
 }
 
@@ -140,7 +140,8 @@ fn renamed<'a>(keys: &[Key<'a>], paired: &'a HashMap<String, String>) -> Vec<Key
 
 /// The qualified name each out-of-line C or C++ definition among `nodes` (each with its marks)
 /// defines, by node id, where it isn't the node's own: the resolver's pairing, for name
-/// lookups. Only the nodes whose ids are in `only` are paired, among all of `nodes`. `refs` holds
+/// lookups. Only the nodes whose ids are in `only` are paired, among all of `nodes`, which has
+/// every namespace. `refs` holds
 /// the imports, and `c_files` lists the indexed C and C++ files. Also how many files' includes
 /// were walked.
 pub fn pairings<'a>(
@@ -151,7 +152,8 @@ pub fn pairings<'a>(
 ) -> (HashMap<String, String>, usize) {
     let keys: Vec<Key> =
         nodes.iter().map(|&(n, marks)| Key { id: &n.id, kind: n.kind, name: &n.name, qual_name: &n.qual_name, file: &n.file, marks }).collect();
-    c::pairings(&keys, refs, c_files, Some(only))
+    let paired = c::pairings(&keys, refs, c_files, Some(only));
+    (paired.names, paired.walked)
 }
 
 pub use c::settle_kinds;
@@ -171,7 +173,8 @@ fn order(e: &Edge) -> (&str, &str, &str) {
 pub struct Changes {
     /// Resolve every reference again: the edges were stale before the change, the set of files
     /// with nodes or references changed, or the Go modules (go.mod files) did (either moves what
-    /// imports' modules resolve to), or what a C or C++ file includes did ([`visibility_changed`]).
+    /// imports' modules resolve to), or what a C or C++ file includes
+    /// ([`visibility_changed`]) or which namespaces it opens ([`namespaces_changed`]) did.
     pub full: bool,
     /// The files whose nodes and references were replaced or removed.
     pub files: HashSet<String>,
@@ -265,7 +268,7 @@ pub fn resolve_changed(nodes: &[Node], refs: &[RawRef], old: Vec<Edge>, changes:
     let mut edges = if selected.is_empty() {
         Vec::new()
     } else {
-        let paired = c::pairings(&keys, refs.iter(), &changes.c_files, None).0;
+        let paired = c::pairings(&keys, refs.iter(), &changes.c_files, None).names;
         Resolver::new(&renamed(&keys, &paired), refs, langs, &changes.go_modules, &changes.c_files, &paired).edges(&selected)
     };
     // The kept and the new edges have disjoint `from`s, so they never collide.
@@ -363,6 +366,8 @@ struct Resolver<'a> {
     aliased: HashMap<&'a str, Vec<&'a RawRef>>,
     /// The candidates of each name C and C++ refer to, by reference kind and name.
     pools: RwLock<HashMap<(&'static str, String), c::SharedPool<'a>>>,
+    /// The namespaces of C and C++.
+    namespaces: c::Namespaces<'a>,
     /// How many candidates were looked through: what tests of speed count.
     work: AtomicUsize,
 }
@@ -423,6 +428,7 @@ impl<'a> Resolver<'a> {
             kinds,
             aliased,
             pools: RwLock::default(),
+            namespaces: c::namespaces(nodes),
             work: AtomicUsize::new(0),
         }
     }

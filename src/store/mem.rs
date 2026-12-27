@@ -9,7 +9,7 @@ use std::sync::{Arc, OnceLock};
 
 use crate::index::resolve::{self, Changes, RESOLVER_VERSION};
 use crate::lang::Languages;
-use crate::model::{Edge, EdgeKind, FileIndex, FileRecord, Import, Marks, Node};
+use crate::model::{Edge, EdgeKind, FileIndex, FileRecord, Import, Marks, Node, NodeKind};
 use crate::store::format::Snapshot;
 use crate::store::{NodeEntry, StoreCounts};
 
@@ -151,7 +151,9 @@ impl MemIndex {
         }
         // What pairing them reads: every node of their names, and of the names of their scopes.
         names.extend(scopes);
-        let marked: Vec<(&Node, Marks)> = names.iter().flat_map(|name| named(name)).map(|n| (n, self.marks(&n.id))).collect();
+        // And every namespace, for the `using`s.
+        let namespaces = self.snap.nodes.iter().filter(|n| n.kind == NodeKind::Module && !names.contains(n.name.as_str()));
+        let marked: Vec<(&Node, Marks)> = names.iter().flat_map(|name| named(name)).chain(namespaces).map(|n| (n, self.marks(&n.id))).collect();
         let c_files = resolve::c_family_files(self.snap.files.iter().map(|f| f.path.as_str()));
         let (paired, walked) = resolve::pairings(&marked, &only, self.snap.refs.iter(), &c_files);
         self.walked.fetch_add(walked, Ordering::Relaxed);
@@ -272,6 +274,7 @@ pub fn apply_to(snap: &mut Snapshot, upserts: &[FileIndex], removals: &[String])
 pub fn apply_and_resolve_to(snap: &mut Snapshot, root: &Path, upserts: &[FileIndex], removals: &[String], langs: &Languages) {
     let mut changes = changes_of(snap, upserts, removals);
     changes.full |= resolve::visibility_changed(&snap.refs, upserts, &changes.files);
+    changes.full |= resolve::namespaces_changed(&snap.nodes, upserts, &changes.files);
     let c_files = |snap: &Snapshot| resolve::c_family_files(snap.files.iter().map(|f| f.path.as_str()));
     let before = c_files(snap);
     apply_to(snap, upserts, removals);

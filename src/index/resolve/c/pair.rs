@@ -1,14 +1,15 @@
 //! Which files a C or C++ file includes, and which declaration an out-of-line definition is of.
 //!
 //! `void Foo::bar() {}` under `using namespace ns` defines `ns::Foo::bar`, though its node is
-//! named `Foo::bar`. [`pairings`] works out that longer name, from the defining file's own
-//! `using`s, aliases and enclosing namespaces and the declarations the file sees. The resolver
+//! named `Foo::bar`. [`pairings`] works out that longer name, from the enclosing
+//! namespaces and the `using`s, aliases and declarations the file sees. The resolver
 //! and name lookups both use it; node names and ids stay as they are.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use super::super::Key;
+use super::spaces::{Namespaces, Usings, scopes};
 use crate::lang::{Language, c, modules::FileSet};
 use crate::model::{Import, Marks, Node, NodeKind, RawRef};
 
@@ -147,19 +148,21 @@ pub fn settle_kinds(nodes: &mut [Node], refs: &[RawRef]) {
     }
 }
 
-/// What a definition can be paired through.
+/// What the definitions of a file can be paired through.
 struct Scope<'k, 'a> {
-    by_qual: HashMap<&'a str, Vec<&'k Key<'a>>>,
-    imports: HashMap<&'a str, Vec<&'k Import>>,
+    by_qual: &'k HashMap<&'a str, Vec<&'k Key<'a>>>,
+    /// The files it sees.
+    seen: &'k HashSet<&'k str>,
+    usings: Usings<'k>,
 }
 
 impl Scope<'_, '_> {
-    /// Whether the files `seen` declare the `qual_name` that `definition` could define: a
+    /// Whether the files seen declare the `qual_name` that `definition` could define: a
     /// declaration of it, or for what has none of its own (a static member, a nested type) the
     /// class it is in.
-    fn declares(&self, definition: &Key, qual_name: &str, seen: &HashSet<&str>) -> bool {
+    fn declares(&self, definition: &Key, qual_name: &str) -> bool {
         let sees = |name: &str, what: &dyn Fn(&Key) -> bool| {
-            self.by_qual.get(name).into_iter().flatten().any(|n| n.id != definition.id && seen.contains(n.file) && what(n))
+            self.by_qual.get(name).into_iter().flatten().any(|n| n.id != definition.id && self.seen.contains(n.file) && what(n))
         };
         if sees(qual_name, &|n| n.marks.declaration && class(n.kind) == class(definition.kind)) {
             return true;
@@ -170,70 +173,47 @@ impl Scope<'_, '_> {
 
     /// The qualified name `definition` defines, if a declaration says it is one other than
     /// could be told from its file alone.
-    fn pair(&self, definition: &Key, seen: &HashSet<&str>) -> Option<String> {
+    fn pair(&self, definition: &Key) -> Option<String> {
         let scope: Vec<&str> = scope_of(definition).split("::").filter(|s| !s.is_empty()).collect();
         let (enclosing, written) = scope.split_at(scope.len().checked_sub(definition.marks.written.into())?);
-        // The `using`s and aliases that hold where the definition is written.
-        let around: Vec<String> = (0..=enclosing.len()).map(|depth| enclosing[..depth].join("::")).collect();
-        let imports: Vec<(&Import, &str)> = self
-            .imports
-            .get(definition.file)
-            .into_iter()
-            .flatten()
-            .filter(|i| !i.module.starts_with(['"', '<']))
-            .filter_map(|&i| match placed(&i.module) {
-                (module, Place::Scope(scope)) if around.iter().any(|a| a == scope) => Some((i, module.trim_start_matches("::"))),
-                _ => None,
-            })
-            .collect();
-        let mut path = written.join("::");
-        if let Some((_, namespace)) = imports.iter().find(|(i, _)| !i.is_glob() && i.symbol.is_none() && written.first() == Some(&i.local.as_str())) {
-            path = join(namespace, &written[1..].join("::")).trim_end_matches("::").to_string();
-        }
-        let name = join(&path, definition.name);
+        let enclosing = enclosing.join("::");
+        let around = scopes(&enclosing);
+        let name = join(&written.join("::"), definition.name);
+        let declared = |starts: Vec<(String, String)>| -> BTreeSet<String> {
+            let lookup = |n: &str| if self.declares(definition, n) { vec![n.to_string()] } else { Vec::new() };
+            self.usings.find(starts, self.seen, &lookup).found.into_iter().collect()
+        };
 
-        // The innermost enclosing namespace that declares it wins.
-        for scope in around.iter().rev().filter(|s| !s.is_empty()) {
-            let inside = join(scope, &name);
-            if self.declares(definition, &inside, seen) {
-                return Some(inside);
-            }
-        }
-
-        // The namespaces whose names are in reach: each `using namespace` may name one inside
-        // another.
-        let used: Vec<&str> = imports.iter().filter(|(i, _)| i.is_glob()).map(|&(_, module)| module).collect();
-        let mut reach: BTreeSet<String> = around.iter().cloned().collect();
-        for _ in 0..used.len().min(3) {
-            let more: Vec<String> = reach.iter().flat_map(|outer| used.iter().map(move |n| join(outer, n))).collect();
-            reach.extend(more);
-        }
-        let mut names: BTreeSet<String> = reach.iter().map(|scope| join(scope, &name)).collect();
-        for (import, module) in &imports {
-            if !import.is_glob() && import.symbol.is_some() && path.split("::").next() == Some(import.local.as_str()) {
-                names.extend(reach.iter().map(|scope| join(scope, &join(module, &name))));
-            }
-        }
-        let mut declared = names.into_iter().filter(|n| self.declares(definition, n, seen));
-        let only = declared.next()?;
-        declared.next().is_none().then_some(only)
+        // The innermost enclosing namespace that declares it wins, then whatever is in reach.
+        let mut inside = around.iter().filter(|s| !s.is_empty()).map(|s| declared(vec![(s.to_string(), name.clone())]));
+        let mut found = inside.find(|names| !names.is_empty()).unwrap_or_else(|| {
+            let opened = self.usings.opened_by(&around);
+            declared([String::new()].into_iter().chain(opened).map(|scope| (scope, name.clone())).collect())
+        });
+        // One that could be two things is neither.
+        if found.len() == 1 { found.pop_first() } else { None }
     }
 }
+/// What [`pairings`] found, and what that took.
+#[derive(Default)]
+pub struct Pairings {
+    /// The qualified name of each definition whose own is another, by node id.
+    pub names: HashMap<String, String>,
+    /// How many files' includes were walked.
+    pub walked: usize,
+    /// How many names were looked at: what tests of speed count.
+    #[cfg(test)]
+    pub work: usize,
+}
 
-/// The qualified name each out-of-line definition among `keys` defines, by node id, where it
-/// isn't the node's own; only of those in `only`, if given. `refs` holds the files' imports (and
-/// may hold anything else), and `files` lists the indexed C and C++ files. Also how many files'
-/// includes were walked.
-pub fn pairings<'a>(
-    keys: &[Key<'a>],
-    refs: impl Iterator<Item = &'a RawRef>,
-    files: &'a [String],
-    only: Option<&HashSet<&str>>,
-) -> (HashMap<String, String>, usize) {
+/// The qualified name each out-of-line definition among `keys` defines, where it isn't the
+/// node's own; only of those in `only`, if given. `keys` has every namespace, `refs` holds the
+/// files' imports (and may hold anything else), and `files` lists the indexed C and C++ files.
+pub fn pairings<'a>(keys: &[Key<'a>], refs: impl Iterator<Item = &'a RawRef>, files: &'a [String], only: Option<&HashSet<&str>>) -> Pairings {
     let written = |k: &Key| k.marks.written > 0 && !k.marks.declaration && is_c_file(k.file) && only.is_none_or(|o| o.contains(k.id));
     let mut definitions: Vec<&Key> = keys.iter().filter(|k| written(k)).collect();
     if definitions.is_empty() {
-        return (HashMap::new(), 0);
+        return Pairings::default();
     }
     definitions.sort_by_key(|k| (k.file, k.id));
     let imports: Vec<(&str, Import)> =
@@ -241,13 +221,15 @@ pub fn pairings<'a>(
     let known: HashSet<&str> = keys.iter().map(|k| k.file).chain(imports.iter().map(|(f, _)| *f)).collect();
     let all = FileSet::new(known.iter().copied().chain(files.iter().map(String::as_str)));
     let includes = Includes::new(imports.iter().map(|(f, i)| (*f, i)), &known, &all);
-    let mut scope = Scope { by_qual: HashMap::new(), imports: HashMap::new() };
+    let mut by_qual: HashMap<&str, Vec<&Key>> = HashMap::new();
     for key in keys.iter().filter(|k| is_c_file(k.file)) {
-        scope.by_qual.entry(key.qual_name).or_default().push(key);
+        by_qual.entry(key.qual_name).or_default().push(key);
     }
-    for (file, import) in &imports {
-        scope.imports.entry(file).or_default().push(import);
+    let mut usings_of: HashMap<&str, Vec<&Import>> = HashMap::new();
+    for (file, import) in imports.iter().filter(|(_, i)| !i.module.starts_with(['"', '<'])) {
+        usings_of.entry(file).or_default().push(import);
     }
+    let spaces = namespaces(keys);
 
     let mut walked = 0;
     let mut paired = HashMap::new();
@@ -255,10 +237,13 @@ pub fn pairings<'a>(
     let mut types: HashMap<(&str, &str), String> = HashMap::new();
     // A file at a time, so that only one file's includes are held.
     for of_file in definitions.chunk_by(|a, b| a.file == b.file) {
-        let seen = includes.closure(of_file[0].file);
+        let file = of_file[0].file;
+        let seen = includes.closure(file);
         walked += 1;
+        let usings = Usings::new(&spaces, file, &seen, |f| usings_of.get(f).into_iter().flatten().copied());
+        let scope = Scope { by_qual: &by_qual, seen: &seen, usings };
         for key in of_file {
-            if let Some(name) = scope.pair(key, &seen).filter(|name| name != key.qual_name) {
+            if let Some(name) = scope.pair(key).filter(|name| name != key.qual_name) {
                 if key.kind.is_type() {
                     types.insert((key.file, key.qual_name), name.clone());
                 }
@@ -274,5 +259,15 @@ pub fn pairings<'a>(
             }
         }
     }
-    (paired, walked)
+    Pairings {
+        names: paired,
+        walked,
+        #[cfg(test)]
+        work: spaces.work.load(std::sync::atomic::Ordering::Relaxed),
+    }
+}
+
+/// The C and C++ namespaces among `keys`.
+pub fn namespaces<'a>(keys: &[Key<'a>]) -> Namespaces<'a> {
+    Namespaces::new(keys.iter().filter(|k| k.kind == NodeKind::Module && is_c_file(k.file)).map(|k| (k.qual_name, k.file)))
 }
