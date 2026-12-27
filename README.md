@@ -167,7 +167,8 @@ When a function, method, type or variable is both declared and defined, referenc
 definition: a call in `main.c` to `foo()`, declared in `foo.h`, is one edge to the `foo` in `foo.c`,
 and `get_symbol_source` by name returns that one too (give `file` to get the prototype). `void
 Foo::bar() {}` under `using namespace ns` is the definition of `ns::Foo::bar`. Another file's
-`static` function is never meant, and a macro named like a declared function gives way to it. A
+`static` function is never meant, nor a macro that another source file (`.c`, `.cpp`) defines for
+itself, and a macro named like a declared function gives way to it. A
 qualified name given to a tool may leave out outer namespaces (`Foo::bar` for `ns::Foo::bar`).
 
 What it can't do: overloads stay ambiguous; a method call on a value goes by the method's name (the
@@ -181,7 +182,13 @@ declaration unless its name is written in full; `Derived::f()` doesn't follow a 
 seen. Macros aren't expanded: the usual export macros are read past, but code the parser can't read
 without expanding them, such as a comparison in a macro's arguments inside `template <...>`, or an
 `#if` in the middle of a statement or whose branches each open a brace, can cost the symbols around
-it their namespace, or hide them.
+it their namespace, or hide them. A method that is `= delete` in one branch of an `#if` and has its
+body in the other can put the members after it in the wrong class (nlohmann's `json.hpp`). A result
+type in capitals right after a lowercase calling convention (`__cdecl RGB f(void)`) hides the
+function. In a `.c` file, what `#ifdef __cplusplus` holds is skipped, and a `#define` between the
+braces of an initializer is no symbol. A namespace opened by a macro isn't known: the `file` of
+`using fmt::file;` is then the visible global `file`, at 0.6 inside a function, so there a `using
+boost::swap;` without boost in the repository can mean a global `swap` of your own.
 
 ## Command-line usage
 
