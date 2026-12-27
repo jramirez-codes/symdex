@@ -50,7 +50,7 @@ use rayon::prelude::*;
 
 use crate::lang::{FileSet, Language, Languages, go};
 use crate::model::{Edge, EdgeKind, Import, Marks, Node, NodeKey, NodeKind, RawRef, friend_class};
-pub use c::{namespaces_changed, visibility_changed};
+pub use c::{namespaces_changed, opening, visibility_changed};
 
 /// Bump when resolution changes (which edges a reference makes, or their confidence): the
 /// snapshot records the version its edges were resolved by, and edges from another version

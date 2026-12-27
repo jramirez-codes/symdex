@@ -16,7 +16,7 @@ use super::super::Key;
 use super::reach::Opened;
 use super::spaces::{Names, Namespaces, Start, Usings, Written, before, last_segment, scopes};
 use crate::lang::{Language, c, modules::FileSet};
-use crate::model::{Import, Marks, Node, NodeKind, RawRef};
+use crate::model::{EdgeKind, Import, Marks, Node, NodeKind, RawRef};
 
 /// Whether `path` is a C or C++ file, by its extension.
 pub fn is_c_file(path: &str) -> bool {
@@ -99,6 +99,16 @@ pub fn placed(module: &str) -> (&str, Place<'_>) {
 /// Whether `r` is an import that holds in a block only.
 pub fn in_block(r: &RawRef) -> bool {
     r.qualifier.as_deref().is_some_and(|q| !q.starts_with(['"', '<']) && matches!(placed(q).1, Place::Block(..)))
+}
+
+/// The scope and the namespace of a `using namespace` that holds in all of the scope, as an inline
+/// namespace does in the one around it.
+pub fn opening(r: &RawRef) -> Option<(&str, &str)> {
+    let module = r.qualifier.as_deref().filter(|q| r.kind == EdgeKind::Imports && r.name == Import::GLOB && !q.starts_with(['"', '<']))?;
+    match placed(module) {
+        (module, Place::Scope(scope)) if is_c_file(&r.file) => Some((scope, module)),
+        _ => None,
+    }
 }
 
 /// `name` inside `scope`.

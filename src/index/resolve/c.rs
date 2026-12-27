@@ -58,7 +58,7 @@ use std::path::Path;
 use std::rc::Rc;
 use std::sync::PoisonError;
 
-pub use pair::{Includes, is_c_file, namespaces, pairings, settle_kinds};
+pub use pair::{Includes, is_c_file, namespaces, opening, pairings, settle_kinds};
 use pair::{Place, class, join};
 use pool::{Group, is_callable, is_source_macro};
 pub use pool::{Pool, SharedPool};

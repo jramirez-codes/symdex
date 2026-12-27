@@ -176,20 +176,26 @@ impl MemIndex {
         if let Some((_, last)) = name.rsplit_once("::") {
             let is_c = |file: &str| self.by_path.get(file).is_some_and(|&i| matches!(self.snap.files[i].lang.as_str(), "c" | "cpp"));
             let called: Vec<&Node> = self.by_name.get(last).into_iter().flatten().map(|&i| &self.snap.nodes[i]).filter(|n| is_c(&n.file)).collect();
-            // Only a node written in the scope the name ends in can be paired to it, or one in an
-            // alias of that scope.
-            let scope = |qual_name: &str| qual_name.rsplit("::").nth(1).map(str::to_string);
-            let wanted = scope(name);
-            let aliases: HashSet<(&str, &str)> = self
-                .snap
-                .refs
-                .iter()
-                .filter(|r| r.kind == EdgeKind::Imports && r.name != Import::GLOB)
-                .filter(|r| r.qualifier.as_deref().is_some_and(|q| !q.contains('\t')))
-                .map(|r| (r.file.as_str(), r.name.as_str()))
-                .collect();
-            let aliased = |n: &Node| scope(&n.qual_name).is_some_and(|s| aliases.contains(&(n.file.as_str(), s.as_str())));
-            let called: Vec<&Node> = called.into_iter().filter(|n| scope(&n.qual_name) == wanted || aliased(n)).collect();
+            // Only a node written in the scope the name ends in can be paired to it, or in one that
+            // opens that, or in an alias: whichever file says so, as headers do.
+            let last_of = |path: &str| path.rsplit("::").next().unwrap_or_default().to_string();
+            let scope = |qual_name: &str| qual_name.rsplit("::").nth(1).unwrap_or_default().to_string();
+            let imports = || self.snap.refs.iter().filter(|r| r.kind == EdgeKind::Imports);
+            let mut openers: HashMap<String, Vec<String>> = HashMap::new();
+            for (scope, module) in imports().filter_map(resolve::opening) {
+                openers.entry(last_of(module)).or_default().push(last_of(scope));
+            }
+            let mut scopes = HashSet::new();
+            let mut queue = vec![scope(name)];
+            while let Some(scope) = queue.pop() {
+                if !scopes.contains(&scope) {
+                    queue.extend(openers.get(&scope).into_iter().flatten().cloned());
+                    scopes.insert(scope);
+                }
+            }
+            let aliases = imports().filter(|r| r.name != Import::GLOB && r.qualifier.as_deref().is_some_and(|q| !q.contains('\t')));
+            scopes.extend(aliases.map(|r| r.name.clone()));
+            let called: Vec<&Node> = called.into_iter().filter(|n| scopes.contains(&scope(&n.qual_name))).collect();
             let paired = self.pairings(&called);
             // An out-of-line definition goes by the name it was paired to, too.
             found.extend(called.iter().copied().filter(|n| in_file(n) && paired.get(&n.id).is_some_and(|p| p == name)));

@@ -962,3 +962,77 @@ fn edits_to_a_base_or_its_alias_reach_the_classes_that_use_it() {
     repo.edit("root.h", "struct Far { void put(int); };\nstruct Root : Far { };\n");
     assert_eq!(repo.calls("d.cpp::D::m"), ["root.h::Far::put"]);
 }
+
+#[test]
+fn a_name_in_an_inline_namespace_is_one_of_the_namespace_around_it_too() {
+    let to = |header: &str, body: &str, from: &str| -> Vec<String> {
+        let repo = Repo::new(&[("l.h", header), ("x.cpp", &format!("#include \"l.h\"\n{body}\n"))]);
+        assert_eq!(repo.find("after"), "l.h::lib::after", "{header}");
+        repo.store.edges_from(from, None, 100).unwrap().into_iter().map(|e| e.to).collect()
+    };
+    let inside = "void put(int); struct W { int a; static void s(); };";
+    let headers = [
+        format!("namespace lib {{ inline namespace v1 {{ {inside} }} void after(int); }}\n"),
+        format!("namespace lib\n{{\ninline\nnamespace v1\n{{\n{inside}\n}}\nvoid after(int);\n}}\n"),
+        format!("namespace lib::inline v1 {{ {inside} }}\nnamespace lib {{ void after(int); }}\n"),
+        format!("namespace lib {{ namespace v0 {{ {inside} }} inline namespace v1 {{ {inside} }} void after(int); }}\n"),
+    ];
+    let all = ["l.h::lib::v1::W", "l.h::lib::v1::put"];
+    for header in &headers {
+        for body in [
+            "using lib::put; using lib::W; void go() { put(1); W w; }",
+            "using namespace lib; void go() { put(1); W w; }",
+            "void go() { lib::put(1); lib::W w; }",
+            "void go() { using lib::put; put(1); lib::W *w; }",
+            "namespace q = lib; void go() { q::put(1); q::W w; }",
+            "void go() { lib::v1::put(1); lib::v1::W w; }",
+        ] {
+            assert_eq!(to(header, body, "x.cpp::go"), all, "{header}{body}");
+        }
+        assert_eq!(to(header, "namespace lib { void go() { put(1); W w; } }", "x.cpp::lib::go"), all, "{header}");
+        assert_eq!(to(header, "void go() { lib::W::s(); }", "x.cpp::go"), ["l.h::lib::v1::W::s"], "{header}");
+    }
+    let nested = "namespace lib { inline namespace a { inline namespace b { void put(int); } } void after(int); }\n";
+    assert_eq!(to(nested, "using lib::put; void go() { put(1); lib::a::put(2); }", "x.cpp::go"), ["l.h::lib::a::b::put"]);
+    let plain = "namespace lib { namespace v1 { void put(int); } void after(int); }\n";
+    assert!(to(plain, "using lib::put; void go() { put(1); lib::put(1); }", "x.cpp::go").is_empty());
+}
+
+#[test]
+fn a_definition_of_what_an_inline_namespace_declares() {
+    let header = "namespace lib { inline namespace v1 { void put(int); struct W { void s(); }; } }\n";
+    let main = "#include \"l.h\"\nvoid go() { lib::put(1); lib::W::s(); lib::v1::put(1); }\n";
+    let mut repo = Repo::new(&[("l.h", header), ("l.cpp", "#include \"l.h\"\nvoid lib::put(int) { }\nvoid lib::W::s() { }\n"), ("x.cpp", main)]);
+    assert_eq!(repo.calls("x.cpp::go"), ["l.cpp::lib::W::s", "l.cpp::lib::put"]);
+    assert_eq!([repo.find("lib::v1::put"), repo.find("lib::v1::W::s")], ["l.cpp::lib::put", "l.cpp::lib::W::s"]);
+    repo.edit("l.h", &header.replace("inline ", ""));
+    repo.edit("l.h", header);
+    assert_eq!(repo.calls("x.cpp::go"), ["l.cpp::lib::W::s", "l.cpp::lib::put"]);
+}
+
+#[test]
+fn a_definition_written_through_an_alias_of_a_header_is_found_by_its_full_name() {
+    let names = "namespace a { namespace b { void f(int); struct K { void m(); }; } }\n";
+    let main = "#include \"h.h\"\nvoid go() { a::b::f(1); a::b::K::m(); }\n";
+    for (header, first, scope) in [
+        (format!("{names}namespace n = a::b;\n"), "", "n"),
+        (format!("{names}namespace m = a;\n"), "namespace n = m::b;\n", "n"),
+        (format!("{names}namespace m = a;\nnamespace n = m::b;\n"), "", "n"),
+        (format!("{names}namespace n = a;\n"), "", "n::b"),
+    ] {
+        let source = format!("#include \"h.h\"\n{first}void {scope}::f(int) {{ }}\nvoid {scope}::K::m() {{ }}\n");
+        // The alias in the header itself, and in one that it includes.
+        for (top, deep) in [(header.as_str(), ""), ("#include \"deep.h\"\n", header.as_str())] {
+            let repo = Repo::new(&[("h.h", top), ("deep.h", deep), ("s.cpp", &source), ("m.cpp", main)]);
+            let (f, m) = (format!("s.cpp::{scope}::f"), format!("s.cpp::{scope}::K::m"));
+            assert_eq!([repo.find("a::b::f"), repo.find("a::b::K::m")], [f.clone(), m.clone()], "{header}{first}");
+            let mut calls = [f, m];
+            calls.sort();
+            assert_eq!(repo.calls("m.cpp::go"), calls, "{header}{first}");
+        }
+    }
+    // An alias of something else pairs with that.
+    let other = format!("{names}namespace z {{ void f(int); }}\nnamespace n = z;\n");
+    let repo = Repo::new(&[("h.h", &other), ("s.cpp", "#include \"h.h\"\nvoid n::f(int) { }\n")]);
+    assert_eq!([repo.find("a::b::f"), repo.find("z::f")], ["h.h::a::b::f", "s.cpp::n::f"]);
+}
