@@ -3329,6 +3329,12 @@ fn blank_macros(src: &[u8], cpp: bool) -> Cow<'_, [u8]> {
         if cpp && code.casts_to_sized(i) {
             tokens(i, i);
         }
+        // `-> decltype(a.f(x), void())`: the grammar reads one expression there and no comma. As `|` it
+        // leaves both sides to read.
+        if cpp && code.text(i) == b"decltype" && code.text(i + 1) == b"(" {
+            let operands = code.arguments(i + 1);
+            put.extend(operands.iter().filter(|operand| code.text(operand.end) == b",").map(|operand| (code.tokens[operand.end].start, b'|')));
+        }
         if i >= inside && code.is_set_apart(i) {
             tokens(i, i);
             claimed[i] = true;
@@ -5324,6 +5330,29 @@ mod tests {
         assert_eq!(symbols(&long), ["class S", "method S::operator T", "method S::after"]);
         // With anything else in it a branch is an item, or part of an expression.
         for kept in ["#if A\nstatic int a;\n#endif\nint b;\n", "int a = b >\n#if A\nC\n#else\nD\n#endif\n;\n", "#if A\n#endif\nint f();\n"] {
+            assert_eq!(prepared(kept), kept);
+        }
+    }
+
+    #[test]
+    fn a_comma_in_decltype_leaves_the_class_around_it() {
+        let results = [
+            ("decltype(a.reserve(n), void())", "decltype(a.reserve(n)| void())"),
+            ("decltype(void(), a.reserve(n), make<T, U>(a, n))", "decltype(void()| a.reserve(n)| make<T, U>(a, n))"),
+            ("decltype(h = a->reserve(h, n), std::declval<T&>())", "decltype(h = a->reserve(h, n)| std::declval<T&>())"),
+        ];
+        for (result, left) in results {
+            let member = format!("  template <class T>\n  static auto f(T &a, int n)\n  -> {result}\n  {{\n    return g(a, n);\n  }}\n");
+            let src = format!(
+                "class A {{\npublic:\n{}  static int last(int b) {{ if (b) {{ b = 1; }} return b; }}\n}};\nint after();\n",
+                member.repeat(12)
+            );
+            assert_eq!(prepared(&src), src.replace(result, left));
+            let found = symbols(&src);
+            assert_eq!((found.len(), found[0].as_str()), (15, "class A"), "{found:?}");
+            assert_eq!(found[13..], ["method A::last", "function after"]);
+        }
+        for kept in ["decltype(make<T, U>(a, b)) x;\n", "std::pair<decltype(a), int> x;\n", "decltype(auto) f(int a, int b);\n"] {
             assert_eq!(prepared(kept), kept);
         }
     }
