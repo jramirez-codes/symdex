@@ -2,21 +2,23 @@
 //!
 //! A name put in a namespace by a `using` is found wherever that namespace is: by code inside it,
 //! by a path that names it, and through a `using namespace` of it, transitively ([`Usings::find`]).
-//! Which namespace each `using namespace` opens is worked out once for a file ([`Usings::new`]),
+//! What all files say is indexed once ([`Written`]). What a file sees of it, and which namespace a
+//! `using namespace` opens there, is worked out for the scopes its lookups ask about ([`Usings`]),
 //! and what all of them open together once for all scopes that open the same ([`Graph`]).
 //!
 //! A lookup doesn't go through every namespace open: it starts from those that have the name, or a
 //! `using` that could lead to it ([`Usings::relevant`]). Where a using-declaration leads is
 //! remembered ([`Meanings`]).
 
-use std::cell::{OnceCell, RefCell};
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::borrow::Cow;
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::meaning::{Meanings, State, Step};
 use super::pair::{Place, join, placed};
-use super::reach::{Graph, Opened};
+use super::reach::{Graph, Name, Opened};
 use crate::model::Import;
 
 /// The namespaces of the whole index.
@@ -46,8 +48,17 @@ impl<'a> Namespaces<'a> {
 
     /// Whether one of the files `visible` opens the namespace `name`.
     fn seen(&self, name: &str, visible: &HashSet<&str>) -> bool {
-        let Some(files) = self.files.get(name) else { return false };
-        if files.len() < visible.len() { files.iter().any(|f| visible.contains(f)) } else { visible.iter().any(|f| files.contains(f)) }
+        self.files.get(name).is_some_and(|files| share(files, visible))
+    }
+
+    /// Whether `scope`, where a `using` is written, is a class.
+    fn is_class(&self, scope: &str) -> bool {
+        !scope.is_empty() && !self.files.contains_key(scope)
+    }
+
+    /// The index's own `name`, if it has that namespace.
+    fn own(&self, name: &str) -> Option<&'a str> {
+        self.files.get_key_value(name).map(|(&own, _)| own)
     }
 
     /// The namespaces inside another whose names end in `path`, each with what is before that.
@@ -59,6 +70,12 @@ impl<'a> Namespaces<'a> {
     fn count(&self, n: usize) {
         self.work.fetch_add(n, Ordering::Relaxed);
     }
+}
+
+/// Whether `a` and `b` have a file in common.
+pub fn share(a: &HashSet<&str>, b: &HashSet<&str>) -> bool {
+    let (few, many) = if a.len() < b.len() { (a, b) } else { (b, a) };
+    few.iter().any(|file| many.contains(file))
 }
 
 /// A `using namespace`, using-declaration or namespace alias, and where it holds.
@@ -100,13 +117,94 @@ impl<'r> Using<'r> {
     }
 }
 
-/// What a name is declared to be in a scope.
+/// What a name is declared to be in a scope, each with the files that say so.
 #[derive(Default)]
 struct Bound<'r> {
     /// By using-declarations: what the name is qualified with.
-    declared: BTreeSet<&'r str>,
+    declared: BTreeMap<&'r str, HashSet<&'r str>>,
     /// By namespace aliases: the namespaces.
-    aliases: BTreeSet<&'r str>,
+    aliases: BTreeMap<&'r str, HashSet<&'r str>>,
+}
+
+/// A `using namespace` in some scope.
+struct Directive<'r> {
+    module: &'r str,
+    /// The files that have it there.
+    files: HashSet<&'r str>,
+    /// The namespaces of the index it can name from where it is, innermost first; none if an
+    /// alias may have a say.
+    may: Option<Vec<&'r str>>,
+}
+
+/// The `using`s and aliases of all files, but for how a file sees them.
+pub struct Written<'r> {
+    spaces: &'r Namespaces<'r>,
+    directives: HashMap<&'r str, Vec<Directive<'r>>>,
+    /// The scope and position of each directive that may name a namespace inside one that another
+    /// opens.
+    inner: Vec<(&'r str, usize)>,
+    /// What each scope declares, by its qualified name and then the name.
+    names: HashMap<&'r str, HashMap<&'r str, Bound<'r>>>,
+    /// Those that hold in a block, by file and in source order.
+    blocks: HashMap<&'r str, Vec<Using<'r>>>,
+    /// The scopes with a using-declaration or alias of each name.
+    naming: HashMap<&'r str, Vec<&'r str>>,
+    /// Those that open a namespace, by their own last segment.
+    opening: HashMap<&'r str, Vec<&'r str>>,
+}
+
+impl<'r> Written<'r> {
+    /// From the imports of every C and C++ file.
+    pub fn new(spaces: &'r Namespaces<'r>, imports: impl Iterator<Item = (&'r str, &'r Import)>) -> Self {
+        // However many files repeat one, it says the same.
+        let mut directives: BTreeMap<(&str, &str), HashSet<&str>> = BTreeMap::new();
+        let mut names: HashMap<&str, HashMap<&str, Bound>> = HashMap::new();
+        let mut blocks: HashMap<&str, Vec<Using>> = HashMap::new();
+        for (file, using) in imports.filter_map(|(file, import)| Some((file, Using::new(import)?))) {
+            match using.place {
+                Place::Block(..) => blocks.entry(file).or_default().push(using),
+                Place::Scope(scope) if using.is_glob() => {
+                    directives.entry((scope, using.module)).or_default().insert(file);
+                }
+                // `using Base::Base;` in a class inherits constructors and declares no name.
+                // In a namespace it is an ordinary one: `using date::date;`.
+                Place::Scope(scope) if using.declaration && spaces.is_class(scope) && last_segment(using.module) == using.local => {}
+                Place::Scope(scope) => {
+                    let bound = names.entry(scope).or_default().entry(using.local).or_default();
+                    if using.declaration { &mut bound.declared } else { &mut bound.aliases }.entry(using.module).or_default().insert(file);
+                }
+            }
+        }
+        for blocks in blocks.values_mut() {
+            blocks.sort_by_key(|u| (u.line, u.local, u.module));
+        }
+        let mut naming: HashMap<&str, Vec<&str>> = HashMap::new();
+        for (&scope, names) in &names {
+            for &name in names.keys() {
+                naming.entry(name).or_default().push(scope);
+            }
+        }
+        let mut opening: HashMap<&str, Vec<&str>> = HashMap::new();
+        let mut inner = Vec::new();
+        let mut by_scope: HashMap<&str, Vec<Directive>> = HashMap::new();
+        for ((scope, module), files) in directives {
+            let absolute = module.strip_prefix("::");
+            let path = absolute.unwrap_or(module);
+            let around = scopes(if absolute.is_some() { "" } else { scope });
+            let first = split_first(path).0;
+            let is_alias = |scope: &&str| names.get(scope).and_then(|n| n.get(first)).is_some_and(|b| !b.aliases.is_empty());
+            let may = (!around.iter().any(is_alias)).then(|| around.iter().filter_map(|s| spaces.own(&join(s, path))).collect());
+            let of_scope = by_scope.entry(scope).or_default();
+            if of_scope.is_empty() {
+                opening.entry(last_segment(scope)).or_default().push(scope);
+            }
+            if may.is_none() || spaces.ending(path).next().is_some() {
+                inner.push((scope, of_scope.len()));
+            }
+            of_scope.push(Directive { module, files, may });
+        }
+        Written { spaces, directives: by_scope, inner, names, blocks, naming, opening }
+    }
 }
 
 /// What [`Usings::find`] found.
@@ -157,116 +255,156 @@ pub fn before<'n>(name: &'n str, path: &str) -> Option<&'n str> {
 /// As many namespaces as are looked through one by one.
 const FEW: usize = 8;
 
+/// A scope, and a name or path as it is written there.
+type At = (String, String);
+
 /// The `using`s and aliases a file sees, but for those in a block of another file.
 pub struct Usings<'r> {
+    written: &'r Written<'r>,
     spaces: &'r Namespaces<'r>,
-    /// The namespaces each scope opens itself, by its qualified name.
-    opens: HashMap<&'r str, BTreeSet<String>>,
-    /// What each scope declares, by its qualified name and then the name.
-    names: HashMap<&'r str, HashMap<&'r str, Bound<'r>>>,
+    /// The file and everything it includes, transitively.
+    visible: Rc<HashSet<&'r str>>,
     /// The file's own that hold in a block, in source order.
-    pub blocks: Vec<Using<'r>>,
-    graph: OnceCell<Rc<Graph>>,
-    /// The scopes with a using-declaration or alias of each name, and those that open a namespace,
-    /// by their own last segment.
-    places: OnceCell<[HashMap<&'r str, Vec<&'r str>>; 2]>,
+    pub blocks: &'r [Using<'r>],
+    graph: Rc<Graph<'r>>,
+    /// What [`Usings::settle`] worked out.
+    settled: OnceCell<HashMap<&'r str, BTreeSet<Name<'r>>>>,
+    /// What [`Usings::unalias`] did, by the scope and the first segment.
+    unaliased: RefCell<HashMap<At, Option<At>>>,
     /// By [`Names::key`].
     meanings: RefCell<HashMap<String, Meanings>>,
 }
 
 impl<'r> Usings<'r> {
-    /// Those of `file`, which sees the files `visible`; `imports` gives a file's imports.
-    pub fn new<I: Iterator<Item = &'r Import>>(
-        spaces: &'r Namespaces<'r>,
-        file: &str,
-        visible: &HashSet<&'r str>,
-        imports: impl Fn(&'r str) -> I,
-    ) -> Self {
-        let mut usings = Usings {
-            spaces,
-            opens: HashMap::new(),
-            names: HashMap::new(),
-            blocks: Vec::new(),
-            graph: OnceCell::new(),
-            places: OnceCell::new(),
+    /// Those of `file`, which sees the files `visible`.
+    pub fn new(written: &'r Written<'r>, file: &str, visible: Rc<HashSet<&'r str>>) -> Self {
+        Usings {
+            written,
+            spaces: written.spaces,
+            visible,
+            blocks: written.blocks.get(file).map(Vec::as_slice).unwrap_or_default(),
+            graph: Rc::default(),
+            settled: OnceCell::new(),
+            unaliased: RefCell::default(),
             meanings: RefCell::default(),
-        };
-        // However many files repeat one, it says the same.
-        let mut directives: BTreeSet<(&str, &str)> = BTreeSet::new();
-        for &seen in visible {
-            for using in imports(seen).filter_map(Using::new) {
-                match using.place {
-                    Place::Block(..) if seen == file => usings.blocks.push(using),
-                    Place::Block(..) => {}
-                    Place::Scope(scope) if using.is_glob() => {
-                        directives.insert((scope, using.module));
-                    }
-                    // `using Base::Base;` in a class inherits constructors and declares no name.
-                    // In a namespace it is an ordinary one: `using date::date;`.
-                    Place::Scope(scope) if using.declaration && usings.is_class(scope) && last_segment(using.module) == using.local => {}
-                    Place::Scope(scope) => {
-                        let bound = usings.names.entry(scope).or_default().entry(using.local).or_default();
-                        if using.declaration { &mut bound.declared } else { &mut bound.aliases }.insert(using.module);
-                    }
-                }
-            }
         }
-        usings.blocks.sort_by_key(|u| (u.line, u.local, u.module));
-        usings.open(directives, visible);
-        usings
     }
 
-    /// Work out which namespaces `directives`, each a scope and what it opens, mean.
-    fn open(&mut self, directives: BTreeSet<(&'r str, &'r str)>, visible: &HashSet<&str>) {
-        let spaces = self.spaces;
-        let mut pending: Vec<(&'r str, String, String)> = Vec::new();
-        for (scope, module) in directives {
-            let (base, module) = self.unalias(scope, module, visible);
-            match self.enclosing(&base, &module, &|n| spaces.seen(n, visible)) {
-                Some(name) => {
-                    self.opens.entry(scope).or_default().insert(name);
-                }
-                None => pending.push((scope, base, module)),
+    fn seen(&self, namespace: &str) -> bool {
+        self.spaces.seen(namespace, &self.visible)
+    }
+
+    /// The directives of `scope` that the file sees.
+    fn directives(&self, scope: &str) -> impl Iterator<Item = &'r Directive<'r>> {
+        let written: &'r Written<'r> = self.written;
+        let all = written.directives.get(scope).into_iter().flatten().inspect(|_| self.spaces.count(1));
+        all.filter(|d| share(&d.files, &self.visible))
+    }
+
+    fn opens_any(&self, scope: &str) -> bool {
+        self.directives(scope).next().is_some()
+    }
+
+    /// The namespace that a directive in `scope` names from where it is, among those the file sees.
+    fn direct(&self, scope: &str, directive: &Directive<'r>) -> Option<Name<'r>> {
+        match &directive.may {
+            Some(may) => may.iter().find(|n| self.seen(n)).map(|&n| Cow::Borrowed(n)),
+            None => {
+                let (base, module) = self.unalias(scope, directive.module);
+                self.enclosing(&base, &module, &|n| self.seen(n)).map(|n| self.name(n))
             }
         }
-        // The rest may name a namespace inside one that another opens. Each round reaches at
-        // least one level of nesting further.
-        loop {
-            let graph = OnceCell::new();
-            let mut more: Vec<(&'r str, BTreeSet<String>)> = Vec::new();
+    }
+
+    /// `name` as the index has it, if it does.
+    fn name(&self, name: String) -> Name<'r> {
+        self.spaces.own(&name).map_or(Cow::Owned(name), Cow::Borrowed)
+    }
+
+    /// The namespaces that `scope` opens itself, but for those only [`Usings::settle`] can tell.
+    /// `last` gives what a directive means that names none the file sees, and none inside another:
+    /// it is given the one of the index it names, if any, and what it says.
+    fn opens_directly(&self, scope: &str, last: &dyn Fn(Option<&'r str>, &'r str) -> Option<&'r str>) -> BTreeSet<Name<'r>> {
+        let mut opens = BTreeSet::new();
+        for directive in self.directives(scope) {
+            let Some(may) = &directive.may else {
+                opens.extend(self.direct(scope, directive));
+                continue;
+            };
+            let module = directive.module.trim_start_matches("::");
+            let last = || last(may.first().copied(), module).filter(|_| self.spaces.ending(module).next().is_none()).map(Cow::Borrowed);
+            opens.extend(self.direct(scope, directive).or_else(last));
+        }
+        opens
+    }
+
+    /// The namespaces that `scope` opens itself, in order.
+    fn opens(&self, scope: &str) -> Vec<Name<'r>> {
+        // One that no file seen opens, or no namespace of the index, as far as its nodes say.
+        let mut opens = self.opens_directly(scope, &|unseen, module| Some(unseen.unwrap_or(module)));
+        if !self.written.inner.is_empty() {
+            opens.extend(self.settled.get_or_init(|| self.settle()).get(scope).into_iter().flatten().cloned());
+        }
+        opens.into_iter().collect()
+    }
+
+    /// Work out which namespaces the directives mean that may be inside one that another opens.
+    fn settle(&self) -> HashMap<&'r str, BTreeSet<Name<'r>>> {
+        let mut settled: HashMap<&'r str, BTreeSet<Name<'r>>> = HashMap::new();
+        let mut pending: Vec<(&'r str, String, String)> = Vec::new();
+        for &(scope, i) in &self.written.inner {
+            let directive = &self.written.directives[scope][i];
+            self.spaces.count(1);
+            if share(&directive.files, &self.visible) && self.direct(scope, directive).is_none() {
+                let (base, module) = self.unalias(scope, directive.module);
+                pending.push((scope, base, module));
+            }
+        }
+        // Those that no file seen opens come after all that one does.
+        let unseen_too = Cell::new(false);
+        // Each round reaches at least one level of nesting further.
+        while !pending.is_empty() {
+            let mut more: Vec<(&'r str, BTreeSet<Name<'r>>)> = Vec::new();
             let mut left = Vec::new();
+            let graph = Rc::new(Graph::default());
+            let opens = |scope: &str| {
+                let mut opens = self.opens_directly(scope, &|unseen, _| unseen.filter(|_| unseen_too.get()));
+                opens.extend(settled.get(scope).into_iter().flatten().cloned());
+                opens.into_iter().collect()
+            };
             for (i, (scope, base, module)) in pending.iter().enumerate() {
-                let inside = if spaces.ending(module).next().is_none() {
+                let inside = if self.spaces.ending(module).next().is_none() {
                     BTreeSet::new()
                 } else {
-                    let graph = graph.get_or_init(|| Rc::new(Graph::new(&self.opens)));
-                    let open = Opened::by(graph, scopes(base));
+                    let open = Opened::by(&graph, scopes(base), &opens);
                     self.spaces.count(graph.steps());
-                    self.inside(module, &open, visible)
+                    self.inside(module, &open)
                 };
-                if inside.is_empty() { left.push(i) } else { more.push((scope, inside)) }
+                if inside.is_empty() { left.push(i) } else { more.push((scope, inside.into_iter().map(Cow::Borrowed).collect())) }
             }
+            let first = more.is_empty() && !unseen_too.replace(unseen_too.get() || more.is_empty());
             if more.is_empty() {
-                // One that no file seen opens.
                 left.retain(|&i| {
                     let (scope, base, module) = &pending[i];
-                    let name = self.enclosing(base, module, &|n| spaces.files.contains_key(n));
-                    more.extend(name.iter().map(|n| (*scope, BTreeSet::from([n.clone()]))));
-                    name.is_none()
+                    let name = self.enclosing(base, module, &|n| self.spaces.files.contains_key(n));
+                    let is_none = name.is_none();
+                    more.extend(name.map(|n| (*scope, BTreeSet::from([self.name(n)]))));
+                    is_none
                 });
             }
-            if more.is_empty() {
+            if more.is_empty() && !first {
                 break;
             }
             for (scope, inside) in more {
-                self.opens.entry(scope).or_default().extend(inside);
+                settled.entry(scope).or_default().extend(inside);
             }
             pending = left.into_iter().map(|i| std::mem::take(&mut pending[i])).collect();
         }
         // No namespace of the index, as far as its nodes say.
         for (scope, _, module) in pending {
-            self.opens.entry(scope).or_default().insert(module);
+            settled.entry(scope).or_default().insert(Cow::Owned(module));
         }
+        settled
     }
 
     /// `module` in the innermost of `base` and the scopes around it where that `exists`.
@@ -278,67 +416,117 @@ impl<'r> Usings<'r> {
     }
 
     /// The namespaces called `module` inside one of `open`: those the file sees, if any.
-    fn inside(&self, module: &str, open: &Opened, visible: &HashSet<&str>) -> BTreeSet<String> {
+    fn inside(&self, module: &str, open: &Opened) -> BTreeSet<&'r str> {
         let inside = self.spaces.ending(module).inspect(|_| self.spaces.count(1)).filter(|(_, outer)| open.contains(outer));
-        let (seen, others): (Vec<&str>, Vec<&str>) = inside.map(|(name, _)| name).partition(|n| self.spaces.seen(n, visible));
-        if seen.is_empty() { others } else { seen }.into_iter().map(String::from).collect()
+        let (seen, others): (Vec<&str>, Vec<&str>) = inside.map(|(name, _)| name).partition(|n| self.seen(n));
+        if seen.is_empty() { others } else { seen }.into_iter().collect()
     }
 
     /// Every namespace open where the scopes around are `scopes`, the last of them the global one.
-    pub fn opened_by<S: AsRef<str>>(&self, scopes: &[S]) -> Opened {
-        let graph = self.graph.get_or_init(|| Rc::new(Graph::new(&self.opens)));
-        let opened = Opened::by(graph, scopes.iter().map(S::as_ref));
-        self.spaces.count(graph.steps());
+    pub fn opened_by<S: AsRef<str>>(&self, scopes: &[S]) -> Opened<'r> {
+        let scopes = scopes.iter().map(S::as_ref).filter(|scope| self.opens_any(scope));
+        let opened = Opened::by(&self.graph, scopes, &|scope| self.opens(scope));
+        self.spaces.count(self.graph.steps());
         opened
+    }
+
+    /// Open `namespace` in `opened` too.
+    pub fn open(&self, opened: &mut Opened<'r>, namespace: &str) {
+        opened.open(namespace, &|scope| self.opens(scope));
+        self.spaces.count(self.graph.steps());
     }
 
     /// `path`, written in `scope`, without the namespace aliases it starts with, and the scope
     /// that is written in. The innermost scope that has the name says whether it is an alias.
-    pub fn unalias(&self, scope: &str, path: &str, visible: &HashSet<&str>) -> (String, String) {
-        let (mut base, mut path) = match path.strip_prefix("::") {
-            Some(absolute) => (String::new(), absolute.to_string()),
-            None => (scope.to_string(), path.to_string()),
+    pub fn unalias(&self, scope: &str, path: &str) -> (String, String) {
+        let (base, path) = match path.strip_prefix("::") {
+            Some(absolute) => ("", absolute),
+            None => (scope, path),
         };
-        // Each is followed once, so that one that names itself ends.
-        let mut followed = HashSet::new();
-        loop {
-            let (first, rest) = split_first(&path);
-            let mut alias = None;
-            for scope in scopes(&base) {
-                if let Some(&target) = self.bound(scope, first).and_then(|b| b.aliases.first())
-                    && followed.insert((scope.to_string(), first.to_string()))
-                {
-                    alias = Some((scope.to_string(), target));
-                    break;
-                }
-                if self.spaces.seen(&join(scope, first), visible) {
-                    break;
-                }
+        // An alias may name another, and so on: each is followed once, for all paths.
+        let mut chain: Vec<(At, At)> = Vec::new();
+        let mut followed: HashSet<(String, String)> = HashSet::new();
+        let mut at = (base.to_string(), split_first(path).0.to_string());
+        let mut end = loop {
+            if !self.written.naming.contains_key(at.1.as_str()) {
+                break None;
             }
-            let Some((scope, target)) = alias else { return (base, path) };
+            if let Some(known) = self.unaliased.borrow().get(&at) {
+                break known.clone();
+            }
+            if !followed.insert(at.clone()) {
+                return self.unalias_ring(base, path);
+            }
+            self.spaces.count(1);
+            let Some((scope, target)) = self.alias(&at.0, &at.1, &HashSet::new()) else {
+                self.unaliased.borrow_mut().insert(at, None);
+                break None;
+            };
+            let absolute = target.strip_prefix("::");
+            let to = (if absolute.is_some() { String::new() } else { scope }, absolute.unwrap_or(target).to_string());
+            let next = (to.0.clone(), split_first(&to.1).0.to_string());
+            chain.push((std::mem::replace(&mut at, next), to));
+        };
+        while let Some((from, (base, target))) = chain.pop() {
+            let real = match end {
+                Some((base, real)) => (base, append(&real, split_first(&target).1)),
+                None => (base, target),
+            };
+            self.unaliased.borrow_mut().insert(from, Some(real.clone()));
+            end = Some(real);
+        }
+        match end {
+            Some((base, real)) => (base, append(&real, split_first(path).1)),
+            None => (base.to_string(), path.to_string()),
+        }
+    }
+
+    /// [`Usings::unalias`] where the aliases lead back to one of them: each is followed once.
+    fn unalias_ring(&self, base: &str, path: &str) -> (String, String) {
+        let (mut base, mut path) = (base.to_string(), path.to_string());
+        let mut followed: HashSet<At> = HashSet::new();
+        loop {
+            self.spaces.count(1);
+            let (first, rest) = split_first(&path);
+            // `namespace x = x;` is of the `x` further out.
+            let Some((scope, target)) = self.alias(&base, first, &followed) else { return (base, path) };
+            followed.insert((scope.clone(), first.to_string()));
             let absolute = target.strip_prefix("::");
             path = append(absolute.unwrap_or(target), rest);
             base = if absolute.is_some() { String::new() } else { scope };
         }
     }
 
+    /// The scope and target of the alias that `name` is in `scope`, if it is one: not one of `but`.
+    fn alias(&self, scope: &str, name: &str, but: &HashSet<At>) -> Option<(String, &'r str)> {
+        for scope in scopes(scope) {
+            let is_new = || but.is_empty() || !but.contains(&(scope.to_string(), name.to_string()));
+            if let Some(target) = self.aliases(scope, name).next().filter(|_| is_new()) {
+                return Some((scope.to_string(), target));
+            }
+            if self.seen(&join(scope, name)) {
+                return None;
+            }
+        }
+        None
+    }
+
     /// Where to look for something in `module`, written in `scope` where the namespaces `open`
     /// are too: the scopes to start from, and what of `module` is still to be found there.
-    pub fn starts(&self, scope: &str, module: &str, open: Option<&Opened>, visible: &HashSet<&str>) -> Vec<Start> {
-        let (base, module) = self.unalias(scope, module, visible);
+    pub fn starts(&self, scope: &str, module: &str, open: Option<&Opened>) -> Vec<Start> {
+        let (base, module) = self.unalias(scope, module);
         if module.is_empty() {
             // `using ::f;`
             return vec![Start::In(String::new(), String::new())];
         }
-        let spaces = self.spaces;
-        if let Some(name) = self.enclosing(&base, &module, &|n| spaces.seen(n, visible)) {
+        if let Some(name) = self.enclosing(&base, &module, &|n| self.seen(n)) {
             return vec![Start::In(name, String::new())];
         }
         let open = open.filter(|open| !open.is_empty());
         if let Some(open) = open {
-            let inside = self.inside(&module, open, visible);
+            let inside = self.inside(&module, open);
             if !inside.is_empty() {
-                return inside.into_iter().map(|name| Start::In(name, String::new())).collect();
+                return inside.into_iter().map(|name| Start::In(name.to_string(), String::new())).collect();
             }
         }
         // A class, or no namespace of the index.
@@ -349,7 +537,7 @@ impl<'r> Usings<'r> {
 
     /// The `names` that the paths `starts` can stand for, where the namespaces `opened` are open.
     /// What a scope has itself hides what it only opens.
-    pub fn find(&self, starts: Vec<Start>, opened: &Opened, visible: &HashSet<&str>, names: &dyn Names) -> Hits {
+    pub fn find(&self, starts: Vec<Start>, opened: &Opened, names: &dyn Names) -> Hits {
         let mut hits = Hits::default();
         // The paths looked for in all of `opened`, and so in all that those open.
         let mut everywhere: HashSet<String> = HashSet::new();
@@ -360,7 +548,7 @@ impl<'r> Usings<'r> {
                 Start::In(scope, path) => queue.push_back(state(scope, path)),
                 Start::Opened(path) => {
                     let relevant = self.relevant(path, opened, names).unwrap_or_else(|| opened.names());
-                    queue.extend(relevant.into_iter().map(|scope| state(scope, path)));
+                    queue.extend(relevant.iter().map(|scope| state(scope, path)));
                     everywhere.insert(path.clone());
                 }
             }
@@ -393,9 +581,9 @@ impl<'r> Usings<'r> {
             if !followed.insert((scope.clone(), split_first(path).0.to_string())) {
                 continue;
             }
-            hits.declared.extend(self.said(&scope, path, visible));
-            for state in self.follow(&scope, path, visible) {
-                if !distinct || !self.remember(&state, visible, names, &mut hits) {
+            hits.declared.extend(self.said(&scope, path));
+            for state in self.follow(&scope, path) {
+                if !distinct || !self.remember(&state, names, &mut hits) {
                     queue.push_back(state);
                 }
             }
@@ -409,44 +597,33 @@ impl<'r> Usings<'r> {
 
     /// Those of `open` where looking for `path` can lead anywhere but to what they open, in
     /// order; none if it takes less to look in all of them.
-    fn relevant<'s>(&'s self, path: &str, open: &'s Opened, names: &'s dyn Names) -> Option<Vec<&'s str>> {
+    fn relevant(&self, path: &str, open: &Opened, names: &dyn Names) -> Option<Vec<String>> {
         let most = open.len();
         if most <= FEW {
             return None;
         }
         let mut relevant = names.scopes_of(path, most)?;
         let mut looked = relevant.len();
-        let [named, opening] = self.places.get_or_init(|| {
-            let mut places = [HashMap::new(), HashMap::new()];
-            for (&scope, names) in &self.names {
-                for &name in names.keys() {
-                    places[0].entry(name).or_insert_with(Vec::new).push(scope);
-                }
-            }
-            for &scope in self.opens.keys() {
-                places[1].entry(last_segment(scope)).or_insert_with(Vec::new).push(scope);
-            }
-            places
-        });
         // A `using` of its first segment, or in a namespace that its start names.
         let mut at = 0;
         for segment in path.split("::") {
             let start = path[..at].strip_suffix("::").unwrap_or_default();
-            let scopes = named.get(segment).into_iter().chain(opening.get(last_segment(start)).filter(|_| at > 0));
-            for scopes in scopes {
-                looked += scopes.len();
-                if looked > most {
-                    return None;
-                }
-                relevant.extend(scopes.iter().filter_map(|&scope| if at == 0 { Some(scope) } else { before(scope, start) }));
+            let naming = self.written.naming.get(segment);
+            let opening = self.written.opening.get(last_segment(start)).filter(|_| at > 0);
+            looked += naming.into_iter().chain(opening).map(Vec::len).sum::<usize>();
+            if looked > most {
+                return None;
             }
+            let naming = naming.into_iter().flatten().filter(|scope| self.binds(scope, segment));
+            let opening = opening.into_iter().flatten().filter(|scope| self.opens_any(scope));
+            relevant.extend(naming.chain(opening).filter_map(|&scope| if at == 0 { Some(scope) } else { before(scope, start) }));
             at += segment.len() + 2;
         }
         self.spaces.count(looked);
         relevant.retain(|scope| open.contains(scope));
         relevant.sort_unstable();
         relevant.dedup();
-        Some(relevant)
+        Some(relevant.into_iter().map(String::from).collect())
     }
 
     /// Where `path` in `scope`, which nothing there is called, leads: to what each scope on its way
@@ -456,10 +633,10 @@ impl<'r> Usings<'r> {
         let mut scope = scope.to_string();
         loop {
             let (first, rest) = split_first(path);
-            if self.bound(&scope, first).is_some_and(|b| !b.declared.is_empty() || rest.is_some()) {
+            if self.declared(&scope, first).next().is_some() || rest.is_some() && self.aliases(&scope, first).next().is_some() {
                 return (opening, Some((scope, path)));
             }
-            if self.opens.contains_key(scope.as_str()) {
+            if self.opens_any(&scope) {
                 opening.push((scope.clone(), path));
             }
             let Some(rest) = rest else { return (opening, None) };
@@ -475,23 +652,22 @@ impl<'r> Usings<'r> {
         if !plain {
             let opened = self.opened_by(&[scope]);
             if let Some(mut relevant) = self.relevant(path, &opened, names) {
-                relevant.retain(|&s| s != scope);
+                relevant.retain(|s| s != scope);
                 if relevant.len() <= 1 {
-                    return relevant.into_iter().map(|scope| state(scope, false)).collect();
+                    return relevant.iter().map(|scope| state(scope, false)).collect();
                 }
             }
         }
-        self.opens.get(scope).into_iter().flatten().map(|open| state(open, true)).collect()
+        self.opens(scope).iter().map(|open| state(open, true)).collect()
     }
 
     /// Where the using-declarations and aliases in `scope` of the first segment of `path` lead.
-    fn follow(&self, scope: &str, path: &str, visible: &HashSet<&str>) -> Vec<State> {
+    fn follow(&self, scope: &str, path: &str) -> Vec<State> {
         let (first, rest) = split_first(path);
-        let Some(bound) = self.bound(scope, first) else { return Vec::new() };
-        let aliased = rest.into_iter().flat_map(|rest| bound.aliases.iter().map(move |&m| (m, rest)));
+        let aliased = rest.into_iter().flat_map(|rest| self.aliases(scope, first).map(move |m| (m, rest)));
         let mut states = Vec::new();
-        for (module, after) in bound.declared.iter().map(|&m| (m, path)).chain(aliased) {
-            for start in self.starts(scope, module, None, visible) {
+        for (module, after) in self.declared(scope, first).map(|m| (m, path)).chain(aliased) {
+            for start in self.starts(scope, module, None) {
                 if let Start::In(scope, path) = start.then(after) {
                     states.push(State { scope, path, asked: segments(after), plain: false });
                 }
@@ -501,24 +677,23 @@ impl<'r> Usings<'r> {
     }
 
     /// What the using-declarations in `scope` of the name `path`, if it is only that, say it is.
-    fn said(&self, scope: &str, path: &str, visible: &HashSet<&str>) -> Vec<String> {
-        let declared = self.bound(scope, path).into_iter().flat_map(|b| &b.declared);
-        declared.map(|m| join(&self.unalias(scope, m, visible).1, path)).collect()
+    fn said(&self, scope: &str, path: &str) -> Vec<String> {
+        self.declared(scope, path).map(|m| join(&self.unalias(scope, m).1, path)).collect()
     }
 
     /// Add to `hits` what `state` means, worked out once for all lookups of the file. False if it
     /// has to be followed with an eye to what else was.
-    fn remember(&self, state: &State, visible: &HashSet<&str>, names: &dyn Names, hits: &mut Hits) -> bool {
+    fn remember(&self, state: &State, names: &dyn Names, hits: &mut Hits) -> bool {
         let key = names.key();
         let mut meanings = self.meanings.borrow_mut().remove(&key).unwrap_or_default();
-        let step = |state: &State| self.step(state, visible, names);
+        let step = |state: &State| self.step(state, names);
         let took = meanings.of(state.clone(), step, &mut hits.found, &mut hits.declared);
         self.spaces.count(took.unwrap_or(1));
         self.meanings.borrow_mut().insert(key, meanings);
         took.is_some()
     }
 
-    fn step(&self, state: &State, visible: &HashSet<&str>, names: &dyn Names) -> Step {
+    fn step(&self, state: &State, names: &dyn Names) -> Step {
         self.spaces.count(1);
         let name = join(&state.scope, &state.path);
         if names.has(&name) {
@@ -532,27 +707,40 @@ impl<'r> Usings<'r> {
         if let Some((scope, path)) = bound {
             step.endless = segments(path) > state.asked;
             if !step.endless {
-                let (said, others) = self.said(&scope, path, visible).into_iter().partition(|name| names.matters(name));
+                let (said, others) = self.said(&scope, path).into_iter().partition(|name| names.matters(name));
                 step.said = said;
                 step.other = others.into_iter().min().map(Rc::from);
-                step.next.extend(self.follow(&scope, path, visible));
+                step.next.extend(self.follow(&scope, path));
             }
         }
         step
     }
 
-    fn bound(&self, scope: &str, name: &str) -> Option<&Bound<'r>> {
-        self.names.get(scope)?.get(name)
+    fn bound(&self, scope: &str, name: &str) -> Option<&'r Bound<'r>> {
+        let written: &'r Written<'r> = self.written;
+        written.names.get(scope)?.get(name)
+    }
+
+    /// Whether a using-declaration or alias in `scope` that the file sees is of `name`.
+    fn binds(&self, scope: &str, name: &str) -> bool {
+        self.declared(scope, name).next().is_some() || self.aliases(scope, name).next().is_some()
+    }
+
+    /// The namespaces that aliases called `name` in `scope` name.
+    fn aliases(&self, scope: &str, name: &str) -> impl Iterator<Item = &'r str> {
+        let all = self.bound(scope, name).into_iter().flat_map(|b| &b.aliases);
+        all.filter(|(_, files)| share(files, &self.visible)).map(|(&module, _)| module)
+    }
+
+    /// What the using-declarations of `name` in `scope` qualify it with.
+    pub fn declared(&self, scope: &str, name: &str) -> impl Iterator<Item = &'r str> {
+        let all = self.bound(scope, name).into_iter().flat_map(|b| &b.declared);
+        all.filter(|(_, files)| share(files, &self.visible)).map(|(&module, _)| module)
     }
 
     /// Whether `scope`, where a `using` is written, is a class.
     pub fn is_class(&self, scope: &str) -> bool {
-        !scope.is_empty() && !self.spaces.files.contains_key(scope)
-    }
-
-    /// What the using-declarations of `name` in `scope` qualify it with.
-    pub fn declared(&self, scope: &str, name: &str) -> Vec<&'r str> {
-        self.bound(scope, name).into_iter().flat_map(|b| b.declared.iter().copied()).collect()
+        self.spaces.is_class(scope)
     }
 }
 

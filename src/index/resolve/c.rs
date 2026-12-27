@@ -54,6 +54,7 @@ mod spaces;
 use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::PoisonError;
 
 pub use pair::{Includes, is_c_file, namespaces, pairings, settle_kinds};
@@ -61,8 +62,8 @@ use pair::{Place, class, join};
 use pool::{Group, is_callable, is_source_macro};
 pub use pool::{Pool, SharedPool};
 use reach::Opened;
-pub use spaces::Namespaces;
-use spaces::{Names, Start, Using, Usings, append, before, last_segment, scopes, split_first};
+use spaces::{Names, Start, Using, Usings, append, before, last_segment, scopes, share, split_first};
+pub use spaces::{Namespaces, Written};
 
 use super::{
     CONFIDENCE_GLOB_IMPORT, CONFIDENCE_IMPORT, CONFIDENCE_MODULE, CONFIDENCE_QUALIFIED, CONFIDENCE_SAME_FILE, CONFIDENCE_UNIQUE, Key, MAX_CANDIDATES,
@@ -79,7 +80,7 @@ pub struct View<'r, 'a> {
     resolver: &'r Resolver<'a>,
     file: &'r str,
     /// The file and everything it includes, transitively.
-    visible: HashSet<&'r str>,
+    visible: Rc<HashSet<&'r str>>,
     includes: &'r Includes<'r>,
     /// What includes the file, transitively, worked out when asked.
     includers: OnceCell<HashSet<&'r str>>,
@@ -102,7 +103,7 @@ struct Site<'s> {
     /// The `using`s and aliases of the blocks it is in, in source order.
     blocks: Vec<&'s Using<'s>>,
     /// Every namespace that a `using namespace` opens there.
-    opened: Opened,
+    opened: Opened<'s>,
     in_class: bool,
 }
 
@@ -119,12 +120,6 @@ impl<'s> Site<'s> {
     fn outermost(&self, path: &str) -> Vec<Start> {
         vec![Start::In(String::new(), path.to_string()), Start::Opened(path.to_string())]
     }
-}
-
-/// Whether `a` and `b` have a file in common.
-fn share(a: &HashSet<&str>, b: &HashSet<&str>) -> bool {
-    let (few, many) = if a.len() < b.len() { (a, b) } else { (b, a) };
-    few.iter().any(|f| many.contains(f))
 }
 
 /// Those of `blocks` that are `wanted`, of the innermost block that has any.
@@ -192,10 +187,9 @@ enum Found {
 }
 
 impl<'r, 'a> View<'r, 'a> {
-    pub fn new(resolver: &'r Resolver<'a>, includes: &'r Includes<'r>, file: &'r str) -> Self {
-        let visible = includes.closure(file);
-        let imports = |seen: &'r str| resolver.imports.get(seen).into_iter().flatten().map(|i| &i.import);
-        let usings = Usings::new(&resolver.namespaces, file, &visible, imports);
+    pub fn new(resolver: &'r Resolver<'a>, includes: &'r Includes<'r>, usings: &'r Written<'r>, file: &'r str) -> Self {
+        let visible = Rc::new(includes.closure(file));
+        let usings = Usings::new(usings, file, visible.clone());
         View { resolver, file, visible, includes, includers: OnceCell::new(), usings, cache: RefCell::default() }
     }
 
@@ -251,11 +245,11 @@ impl<'r, 'a> View<'r, 'a> {
         let in_class = member || class.is_some() || scopes.iter().skip(1).any(|scope| !scope.is_empty() && self.is_class(scope));
         let blocks: Vec<&Using> = blocks.iter().map(|&i| &self.usings.blocks[i]).collect();
         for using in blocks.iter().filter(|u| u.is_glob()) {
-            let starts = self.usings.starts(&scopes[0], &unalias(&blocks, using.module), Some(&opened), &self.visible);
+            let starts = self.usings.starts(&scopes[0], &unalias(&blocks, using.module), Some(&opened));
             for start in starts {
                 match start {
-                    Start::In(scope, unknown) => opened.open(if unknown.is_empty() { &scope } else { &unknown }),
-                    Start::Opened(unknown) => opened.open(&unknown),
+                    Start::In(scope, unknown) => self.usings.open(&mut opened, if unknown.is_empty() { &scope } else { &unknown }),
+                    Start::Opened(unknown) => self.usings.open(&mut opened, &unknown),
                 }
             }
         }
@@ -366,7 +360,7 @@ impl<'r, 'a> View<'r, 'a> {
             if own.is_some_and(|own| self.sees(own)) {
                 break;
             }
-            let mut declared = self.usings.declared(scope, name);
+            let mut declared: Vec<&str> = self.usings.declared(scope, name).collect();
             if self.usings.is_class(scope) {
                 declared.retain(|module| !self.is_alias_of(last_segment(module), name));
             }
@@ -396,7 +390,7 @@ impl<'r, 'a> View<'r, 'a> {
 
     /// The candidates that the paths `starts`, each from a scope, can stand for.
     fn find<'p>(&self, pool: &'p Pool<'a>, starts: Vec<Start>, site: &Site, types: bool) -> Candidates<'p, 'a> {
-        let hits = self.usings.find(starts, &site.opened, &self.visible, &Named { view: self, pool, types });
+        let hits = self.usings.find(starts, &site.opened, &Named { view: self, pool, types });
         Candidates { found: hits.found.iter().filter_map(|name| self.named(pool, name, types)).collect(), declared: hits.declared }
     }
 
@@ -415,7 +409,7 @@ impl<'r, 'a> View<'r, 'a> {
     fn used<'p, M: AsRef<str>>(&self, pool: &'p Pool<'a>, name: &str, scope: &str, modules: &[M], site: &Site, types: bool) -> (Set<'p, 'a>, Found) {
         let starts = modules.iter().flat_map(|m| self.starts(scope, m.as_ref(), name, site)).collect();
         let mut hits = self.find(pool, starts, site, types);
-        hits.declared.extend(modules.iter().map(|m| join(&self.usings.unalias(scope, m.as_ref(), &self.visible).1, name)));
+        hits.declared.extend(modules.iter().map(|m| join(&self.usings.unalias(scope, m.as_ref()).1, name)));
         // In a block or a namespace, it is of a namespace.
         let of_namespace = scope == site.scopes[0] || !self.usings.is_class(scope);
         // At file scope the name is as good as declared there.
@@ -464,7 +458,7 @@ impl<'r, 'a> View<'r, 'a> {
 
     /// Where to look for `name` in `module`, written in `scope`.
     fn starts(&self, scope: &str, module: &str, name: &str, site: &Site) -> Vec<Start> {
-        let starts = self.usings.starts(scope, module, Some(&site.opened), &self.visible);
+        let starts = self.usings.starts(scope, module, Some(&site.opened));
         starts.into_iter().map(|start| start.then(name)).collect()
     }
 
@@ -483,7 +477,7 @@ impl<'r, 'a> View<'r, 'a> {
             (!found.is_empty()).then(|| (self.all_of(found, types), Found::Path))
         };
         let scope = &site.scopes[0];
-        let (base, real) = self.usings.unalias(scope, &site.unalias(path), &self.visible);
+        let (base, real) = self.usings.unalias(scope, &site.unalias(path));
         let target = join(&real, name);
         if path.starts_with("::") {
             return look(vec![Start::In(String::new(), target)]).unwrap_or((Set::These(Vec::new()), Found::Path));
@@ -531,7 +525,7 @@ impl<'r, 'a> View<'r, 'a> {
             let inside = scopes.iter().map(|s| Start::In(s.to_string(), name.to_string()));
             let mut declared = Vec::new();
             for start in inside.chain([Start::Opened(name.to_string())]) {
-                let hits = self.usings.find(vec![start], opened, &self.visible, &names);
+                let hits = self.usings.find(vec![start], opened, &names);
                 if !hits.found.is_empty() {
                     return (hits.found.iter().flat_map(|name| names.named(name)).collect(), hits.declared);
                 }
@@ -1400,5 +1394,30 @@ mod tests {
         let found = declaring(50, NodeKind::Module, "n0::f", the_one_before).found();
         assert!(found.iter().all(|e| *e == ("a.cpp::n0::f".to_string(), CONFIDENCE_IMPORT)), "{found:?}");
         assert!(!found.is_empty());
+    }
+
+    /// `n` headers with a directive each, all seen by `n` source files, each with a call and a
+    /// definition out of line.
+    fn sharing(n: usize) -> Repo {
+        let headers = (0..n).fold(repo(), |repo, i| {
+            let (h, m) = (format!("h{i}.h"), format!("m{i}"));
+            let repo = repo.include("all.h", &h).def(&h, &m, NodeKind::Module).decl(&h, &format!("{m}::q{i}"), Function);
+            repo.def(&h, &format!("w{i}"), NodeKind::Module).using_namespace(&h, &format!("{m}@w{i}"))
+        });
+        (0..n).fold(headers.def("all.h", "deep", NodeKind::Module).def("all.h", "deep::C", Class), |repo, i| {
+            let s = format!("s{i}.cpp");
+            let repo = repo.include(&s, "all.h").using_namespace(&s, "deep").decl("all.h", &format!("deep::C::r{i}"), Method);
+            let repo = repo.add(&s, &format!("C::r{i}"), Method, Marks { written: 1, ..Marks::default() });
+            repo.call(&s, &format!("C::r{i}"), &format!("q{i}"), Some(&format!("w{i}")))
+        })
+    }
+
+    #[test]
+    fn directives_in_a_shared_header_are_not_worked_out_for_every_file() {
+        assert_linear(sharing);
+        let (small, large) = (pairing_work(&sharing(200)), pairing_work(&sharing(400)));
+        assert!(large < small * 5 / 2, "{small} then {large}");
+        let found = sharing(20).found();
+        assert!(found.len() == 20 && found.iter().all(|(_, confidence)| *confidence == CONFIDENCE_IMPORT), "{found:?}");
     }
 }

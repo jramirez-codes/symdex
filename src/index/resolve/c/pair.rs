@@ -5,13 +5,16 @@
 //! namespaces and the `using`s, aliases and declarations the file sees. The resolver
 //! and name lookups both use it; node names and ids stay as they are.
 
-use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::rc::Rc;
+use std::sync::OnceLock;
+
+use rayon::prelude::*;
 
 use super::super::Key;
 use super::reach::Opened;
-use super::spaces::{Names, Namespaces, Start, Usings, before, last_segment, scopes};
+use super::spaces::{Names, Namespaces, Start, Usings, Written, before, last_segment, scopes};
 use crate::lang::{Language, c, modules::FileSet};
 use crate::model::{Import, Marks, Node, NodeKind, RawRef};
 
@@ -172,9 +175,9 @@ pub fn settle_kinds(nodes: &mut [Node], refs: &[RawRef]) {
 struct Scope<'k, 'a> {
     by_qual: &'k HashMap<&'a str, Vec<&'k Key<'a>>>,
     /// The qualified names by their last segment and by their last two, worked out when asked.
-    by_name: &'k OnceCell<HashMap<&'a str, Vec<&'a str>>>,
+    by_name: &'k OnceLock<HashMap<&'a str, Vec<&'a str>>>,
     /// The files it sees.
-    seen: &'k HashSet<&'k str>,
+    seen: Rc<HashSet<&'k str>>,
     usings: Usings<'k>,
 }
 
@@ -201,7 +204,7 @@ impl Scope<'_, '_> {
         let enclosing = enclosing.join("::");
         let around = scopes(&enclosing);
         let name = join(&written.join("::"), definition.name);
-        let declared = |starts, opened: &Opened| self.usings.find(starts, opened, self.seen, &Declared { scope: self, definition }).found;
+        let declared = |starts, opened: &Opened| self.usings.find(starts, opened, &Declared { scope: self, definition }).found;
 
         // The innermost enclosing namespace that declares it wins, then whatever is in reach.
         let none = Opened::default();
@@ -292,32 +295,30 @@ pub fn pairings<'a>(keys: &[Key<'a>], refs: impl Iterator<Item = &'a RawRef>, fi
     for key in keys.iter().filter(|k| is_c_file(k.file)) {
         by_qual.entry(key.qual_name).or_default().push(key);
     }
-    let mut usings_of: HashMap<&str, Vec<&Import>> = HashMap::new();
-    for (file, import) in imports.iter().filter(|(_, i)| !i.module.starts_with(['"', '<'])) {
-        usings_of.entry(file).or_default().push(import);
-    }
     let spaces = namespaces(keys);
+    let usings = Written::new(&spaces, imports.iter().map(|(file, import)| (*file, import)));
 
-    let by_name = OnceCell::new();
-    let mut walked = 0;
+    let by_name = OnceLock::new();
+    // A file at a time, so that only as many files' includes are held as there are threads.
+    let files: Vec<&[&Key]> = definitions.chunk_by(|a, b| a.file == b.file).collect();
+    let found: Vec<Vec<(&Key, String)>> = files
+        .par_iter()
+        .map(|of_file| {
+            let file = of_file[0].file;
+            let seen = Rc::new(includes.closure(file));
+            let scope = Scope { by_qual: &by_qual, by_name: &by_name, usings: Usings::new(&usings, file, seen.clone()), seen };
+            of_file.iter().filter_map(|&key| Some((key, scope.pair(key).filter(|name| name != key.qual_name)?))).collect()
+        })
+        .collect();
+    let walked = files.len();
     let mut paired = HashMap::new();
     // The types among them, by file and written name: their members are named under them.
     let mut types: HashMap<(&str, &str), String> = HashMap::new();
-    // A file at a time, so that only one file's includes are held.
-    for of_file in definitions.chunk_by(|a, b| a.file == b.file) {
-        let file = of_file[0].file;
-        let seen = includes.closure(file);
-        walked += 1;
-        let usings = Usings::new(&spaces, file, &seen, |f| usings_of.get(f).into_iter().flatten().copied());
-        let scope = Scope { by_qual: &by_qual, by_name: &by_name, seen: &seen, usings };
-        for key in of_file {
-            if let Some(name) = scope.pair(key).filter(|name| name != key.qual_name) {
-                if key.kind.is_type() {
-                    types.insert((key.file, key.qual_name), name.clone());
-                }
-                paired.insert(key.id.to_string(), name);
-            }
+    for (key, name) in found.into_iter().flatten() {
+        if key.kind.is_type() {
+            types.insert((key.file, key.qual_name), name.clone());
         }
+        paired.insert(key.id.to_string(), name);
     }
     if !types.is_empty() {
         for key in keys {

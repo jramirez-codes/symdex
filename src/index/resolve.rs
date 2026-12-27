@@ -462,14 +462,16 @@ impl<'a> Resolver<'a> {
             c_files.entry(&r.file).or_default().push(r);
         }
         let mut found: Vec<(&str, &str, EdgeKind, f32)> = refs.par_iter().flat_map_iter(|&r| edges_of(r, self.targets(r))).collect();
-        // Each file's direct includes are worked out once, for every view.
+        // Each file's direct includes, and what its `using`s say, are worked out once, for every view.
         let includes = (!c_files.is_empty()).then(|| {
             let known: HashSet<&str> = self.file_langs.keys().copied().collect();
             let imports = self.imports.iter().flat_map(|(&file, imports)| imports.iter().map(move |i| (file, &i.import)));
-            c::Includes::new(imports, &known, &self.files)
+            let usings = imports.clone().filter(|(file, _)| c::is_c_file(file));
+            (c::Includes::new(imports, &known, &self.files), c::Written::new(&self.namespaces, usings))
         });
         found.par_extend(c_files.par_iter().flat_map_iter(|(file, refs)| {
-            let view = c::View::new(self, includes.as_ref().expect("built when there are C files"), file);
+            let (includes, usings) = includes.as_ref().expect("built when there are C files");
+            let view = c::View::new(self, includes, usings, file);
             refs.iter().flat_map(|&r| edges_of(r, view.targets(r))).collect::<Vec<_>>()
         }));
         let mut edges: BTreeMap<(&str, &str, &str), (EdgeKind, f32)> = BTreeMap::new();

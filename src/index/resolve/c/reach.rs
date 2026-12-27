@@ -2,8 +2,10 @@
 //!
 //! Namespaces may open each other in any way, and a file may ask from every one of them. Those that
 //! all lead to each other open the same, as do those that open the same ones, so each such set is
-//! worked out once and shared ([`Graph::reach`]). Nothing here recurses: a chain may be long.
+//! worked out once and shared ([`Graph::reach`]). Only what is asked about is looked at, as a file may
+//! see many directives that none of its lookups needs. Nothing here recurses: a chain may be long.
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::rc::Rc;
@@ -76,129 +78,161 @@ pub fn components(order: &mut Vec<u32>, root: u32, walk: &mut impl Walk) {
     }
 }
 
-/// The scopes that open namespaces and the namespaces they open, numbered in order of their names.
+/// The name of a namespace: of the index, or as a directive that names none of those has it.
+pub type Name<'r> = Cow<'r, str>;
+
+/// Gives what a scope opens itself.
+pub type Opens<'o, 'r> = &'o dyn Fn(&str) -> Vec<Name<'r>>;
+
+/// The scopes that open namespaces and the namespaces they open, as far as was asked.
 #[derive(Default)]
-pub struct Graph {
-    ids: HashMap<String, u32>,
-    names: Vec<String>,
-    opens: Vec<Vec<u32>>,
-    component: Vec<u32>,
-    /// Whether the nodes of each component lead to themselves.
-    cyclic: Vec<bool>,
-    /// The sets worked out, by the components they start from.
-    reached: RefCell<HashMap<Vec<u32>, Rc<[u32]>>>,
-    held: Cell<usize>,
+pub struct Graph<'r> {
+    known: RefCell<Known<'r>>,
     /// How many steps were taken, for tests of speed.
     steps: Cell<usize>,
 }
 
-/// Numbers the components of a graph.
-struct Number<'g>(&'g mut Graph);
+#[derive(Default)]
+struct Known<'r> {
+    ids: HashMap<Name<'r>, u32>,
+    names: Vec<Name<'r>>,
+    opens: Vec<Vec<u32>>,
+    component: Vec<u32>,
+    /// Whether the nodes of each component lead to themselves.
+    cyclic: Vec<bool>,
+    order: Vec<u32>,
+    /// The sets worked out, by the components they start from.
+    reached: HashMap<Vec<u32>, Rc<[u32]>>,
+    held: usize,
+}
 
-impl Walk for Number<'_> {
+impl<'r> Known<'r> {
+    fn id(&mut self, name: Name<'r>) -> u32 {
+        if let Some(&id) = self.ids.get(&name) {
+            return id;
+        }
+        let id = self.names.len() as u32;
+        self.names.push(name.clone());
+        self.opens.push(Vec::new());
+        self.component.push(0);
+        self.ids.insert(name, id);
+        id
+    }
+}
+
+/// Finds what nodes open, and numbers their components.
+struct Explore<'g, 'o, 'r> {
+    known: &'g mut Known<'r>,
+    opens: Opens<'o, 'r>,
+    steps: usize,
+}
+
+impl Walk for Explore<'_, '_, '_> {
     fn next(&mut self, node: u32) -> Vec<u32> {
-        self.0.opens[node as usize].clone()
+        let names = (self.opens)(&self.known.names[node as usize]);
+        let opens: Vec<u32> = names.into_iter().map(|name| self.known.id(name)).collect();
+        self.steps += 1 + opens.len();
+        self.known.opens[node as usize].clone_from(&opens);
+        opens
     }
 
     fn close(&mut self, members: &[u32]) {
-        let component = self.0.cyclic.len() as u32;
+        let component = self.known.cyclic.len() as u32;
         let first = members[0];
-        self.0.cyclic.push(members.len() > 1 || self.0.opens[first as usize].contains(&first));
+        self.known.cyclic.push(members.len() > 1 || self.known.opens[first as usize].contains(&first));
         for &member in members {
-            self.0.component[member as usize] = component;
+            self.known.component[member as usize] = component;
         }
     }
 }
 
-impl Graph {
-    /// From what each scope opens itself.
-    pub fn new(opens: &HashMap<&str, BTreeSet<String>>) -> Self {
-        let all: BTreeSet<&str> = opens.iter().flat_map(|(&scope, names)| names.iter().map(String::as_str).chain([scope])).collect();
-        let names: Vec<String> = all.into_iter().map(String::from).collect();
-        let ids: HashMap<String, u32> = names.iter().cloned().zip(0..).collect();
-        let of = |name: &String| opens.get(name.as_str()).into_iter().flatten().map(|n| ids[n]).collect();
-        let edges: Vec<Vec<u32>> = names.iter().map(of).collect();
-        let mut graph = Graph { component: vec![0; names.len()], opens: edges, ids, names, ..Graph::default() };
-        graph.steps.set(graph.opens.iter().map(Vec::len).sum::<usize>() + graph.names.len());
-        let mut order = Vec::new();
-        for node in 0..graph.names.len() as u32 {
-            components(&mut order, node, &mut Number(&mut graph));
-        }
-        graph
-    }
-
+impl<'r> Graph<'r> {
     /// The steps taken since this was last asked.
     pub fn steps(&self) -> usize {
         self.steps.take()
     }
 
-    /// Every namespace that `scope` opens, itself or through one it opens, in order.
-    fn reach(&self, scope: &str) -> Option<Rc<[u32]>> {
-        let node = *self.ids.get(scope)? as usize;
-        let mut from: Vec<u32> = if self.cyclic[self.component[node] as usize] {
-            vec![self.component[node]]
+    /// Every namespace that `scope` opens, itself or through one it opens.
+    fn reach(&self, scope: &str, opens: Opens<'_, 'r>) -> Option<Rc<[u32]>> {
+        let mut known = self.known.borrow_mut();
+        let known = &mut *known;
+        let node = match known.ids.get(scope) {
+            Some(&node) => node,
+            None => known.id(Cow::Owned(scope.to_string())),
+        };
+        let mut order = std::mem::take(&mut known.order);
+        let mut explore = Explore { known: &mut *known, opens, steps: 0 };
+        components(&mut order, node, &mut explore);
+        let mut steps = explore.steps;
+        known.order = order;
+
+        let component = known.component[node as usize];
+        let mut from: Vec<u32> = if known.cyclic[component as usize] {
+            vec![component]
         } else {
-            self.opens[node].iter().map(|&n| self.component[n as usize]).collect()
+            known.opens[node as usize].iter().map(|&n| known.component[n as usize]).collect()
         };
         if from.is_empty() {
+            self.steps.set(self.steps.get() + steps);
             return None;
         }
         from.sort_unstable();
         from.dedup();
-        if let Some(reached) = self.reached.borrow().get(&from) {
+        if let Some(reached) = known.reached.get(&from) {
             return Some(reached.clone());
         }
-        let mut seen = vec![false; self.names.len()];
+        let mut seen = vec![false; known.names.len()];
         let mut reached = Vec::new();
-        let mut queue = VecDeque::from([node as u32]);
+        let mut queue = VecDeque::from([node]);
         while let Some(node) = queue.pop_front() {
-            self.steps.set(self.steps.get() + 1 + self.opens[node as usize].len());
-            for &to in &self.opens[node as usize] {
+            steps += 1 + known.opens[node as usize].len();
+            for &to in &known.opens[node as usize] {
                 if !std::mem::replace(&mut seen[to as usize], true) {
                     reached.push(to);
                     queue.push_back(to);
                 }
             }
         }
+        self.steps.set(self.steps.get() + steps);
         reached.sort_unstable();
         let reached: Rc<[u32]> = reached.into();
-        if self.held.get() + reached.len() > MAX_HELD {
-            self.reached.borrow_mut().clear();
-            self.held.set(0);
+        if known.held + reached.len() > MAX_HELD {
+            known.reached.clear();
+            known.held = 0;
         }
-        self.held.set(self.held.get() + reached.len());
-        self.reached.borrow_mut().insert(from, reached.clone());
+        known.held += reached.len();
+        known.reached.insert(from, reached.clone());
         Some(reached)
     }
 }
 
 /// The namespaces open somewhere, with all that those open.
 #[derive(Default)]
-pub struct Opened {
-    graph: Rc<Graph>,
+pub struct Opened<'r> {
+    graph: Rc<Graph<'r>>,
     sets: Vec<Rc<[u32]>>,
     /// Those a block opens, which nothing else may.
     others: BTreeSet<String>,
 }
 
-impl Opened {
+impl<'r> Opened<'r> {
     /// Those that `scopes` open.
-    pub fn by<'s>(graph: &Rc<Graph>, scopes: impl IntoIterator<Item = &'s str>) -> Self {
+    pub fn by<'s>(graph: &Rc<Graph<'r>>, scopes: impl IntoIterator<Item = &'s str>, opens: Opens<'_, 'r>) -> Self {
         let mut opened = Opened { graph: graph.clone(), ..Opened::default() };
         for scope in scopes {
-            opened.through(scope);
+            opened.through(scope, opens);
         }
         opened
     }
 
     /// Open the namespace `name` too.
-    pub fn open(&mut self, name: &str) {
+    pub fn open(&mut self, name: &str, opens: Opens<'_, 'r>) {
         self.others.insert(name.to_string());
-        self.through(name);
+        self.through(name, opens);
     }
 
-    fn through(&mut self, scope: &str) {
-        if let Some(set) = self.graph.reach(scope).filter(|set| !self.sets.iter().any(|s| Rc::ptr_eq(s, set))) {
+    fn through(&mut self, scope: &str, opens: Opens<'_, 'r>) {
+        if let Some(set) = self.graph.reach(scope, opens).filter(|set| !self.sets.iter().any(|s| Rc::ptr_eq(s, set))) {
             self.sets.push(set);
         }
     }
@@ -213,17 +247,16 @@ impl Opened {
     }
 
     pub fn contains(&self, name: &str) -> bool {
-        let in_sets = || self.graph.ids.get(name).is_some_and(|id| self.sets.iter().any(|s| s.binary_search(id).is_ok()));
+        let in_sets = || self.graph.known.borrow().ids.get(name).is_some_and(|id| self.sets.iter().any(|s| s.binary_search(id).is_ok()));
         self.others.contains(name) || in_sets()
     }
 
     /// Their names, in order.
-    pub fn names(&self) -> Vec<&str> {
-        let of_sets = self.sets.iter().flat_map(|s| s.iter()).map(|&id| self.graph.names[id as usize].as_str());
-        let mut names: Vec<&str> = self.others.iter().map(String::as_str).chain(of_sets).collect();
-        names.sort_unstable();
-        names.dedup();
-        names
+    pub fn names(&self) -> Vec<String> {
+        let known = self.graph.known.borrow();
+        let of_sets = self.sets.iter().flat_map(|s| s.iter()).map(|&id| known.names[id as usize].to_string());
+        let names: BTreeSet<String> = self.others.iter().cloned().chain(of_sets).collect();
+        names.into_iter().collect()
     }
 }
 
@@ -231,39 +264,42 @@ impl Opened {
 mod tests {
     use super::*;
 
-    fn graph(edges: &[(&str, &str)]) -> Rc<Graph> {
-        let mut opens: HashMap<&str, BTreeSet<String>> = HashMap::new();
+    /// What each scope opens, by a list of who opens what.
+    fn opens(edges: Vec<(String, String)>) -> impl Fn(&str) -> Vec<Name<'static>> {
+        let mut all: HashMap<String, Vec<String>> = HashMap::new();
         for (from, to) in edges {
-            opens.entry(from).or_default().insert(to.to_string());
+            all.entry(from).or_default().push(to);
         }
-        Rc::new(Graph::new(&opens))
+        move |scope| all.get(scope).into_iter().flatten().map(|n| Cow::Owned(n.clone())).collect()
     }
 
     #[test]
     fn a_scope_opens_what_those_it_opens_do() {
-        let graph = graph(&[("a", "b"), ("b", "c"), ("c", "b"), ("c", "d"), ("e", "e"), ("x", "b"), ("", "a")]);
-        let names = |scopes: &[&str]| Opened::by(&graph, scopes.iter().copied()).names().join(" ");
+        let edges = [("a", "b"), ("b", "c"), ("c", "b"), ("c", "d"), ("e", "e"), ("x", "b"), ("", "a")];
+        let opens = opens(edges.map(|(a, b)| (a.to_string(), b.to_string())).to_vec());
+        let graph = Rc::new(Graph::default());
+        let names = |scopes: &[&str]| Opened::by(&graph, scopes.iter().copied(), &opens).names().join(" ");
         assert_eq!([names(&["a"]), names(&["b"]), names(&["d"]), names(&["e"]), names(&[""])], ["b c d", "b c d", "", "e", "a b c d"]);
         assert_eq!(names(&["e", "b", "none"]), "b c d e");
         // One set for all that open the same.
-        let sets = |scope| Opened::by(&graph, [scope]).sets;
+        let sets = |scope| Opened::by(&graph, [scope], &opens).sets;
         assert!(["a", "c", "x"].iter().all(|s| Rc::ptr_eq(&sets(s)[0], &sets("b")[0])));
-        let mut opened = Opened::by(&graph, ["e"]);
-        opened.open("c");
-        opened.open("elsewhere");
+        let mut opened = Opened::by(&graph, ["e"], &opens);
+        opened.open("c", &opens);
+        opened.open("elsewhere", &opens);
         assert_eq!(opened.names(), ["b", "c", "d", "e", "elsewhere"]);
         assert!(opened.contains("d") && opened.contains("elsewhere") && !opened.contains("a"));
-        assert!(Opened::by(&graph, ["d"]).is_empty());
+        assert!(Opened::by(&graph, ["d"], &opens).is_empty());
     }
 
     #[test]
     fn a_long_chain_needs_no_deep_stack() {
         let run = || {
-            let names: Vec<String> = (0..50_000).map(|i| format!("n{i}")).collect();
-            let chain: Vec<(&str, &str)> = names.windows(2).map(|w| (w[0].as_str(), w[1].as_str())).collect();
-            assert_eq!(Opened::by(&graph(&chain), ["n0"]).len(), 49_999);
-            let ring = [chain, vec![("n49999", "n0")]].concat();
-            assert_eq!(Opened::by(&graph(&ring), ["n7"]).len(), 50_000);
+            let link = |i: usize| (format!("n{i}"), format!("n{}", (i + 1) % 50_000));
+            let chain = opens((0..49_999).map(link).collect());
+            assert_eq!(Opened::by(&Rc::default(), ["n0"], &chain).len(), 49_999);
+            let ring = opens((0..50_000).map(link).collect());
+            assert_eq!(Opened::by(&Rc::default(), ["n7"], &ring).len(), 50_000);
         };
         std::thread::Builder::new().stack_size(128 << 10).spawn(run).unwrap().join().unwrap();
     }
