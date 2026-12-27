@@ -151,6 +151,48 @@ pub struct Written<'r> {
     naming: HashMap<&'r str, Vec<&'r str>>,
     /// Those that open a namespace, by their own last segment.
     opening: HashMap<&'r str, Vec<&'r str>>,
+    /// The namespaces that may be named without an inline one they are in, by each such name.
+    short: HashMap<String, Vec<&'r str>>,
+}
+
+/// As many inline namespaces around one as may each be left out of its name or not.
+const MAX_INLINE: u32 = 4;
+
+/// The names in `spaces` that may be written without an inline namespace they are in, by each name
+/// they then have: `a::b` of `a::v::b`. `opens` has what each scope opens, inline ones included.
+fn short_names<'r>(spaces: &'r Namespaces<'r>, opens: impl Iterator<Item = (&'r str, &'r str)>) -> HashMap<String, Vec<&'r str>> {
+    let inline: HashSet<&str> =
+        opens.filter(|(_, module)| !module.contains("::")).filter_map(|(scope, module)| spaces.own(&join(scope, module))).collect();
+    let mut short: HashMap<String, Vec<&str>> = HashMap::new();
+    if inline.is_empty() {
+        return short;
+    }
+    for &name in spaces.files.keys() {
+        // Its last segment is always written.
+        let ends = name.match_indices("::").map(|(at, _)| at);
+        let segments: Vec<(&str, bool)> =
+            ends.scan(0, |from, at| Some((&name[std::mem::replace(from, at + 2)..at], inline.contains(&name[..at])))).collect();
+        let count = segments.iter().filter(|(_, inline)| *inline).count() as u32;
+        // Of many, all or none are.
+        let ways = if count > MAX_INLINE { 2 } else { 1 << count };
+        for way in 1..ways {
+            let mut nth = 0;
+            let mut written: Vec<&str> = Vec::new();
+            for &(segment, inline) in &segments {
+                let left_out = inline && (count > MAX_INLINE || way >> nth & 1 == 1);
+                nth += u32::from(inline);
+                if !left_out {
+                    written.push(segment);
+                }
+            }
+            written.push(last_segment(name));
+            short.entry(written.join("::")).or_default().push(name);
+        }
+    }
+    for names in short.values_mut() {
+        names.sort_unstable_by_key(|name| (name.len(), *name));
+    }
+    short
 }
 
 impl<'r> Written<'r> {
@@ -184,6 +226,7 @@ impl<'r> Written<'r> {
                 naming.entry(name).or_default().push(scope);
             }
         }
+        let short = short_names(spaces, directives.keys().copied());
         let mut opening: HashMap<&str, Vec<&str>> = HashMap::new();
         let mut inner = Vec::new();
         let mut by_scope: HashMap<&str, Vec<Directive>> = HashMap::new();
@@ -193,7 +236,11 @@ impl<'r> Written<'r> {
             let around = scopes(if absolute.is_some() { "" } else { scope });
             let first = split_first(path).0;
             let is_alias = |scope: &&str| names.get(scope).and_then(|n| n.get(first)).is_some_and(|b| !b.aliases.is_empty());
-            let may = (!around.iter().any(is_alias)).then(|| around.iter().filter_map(|s| spaces.own(&join(s, path))).collect());
+            let named = |scope: &&str| {
+                let name = join(scope, path);
+                spaces.own(&name).into_iter().chain(short.get(&name).into_iter().flatten().copied()).collect::<Vec<_>>()
+            };
+            let may = (!around.iter().any(is_alias)).then(|| around.iter().flat_map(named).collect());
             let of_scope = by_scope.entry(scope).or_default();
             if of_scope.is_empty() {
                 opening.entry(last_segment(scope)).or_default().push(scope);
@@ -203,7 +250,7 @@ impl<'r> Written<'r> {
             }
             of_scope.push(Directive { module, files, may });
         }
-        Written { spaces, directives: by_scope, inner, names, blocks, naming, opening }
+        Written { spaces, directives: by_scope, inner, names, blocks, naming, opening, short }
     }
 }
 
@@ -407,11 +454,16 @@ impl<'r> Usings<'r> {
         settled
     }
 
-    /// `module` in the innermost of `base` and the scopes around it where that `exists`.
+    /// `module` in the innermost of `base` and the scopes around it where that `exists`, itself or in
+    /// an inline namespace there.
     fn enclosing(&self, base: &str, module: &str, exists: &dyn Fn(&str) -> bool) -> Option<String> {
-        scopes(base).into_iter().map(|scope| join(scope, module)).find(|name| {
+        scopes(base).into_iter().map(|scope| join(scope, module)).find_map(|name| {
             self.spaces.count(1);
-            exists(name)
+            if exists(&name) {
+                return Some(name);
+            }
+            let inside = self.written.short.get(&name).into_iter().flatten().inspect(|_| self.spaces.count(1));
+            inside.copied().find(|name| exists(name)).map(String::from)
         })
     }
 

@@ -1060,3 +1060,40 @@ fn source_files_that_one_file_includes_see_those_before_them() {
     repo.edit("all.cpp", "#include \"main.cpp\"\n#include \"util.cpp\"\n");
     assert!(repo.calls("main.cpp::b").is_empty());
 }
+
+#[test]
+fn a_namespace_is_named_without_the_inline_one_it_is_in() {
+    let one = "namespace a { inline namespace v { namespace b { void t(int); struct K { static void s(); }; } } }\n";
+    let two = "namespace a { inline namespace v { inline namespace w { namespace b { inline namespace x { void t(int); struct K { static void s(); }; } } } } }\n";
+    let other = "namespace zz { void t(int); struct K { static void s(); }; }\n";
+    let source = "#include \"home.h\"\nvoid a::b::t(int) { }\nvoid a::b::K::s() { }\n";
+    for (home, full) in [(one, "a::v::b"), (two, "a::v::w::b::x")] {
+        for (header, body, from) in [
+            ("using namespace a::b;", "void go() { t(1); K::s(); }", "go"),
+            ("using namespace ::a::b;", "void go() { t(1); K::s(); }", "go"),
+            ("", "using namespace a::b;\nvoid go() { t(1); K::s(); }", "go"),
+            ("", "void go() { using namespace a::b; t(1); K::s(); }", "go"),
+            ("", "namespace a { using namespace b; void go() { t(1); K::s(); } }", "a::go"),
+            ("namespace z { using namespace a::b; }", "void go() { z::t(1); z::K::s(); }", "go"),
+            ("namespace q = a; using namespace q::b;", "void go() { t(1); K::s(); }", "go"),
+            ("namespace q = a::b;", "void go() { q::t(1); q::K::s(); }", "go"),
+            ("using a::b::t; using a::b::K;", "void go() { t(1); K::s(); }", "go"),
+        ] {
+            let header = format!("#include \"home.h\"\n{header}\n");
+            let main = format!("#include \"home.h\"\n#include \"other.h\"\n#include \"use.h\"\n{body}\n");
+            let mut repo = Repo::new(&[("home.h", home), ("other.h", other), ("use.h", &header), ("main.cpp", &main), ("def.cpp", source)]);
+            let from = format!("main.cpp::{from}");
+            assert_eq!(repo.calls(&from), ["def.cpp::a::b::K::s", "def.cpp::a::b::t"], "{home}{header}{body}");
+            repo.edit("def.cpp", "");
+            assert_eq!(repo.calls(&from), [format!("home.h::{full}::K::s"), format!("home.h::{full}::t")], "{home}{header}{body}");
+        }
+    }
+    // Without `inline`, nothing may be left out; and one of that very name comes first.
+    let plain = one.replace("inline ", "");
+    let main = "#include \"home.h\"\nusing namespace a::b;\nvoid go() { t(1); }\n";
+    let mut repo = Repo::new(&[("home.h", &format!("{one}namespace a {{ namespace b {{ void t(int); }} }}\n")), ("main.cpp", main)]);
+    assert_eq!(repo.calls("main.cpp::go"), ["home.h::a::b::t"]);
+    repo.edit("home.h", &plain);
+    repo.edit("home.h", one);
+    assert_eq!(repo.calls("main.cpp::go"), ["home.h::a::v::b::t"]);
+}
