@@ -1782,6 +1782,10 @@ impl<'s> Code<'s> {
             if starts_item(self.text(at)) && !is_tag_key(self.text(at)) && !parts.is_empty() && items(&parts) {
                 let values = parts.iter().filter(|part| part.first < part.last && self.is_value(part.first + 2));
                 blanked.extend(values.map(|part| (part.first, part.last)));
+                // `EXPORT\nstatic T f(`: left where it is, it would be the type.
+                blanked.extend(
+                    parts.iter().filter(|part| part.first == part.last && is_macro(self.text(part.first))).map(|part| (part.first, part.last)),
+                );
                 parts.clear();
                 (i, star) = (at, None);
             }
@@ -2451,7 +2455,7 @@ impl<'s> Code<'s> {
 
     /// `bool f(T a)\n#if OLD\n= delete;\n#else\n{ ... }\n#endif`: no grammar reads an `#if` between a
     /// function's head, which ends before the token `end`, and the rest of it. The bytes to blank, so
-    /// that one branch is left: the one with the body, or else the first. Where several have a
+    /// that one branch is left: the one with the body, or else the longest. Where several have a
     /// body, all stay, for the calls in them.
     fn branches_after_head(&self, end: usize) -> Vec<Range<usize>> {
         let from = self.branches.partition_point(|b| b.at < end);
@@ -2480,7 +2484,9 @@ impl<'s> Code<'s> {
         if depth > 0 || bodies > 1 || !parts.iter().all(goes_on) {
             return Vec::new();
         }
-        let kept = parts.iter().position(has_body).unwrap_or(0);
+        // Of `: ok(false)` and `: ok(n() < most())` the longer says more.
+        let longest = || (0..parts.len()).rev().max_by_key(|&k| parts[k].len()).unwrap_or(0);
+        let kept = parts.iter().position(has_body).unwrap_or_else(longest);
         let left_out = parts.iter().enumerate().filter(|&(k, part)| k != kept && !part.is_empty());
         lines.extend(left_out.map(|(_, part)| self.tokens[part.start].start..self.tokens[part.end - 1].end));
         lines
@@ -2570,7 +2576,7 @@ impl<'s> Code<'s> {
     /// another or the end of the block after it, is a whole one, whose `;` is in the macro. After
     /// some of them the grammar takes one for a function's head, and all that follows for its body.
     /// The bytes to write for each `;`: on a blank, since a newline has to stay for the lines to be
-    /// right. With no blank beside it, `ERR(a, V)` becomes `ERR(a );`: the bytes to blank for that.
+    /// right. With no blank beside it, [`Code::room_for_end`] makes room: the bytes to blank for that.
     fn statement_ends(&self) -> (Vec<(usize, u8)>, Vec<Range<usize>>) {
         let (mut found, mut blanked) = (Vec::new(), Vec::new());
         // The `)` of the last call found, which another may follow.
@@ -2615,19 +2621,68 @@ impl<'s> Code<'s> {
                 let end = self.tokens[close];
                 if let Some(at) = Some(end.end).into_iter().chain(before).find(|&at| blank(at)) {
                     found.push((at, b';'));
-                } else if before.is_some() && close > i + 2 && !matches!(self.src[end.start - 1], b'\n' | b'\r') {
-                    // The last argument, with the comma before it.
-                    let mut at = close - 1;
-                    while at > i + 1 && self.text(at) != b"," {
-                        at = self.partner[at].filter(|&open| open < at).unwrap_or(at) - 1;
-                    }
-                    let from = if at > i + 1 { self.tokens[at].start } else { self.tokens[i + 1].end };
-                    blanked.push(from..end.start);
-                    found.extend([(end.start - 1, b')'), (end.start, b';')]);
+                } else if before.is_some() && close > i + 2 {
+                    let (put, blank) = self.room_for_end(i, close);
+                    found.extend(put);
+                    blanked.extend(blank);
                 }
             }
         }
         (found, blanked)
+    }
+
+    /// Room for a `;` after the call at `i`, which ends at `close` with no blank after it: the bytes to
+    /// write, and those to blank. The calls among the arguments all stay:
+    /// - `CONV({ f(); })` has a blank before what closes it, and becomes `CONV({ f();});`;
+    /// - `ERR(f(a, b))` loses the last plain argument of the last call in it: `ERR(f(a ));`;
+    /// - `ERR(f())`, at the end of a block, becomes `!ERR(f())`: what is clearly an expression gets its
+    ///   `;` from the grammar there;
+    /// - `ERR(f() + 1)` loses the macro elsewhere: `    f() + 1;`.
+    fn room_for_end(&self, i: usize, close: usize) -> (Vec<(usize, u8)>, Option<Range<usize>>) {
+        let end = self.tokens[close].start;
+        let mut first = close;
+        loop {
+            let at = self.tokens[first].start - 1;
+            if matches!(self.src[at], b' ' | b'\t') {
+                // All that closes the call moves one to the left.
+                let closers = (first..=close).map(|k| self.text(k)[0]).chain([b';']);
+                let places = std::iter::once(at).chain((first..=close).map(|k| self.tokens[k].start));
+                return (places.zip(closers).collect(), None);
+            }
+            if first <= i + 3 || !matches!(self.text(first - 1), b")" | b"}") {
+                break;
+            }
+            first -= 1;
+        }
+        let last_argument = |open: usize| {
+            let plain = |j: &usize| !matches!(self.text(*j), b"," | b"(" | b")" | b"{" | b"}");
+            let from = (open + 1..first).rev().take_while(plain).last()?;
+            let before = from - 1;
+            let start = if self.text(before) == b"," { self.tokens[before].start } else { self.tokens[from].start };
+            let at = self.tokens[first].start - 1;
+            (matches!(self.text(before), b"," | b"(") && !matches!(self.src[at], b'\n' | b'\r')).then_some((start..at + 1, at))
+        };
+        let called = |open: &usize| *open == i + 1 || self.is_word(open - 1) && !is_operator_word(self.text(open - 1));
+        if let Some((range, at)) = self.partner[first].filter(|open| *open < first).filter(called).and_then(last_argument) {
+            return (vec![(at, b')'), (end, b';')], Some(range));
+        }
+        let before = self.tokens[i].start - 1;
+        if self.text(close + 1) == b"}" && matches!(self.src[before], b' ' | b'\t') {
+            return (vec![(before, b'!')], None);
+        }
+        // What is left must be a list of values, or a block.
+        let value = |argument: &Range<usize>| {
+            let word = self.text(argument.start);
+            let named = self.is_word(argument.start) && !is_builtin_type(word) && !is_qualifier(word) && !is_tag_key(word);
+            !argument.is_empty()
+                && (named || matches!(word, b"(" | b"!" | b"&" | b"*" | b"-" | b"~") || self.tokens[argument.start].what == Lexeme::Literal)
+        };
+        let arguments = self.arguments(i + 1);
+        let block = self.text(i + 2) == b"{" && self.text(close - 1) == b"}";
+        if block || arguments.last().is_some_and(|last| last.end == close) && arguments.iter().all(value) {
+            return (vec![(end, b';')], Some(self.tokens[i].start..self.tokens[i + 1].end));
+        }
+        (Vec::new(), None)
     }
 
     /// `unsigned(i) < n` in a body: the C++ grammar reads such a cast for types of one word only, and
@@ -5497,5 +5552,69 @@ mod tests {
         assert_eq!(modules("namespace a::inline v::b { void f(); }\n"), ["b a::v::b", "f a::v::b::f"]);
         assert_eq!(modules("namespace a::inline v::inline /* 2 */ w {\nvoid f();\n}\n"), ["w a::v::w", "f a::v::w::f"]);
         assert_eq!(modules("namespace z { namespace a::b::inline c { struct S {}; } }\n"), ["z z", "c z::a::b::c", "S z::a::b::c::S"]);
+    }
+
+    #[test]
+    fn a_statement_call_without_a_semicolon_keeps_the_calls_in_it() {
+        // The call, and what is called in it.
+        let calls = [
+            ("END(stop(easy))", vec!["stop"]),
+            ("END(stop())", vec!["stop"]),
+            ("END(use(a), stop(b) + 1)", vec!["use", "stop"]),
+            ("END(use(stop(a, b)))", vec!["use", "stop"]),
+            ("END(OUTER(use(a), stop(b)))", vec!["OUTER", "use", "stop"]),
+            ("END(use(a), sizeof(b))", vec!["use"]),
+            ("END(use(a),\n      stop(b,\n           c))", vec!["use", "stop"]),
+            ("CONV({\n  use((U8 *)d);\n  stop(1);\n  })", vec!["use", "stop"]),
+            ("CONV({\nuse((U8 *)d);\nstop(1);\n})", vec!["use", "stop"]),
+            ("CONV({ if (use(a)) { stop(1); } })", vec!["use", "stop"]),
+            ("CONV(a, { use(a); stop(1); })", vec!["use", "stop"]),
+        ];
+        let places = [
+            "{\n  @\n}\n",
+            "{\n@\n}\n",
+            "{\n@\n@\nreturn;\n}\n",
+            "{\n  if (a)\n    @\n  else\n    @\n}\n",
+            "{\n  if (a) {\n    @\n  } else {\n    @\n  }\n}\n",
+            "{\n  switch (a) {\n  case 1:\n    @\n    break;\n  default:\n    @\n  }\n}\n",
+        ];
+        let last = "static void f(int a)\n{\n  use(a);\n  END(stop())\n}\nint after(void) { return 0; }\n";
+        calls_in_each(last, &["use", "END", "stop"]);
+        in_each(last, &["function f", "function after"]);
+        for (call, names) in &calls {
+            for place in places {
+                let src = format!("static void f(int a)\n{}int after(void) {{ return 0; }}\n", place.replace('@', call));
+                in_each(&src, &["function f", "function after"]);
+                for file in FILES {
+                    let index = index(file, &src);
+                    for name in names {
+                        let found = index.refs.iter().filter(|r| r.kind == EdgeKind::Calls && r.name == *name).count();
+                        assert_eq!(found, place.matches('@').count(), "{file} {name}: {src}");
+                    }
+                    let casts = index.refs.iter().filter(|r| r.name == "U8").count();
+                    assert_eq!(casts, place.matches('@').count() * call.matches("U8").count(), "{file}: {src}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_export_above_static_is_not_the_type() {
+        for head in ["EXPORT\nstatic\nXPORT(T) ", "EXPORT\nstatic XPORT(T) *", "EXPORT\nextern T "] {
+            let src = format!("typedef int T;\n{head}f(int a);\nint after(void);\n");
+            in_each(&src, &["type_alias T", "function f", "function after"]);
+            for file in FILES {
+                assert!(index(file, &src).refs.iter().any(|r| r.name == "T"), "{file}: {src}");
+            }
+        }
+    }
+
+    #[test]
+    fn of_the_initializers_in_an_if_the_longer_stay() {
+        let src = "struct G {\n  G()\n#ifdef X\n    : ok(false)\n#else\n    : ok(n() < most())\n#endif\n  {}\n  bool ok;\n};\n";
+        let index = index("a.h", src);
+        for name in ["n", "most"] {
+            assert!(index.refs.iter().any(|r| r.name == name), "{name}");
+        }
     }
 }
