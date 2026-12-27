@@ -72,7 +72,7 @@ impl Language for CFamily {
     }
 
     fn prepare<'s>(&self, src: &'s [u8]) -> Cow<'s, [u8]> {
-        blank_macros(src)
+        blank_macros(src, self.id == "cpp")
     }
 
     fn definitions<'t>(&self, def: Node<'t>, name: Node<'t>, kind: NodeKind, src: &[u8], ancestry: &Ancestry<'t>) -> Vec<Declared<'t>> {
@@ -891,6 +891,7 @@ fn lex(src: &[u8]) -> Vec<Token> {
 /// The code of a file: its tokens without comments and preprocessor lines.
 struct Code<'s> {
     src: &'s [u8],
+    cpp: bool,
     tokens: Vec<Token>,
     /// For each `(`, the index of its `)`, and for each `)` of its `(`.
     partner: Vec<Option<usize>>,
@@ -972,7 +973,7 @@ struct Head {
 }
 
 impl<'s> Code<'s> {
-    fn new(src: &'s [u8], all: &[Token]) -> Self {
+    fn new(src: &'s [u8], all: &[Token], cpp: bool) -> Self {
         let mut tokens = Vec::new();
         let mut after_directive = Vec::new();
         let mut directive = false;
@@ -996,7 +997,7 @@ impl<'s> Code<'s> {
                 Lexeme::LineComment | Lexeme::BlockComment => {}
             }
         }
-        let mut code = Code { src, partner: vec![None; tokens.len()], scope: Vec::new(), after_directive, tokens };
+        let mut code = Code { src, cpp, partner: vec![None; tokens.len()], scope: Vec::new(), after_directive, tokens };
         let mut open = Vec::new();
         for i in 0..code.tokens.len() {
             match code.text(i) {
@@ -1525,7 +1526,8 @@ impl<'s> Code<'s> {
 
     /// The last token of the macro at `i` that R2 may blank: a name with nothing else on its
     /// line, or a call on lines of its own, between declarations, whose arguments no parser can
-    /// read (`PRAGMA(diagnostic push)`: two words side by side). Any other call stays.
+    /// read (`PRAGMA(diagnostic push)`: two words side by side; `HELPER(NE, !=)`: an operator
+    /// alone). Any other call stays.
     fn lone_end(&self, i: usize) -> Option<usize> {
         if self.is_alone(i) {
             return Some(i);
@@ -1536,9 +1538,22 @@ impl<'s> Code<'s> {
         let close = self.partner[i + 1]?;
         let ends_line = self.tokens.get(close + 1).is_none_or(|next| next.line != self.tokens[close].line);
         let literal = |j: usize| self.tokens[j].what == Lexeme::Literal;
+        let end = close.min(i + MAX_HEAD_TOKENS);
+        // `HELPER(NE, !=)`: an operator and nothing else between two commas. In C there is no
+        // namespace to lose by it, and a file that opens `extern "C" {` under an `#ifdef` reads
+        // worse without the call.
+        let mut operator = false;
+        let bare_operator = self.cpp
+            && (i + 2..=end).any(|j| {
+                let ends = j == close || self.text(j) == b",";
+                let found = ends && operator;
+                let is_operator = matches!(self.text(j), [b] if b"=!<>+-*/%^|&~".contains(b));
+                operator = is_operator && (operator || j == i + 2 || self.text(j - 1) == b",");
+                found
+            });
         // And MSVC's `warning(...)` pragma, wherever it is wrapped.
         let unreadable =
-            self.text(i + 2) == b"warning" || (i + 3..close.min(i + MAX_HEAD_TOKENS)).any(|j| self.is_word(j - 1) && (self.is_word(j) || literal(j)));
+            self.text(i + 2) == b"warning" || bare_operator || (i + 3..end).any(|j| self.is_word(j - 1) && (self.is_word(j) || literal(j)));
         (ends_line && unreadable && !self.is_constructor(i) && !matches!(self.text(close + 1), b";" | b"{")).then_some(close)
     }
 
@@ -1620,9 +1635,9 @@ fn is_export(word: &[u8]) -> bool {
 /// Overwrite with spaces the macros the grammar can't read past, by the rules R1 to R6 named
 /// on their matchers, so that what is around them still parses. Nothing moves. A macro that may
 /// be a type, or a call, is left: a wrong blank loses a symbol, which is worse.
-fn blank_macros(src: &[u8]) -> Cow<'_, [u8]> {
+fn blank_macros(src: &[u8], cpp: bool) -> Cow<'_, [u8]> {
     let all = lex(src);
-    let code = Code::new(src, &all);
+    let code = Code::new(src, &all, cpp);
     let mut blank: Vec<Range<usize>> = Vec::new();
     let mut tokens = |first: usize, last: usize| blank.push(code.tokens[first].start..code.tokens[last].end);
     let mut claimed = vec![false; code.tokens.len()];
@@ -2137,6 +2152,22 @@ mod tests {
         let src = "struct H {\n  int a;\n  CONSTX H(int n) : a(n) {}\n  CONSTX INLINE H() : a(0) {}\n  API ~H();\n  CONSTX operator bool() const;\n  CONSTX auto operator*() -> H& { return *this; }\n};\n";
         assert_eq!(symbols(src), ["struct H", "method H::H", "method H::H", "method H::~H", "method H::operator bool", "method H::operator*"]);
         assert_eq!(signatures(src)[1], "CONSTX H(int n)");
+    }
+
+    /// Five of these in a row cost gtest.h its `namespace testing`.
+    #[test]
+    fn a_macro_call_with_a_bare_operator_does_not_cost_the_namespace() {
+        for calls in ["HELPER_(NE, !=)\nHELPER_(LE, <=)\nHELPER_(LT, <)", "OP(+)", "OP(<<, shl)", "OP(int, *, mul)\nOP(int, &&, and)"] {
+            let src = format!("namespace n {{\nint a();\n{calls}\nint b();\nclass C {{ void m(); }};\n}}\nint after();\n");
+            let want = ["module n", "function n::a", "function n::b", "class n::C", "method n::C::m", "function after"];
+            assert_eq!(symbols(&src), want, "{calls}");
+        }
+        assert!(matches!(C.prepare(b"int a(void);\nOP(+)\nint b(void);\n"), Cow::Borrowed(_)));
+        // Operators with something to work on are read as they are.
+        for call in ["CHECK_(-1, a)", "CHECK_(&x)", "CHECK_(*p, !q)", "CHECK_(a, b < c)", "CHECK_(int*, T&)"] {
+            let src = format!("int a();\n{call}\nint b();\n");
+            assert!(matches!(CPP.prepare(src.as_bytes()), Cow::Borrowed(_)), "{call}");
+        }
     }
 
     #[test]
