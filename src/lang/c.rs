@@ -2846,8 +2846,11 @@ impl<'s> Code<'s> {
                 i += 1;
                 continue;
             }
+            // `END_ALLOW\n}` after a statement ends a body, and no list of an enum's values.
+            let first = lines[0].0;
+            let ends = self.text(i) == b"}" && first > 0 && !self.scope[first].declarations && matches!(self.text(first - 1), b";" | b"}");
             // The last of several may belong to what follows: `FIRST\n(1)`, `VALUE\n;`.
-            if self.text(i).first().is_some_and(|b| b",;})=(+-*/%<>!&|^~?:.[]".contains(b)) {
+            if !ends && self.text(i).first().is_some_and(|b| b",;})=(+-*/%<>!&|^~?:.[]".contains(b)) {
                 lines.pop();
             }
             found.extend(lines.into_iter().filter(|&(first, _)| !claimed[first]));
@@ -4790,6 +4793,17 @@ mod tests {
             "void f(int a) {\n#if X\n  if (a) {\n#else\n  g();\n#endif\n  g();\n}\n",
         ] {
             assert_eq!(prepared(src), src);
+        }
+    }
+
+    #[test]
+    fn a_macro_alone_before_the_end_of_a_body_is_no_part_of_it() {
+        let src = "void f(void) {\n  BEGIN_ALLOW\n  g(1);\n  END_ALLOW\n}\nvoid h(void) {\n  g(2);\n}\n";
+        assert_eq!(symbols(src), ["function f", "function h"]);
+        assert!(!prepared(src).contains("ALLOW"));
+        for kept in ["enum E {\n  FIRST,\n  LAST\n};\n", "enum E {\n  LAST\n};\n", "int f(void) {\n  int a[] = {\n    ONE\n  };\n  return a[0];\n}\n"]
+        {
+            assert_eq!(prepared(kept), kept);
         }
     }
 
