@@ -186,9 +186,10 @@ it their namespace, or hide them. A method that is `= delete` in one branch of a
 body in the other can put the members after it in the wrong class (nlohmann's `json.hpp`). A result
 type in capitals right after a lowercase calling convention (`__cdecl RGB f(void)`) hides the
 function. In a `.c` file, what `#ifdef __cplusplus` holds is skipped, and a `#define` between the
-braces of an initializer is no symbol. A namespace opened by a macro isn't known: the `file` of
-`using fmt::file;` is then the visible global `file`, at 0.6 inside a function, so there a `using
-boost::swap;` without boost in the repository can mean a global `swap` of your own.
+braces of an initializer is no symbol. A namespace opened by a macro isn't known. A `using
+fmt::detail::cast;` whose full path finds nothing then means the visible `detail::cast` or `cast`, so
+a `using boost::swap;` without boost in the repository can mean a global `swap` of your own (`std` is
+left out of this).
 
 ## Command-line usage
 
