@@ -50,12 +50,12 @@ use rayon::prelude::*;
 
 use crate::lang::{FileSet, Language, Languages, go};
 use crate::model::{Edge, EdgeKind, Import, Marks, Node, NodeKey, NodeKind, RawRef, friend_class};
-pub use c::{namespaces_changed, visibility_changed};
+pub use c::{namespaces_changed, opening, visibility_changed};
 
 /// Bump when resolution changes (which edges a reference makes, or their confidence): the
 /// snapshot records the version its edges were resolved by, and edges from another version
 /// are all resolved again, since an incremental resolve would keep the old ones it didn't touch.
-pub const RESOLVER_VERSION: u32 = 5;
+pub const RESOLVER_VERSION: u32 = 6;
 
 /// Found through one of the file's imports, or a path naming the module file.
 pub const CONFIDENCE_IMPORT: f32 = 1.0;
@@ -163,6 +163,14 @@ pub fn pairings<'a>(
 
 pub use c::settle_kinds;
 
+/// Whether `node` is in a namespace that one of `refs` opens another inside of, as an inline one is:
+/// then [`pairings`] may pair it though it isn't out of line.
+pub fn may_reopen<'a>(node: &Node, marks: Marks, refs: impl Iterator<Item = &'a RawRef>) -> bool {
+    let key = Key { id: &node.id, kind: node.kind, name: &node.name, qual_name: &node.qual_name, file: &node.file, marks };
+    let opens_again = |scope: &str| node.qual_name.strip_prefix(scope).is_some_and(|rest| scope.is_empty() || rest.starts_with("::"));
+    c::may_reopen(&key) && refs.filter_map(opening).any(|(scope, module)| !module.contains("::") && opens_again(scope))
+}
+
 /// The paths among `files` that are C or C++: an `#include` may name one with no symbols.
 pub fn c_family_files<'a>(files: impl IntoIterator<Item = &'a str>) -> Vec<String> {
     files.into_iter().filter(|f| c::is_c_file(f)).map(str::to_string).collect()
@@ -207,7 +215,10 @@ pub struct Changes {
 /// - its file imports a changed name, as the symbol or as the local name: through an import the
 ///   name looked up is the imported symbol (`h()` after `use util::helper as h;`), or for a JS
 ///   default import the local name, not necessarily the reference's;
-/// - one of its old edges points at a node that is gone, or in a changed file.
+/// - one of its old edges points at a node that is gone, or in a changed file;
+/// - in C and C++, a scope around it or around a node of the reference's name has a changed name, or
+///   a using-declaration of the reference's name is in a class whose bases or aliases do
+///   ([`c::declared_through`]).
 ///
 /// Everything else resolution depends on is paths: which files there are decides what a module
 /// resolves to, and a change to that set sets `changes.full`. In C and C++ it depends on what
@@ -225,11 +236,7 @@ pub fn resolve_changed(nodes: &[Node], refs: &[RawRef], old: Vec<Edge>, changes:
     // The files that import a changed name.
     let import_hit: HashSet<&str> = refs
         .iter()
-        .filter(|r| {
-            Import::from_raw_ref(r).is_some_and(|i| {
-                changes.names.contains(&i.local) || i.symbol.is_some_and(|s| changes.names.contains(&s)) || c::is_in(r, &changes.names)
-            })
-        })
+        .filter(|r| Import::from_raw_ref(r).is_some_and(|i| changes.names.contains(&i.local) || i.symbol.is_some_and(|s| changes.names.contains(&s))))
         .map(|r| r.file.as_str())
         .collect();
     let references = || refs.iter().filter(|r| r.kind.is_reference());
@@ -251,6 +258,7 @@ pub fn resolve_changed(nodes: &[Node], refs: &[RawRef], old: Vec<Edge>, changes:
             }
         }
     }
+    let declared = c::declared_through(&keys, refs, &names);
     // In C and C++ a changed name can also change what another node is paired to, or whether a
     // reference is inside a class, when it names one of the scopes around that node.
     // (`TEST_F(Fixture, Name)` is in the scope `Fixture`).
@@ -262,7 +270,8 @@ pub fn resolve_changed(nodes: &[Node], refs: &[RawRef], old: Vec<Edge>, changes:
     let friends = friends_of(refs);
     let in_scope = |r: &RawRef| {
         let scopes = || [Some(r.from.as_str()), friends.get(r.from.as_str()).copied()].into_iter().flatten();
-        c::is_c_file(&r.file) && (renamed_too.contains(r.name.as_str()) || scopes().any(|id| id.strip_prefix(r.file.as_str()).is_some_and(scoped)))
+        let by_name = |r: &RawRef| renamed_too.contains(r.name.as_str()) || declared.contains(r.name.as_str());
+        c::is_c_file(&r.file) && (by_name(r) || scopes().any(|id| id.strip_prefix(r.file.as_str()).is_some_and(scoped)))
     };
     let mut dirty: HashSet<&str> = references()
         .filter(|r| changes.files.contains(&r.file) || changes.names.contains(&r.name) || import_hit.contains(r.file.as_str()) || in_scope(r))
@@ -378,6 +387,8 @@ struct Resolver<'a> {
     friends: HashMap<&'a str, &'a str>,
     /// What each C and C++ type alias names, by the alias's id.
     aliased: HashMap<&'a str, Vec<&'a RawRef>>,
+    /// What each C and C++ class is derived from, by the class's id.
+    bases: HashMap<&'a str, Vec<&'a RawRef>>,
     /// The candidates of each name C and C++ refer to, by reference kind and name.
     pools: RwLock<HashMap<(&'static str, String), c::SharedPool<'a>>>,
     /// The namespaces of C and C++.
@@ -426,9 +437,13 @@ impl<'a> Resolver<'a> {
         }
         let c_nodes = || nodes.iter().filter(|n| file_langs[n.file].1 == Some(c::FAMILY));
         let kinds: HashMap<&str, NodeKind> = c_nodes().map(|n| (n.id, n.kind)).collect();
-        let mut aliased: HashMap<&str, Vec<&RawRef>> = HashMap::new();
-        for r in refs.iter().filter(|r| r.kind == EdgeKind::References && kinds.get(r.from.as_str()) == Some(&NodeKind::TypeAlias)) {
-            aliased.entry(&r.from).or_default().push(r);
+        let (mut aliased, mut bases) = (HashMap::<&str, Vec<&RawRef>>::new(), HashMap::<&str, Vec<&RawRef>>::new());
+        for r in refs {
+            match (r.kind, kinds.get(r.from.as_str())) {
+                (EdgeKind::References, Some(NodeKind::TypeAlias)) => aliased.entry(&r.from).or_default().push(r),
+                (EdgeKind::Implements, Some(_)) => bases.entry(&r.from).or_default().push(r),
+                _ => {}
+            }
         }
         Resolver {
             langs,
@@ -441,6 +456,7 @@ impl<'a> Resolver<'a> {
             paired,
             kinds,
             aliased,
+            bases,
             friends: friends_of(refs),
             pools: RwLock::default(),
             namespaces: c::namespaces(nodes),
@@ -462,14 +478,16 @@ impl<'a> Resolver<'a> {
             c_files.entry(&r.file).or_default().push(r);
         }
         let mut found: Vec<(&str, &str, EdgeKind, f32)> = refs.par_iter().flat_map_iter(|&r| edges_of(r, self.targets(r))).collect();
-        // Each file's direct includes are worked out once, for every view.
+        // Each file's direct includes, and what its `using`s say, are worked out once, for every view.
         let includes = (!c_files.is_empty()).then(|| {
             let known: HashSet<&str> = self.file_langs.keys().copied().collect();
             let imports = self.imports.iter().flat_map(|(&file, imports)| imports.iter().map(move |i| (file, &i.import)));
-            c::Includes::new(imports, &known, &self.files)
+            let usings = imports.clone().filter(|(file, _)| c::is_c_file(file));
+            (c::Includes::new(imports, &known, &self.files), c::Written::new(&self.namespaces, usings))
         });
         found.par_extend(c_files.par_iter().flat_map_iter(|(file, refs)| {
-            let view = c::View::new(self, includes.as_ref().expect("built when there are C files"), file);
+            let (includes, usings) = includes.as_ref().expect("built when there are C files");
+            let view = c::View::new(self, includes, usings, file);
             refs.iter().flat_map(|&r| edges_of(r, view.targets(r))).collect::<Vec<_>>()
         }));
         let mut edges: BTreeMap<(&str, &str, &str), (EdgeKind, f32)> = BTreeMap::new();

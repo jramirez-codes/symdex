@@ -852,3 +852,371 @@ fn edits_to_an_inner_namespace_of_one_that_a_macro_opened() {
     repo.edit("f.h", "int other;\n");
     assert!(repo.calls("m.cpp::z::go").iter().all(|to| to != "g.h::cast"));
 }
+
+/// The targets of all that `from` refers to, but for the classes `B…`, `D…` and `S…` themselves.
+fn members(repo: &Repo, from: &str) -> Vec<(String, f32)> {
+    let edges = repo.store.edges_from(from, None, 100).unwrap();
+    let is_class = |id: &str| id.rsplit("::").next().is_some_and(|name| name.starts_with(['B', 'D', 'S']));
+    let mut to: Vec<_> = edges.into_iter().filter(|e| !is_class(&e.to)).map(|e| (e.to, e.confidence)).collect();
+    to.sort_by(|a, b| a.0.cmp(&b.0));
+    to
+}
+
+#[test]
+fn a_using_declaration_in_a_class_names_what_its_base_has_or_inherits() {
+    // What `D::go` finds, where some other class has a `put` and an `In` too.
+    let cases = [
+        ("struct B { void put(int); };", "struct D : B { typedef B Super; using Super::put;", "a.h::B::put"),
+        ("struct B { void put(int); };", "struct D : public B { using Super = B; using Super::put;", "a.h::B::put"),
+        ("struct A { void put(int); }; struct B : A {};", "struct D : B { using B::put;", "a.h::A::put"),
+        (
+            "namespace n { struct A { void put(int); }; struct B : virtual protected A {}; struct B2 : B {}; }",
+            "struct D : n::B2 { using n::B2::put;",
+            "a.h::n::A::put",
+        ),
+        ("struct A { void put(int); }; struct B : A {}; using S1 = B; typedef S1 S2;", "struct D : S2 { using S2::put;", "a.h::A::put"),
+        (
+            "template <class T, int N> struct B { void put(int); };",
+            "template <class T> struct D : B<T, 1> { typedef B<T, 1> Base; using Base::put;",
+            "a.h::B::put",
+        ),
+        ("template <class T> struct B { void put(int); };", "template <class T> struct D : B<T> { using B<T>::put;", "a.h::B::put"),
+        ("struct B1 { void get(int); }; struct A { void put(int); }; struct B : B1, A {};", "struct D : B { using B::put;", "a.h::A::put"),
+        ("struct A { void put(int); }; struct B : A { void put(char); };", "struct D : B { using B::put;", "a.h::B::put"),
+        // Several names, in one or two declarations.
+        ("struct B { void put(int); void get(int); };", "struct D : B { typedef B Super; using Super::get, Super::put;", "a.h::B::put"),
+        // Of what isn't indexed, nothing is known; and bases may name each other by mistake.
+        ("struct B {};", "struct D : gone::B { typedef gone::B Super; using Super::put;", ""),
+        ("struct A : B {}; struct B : A {};", "struct D : B { using B::put;", ""),
+    ];
+    for (header, class, wanted) in cases {
+        let header = format!("struct Z {{ void put(int); }};\n{header}\n");
+        let inside = format!("#include \"a.h\"\n{class} void go() {{ put(2); }} }};\nint after(int);\n");
+        let outside = [format!("#include \"a.h\"\n{class} void go(); }};\n"), "#include \"d.h\"\nvoid D::go() { put(2); }\n".to_string()];
+        let wanted: Vec<_> = Some((wanted.to_string(), 0.85)).filter(|(w, _)| !w.is_empty()).into_iter().collect();
+        let repo = Repo::new(&[("a.h", &header), ("d.cpp", &inside)]);
+        assert_eq!(members(&repo, "d.cpp::D::go"), wanted, "{header}{inside}");
+        assert_eq!(repo.find("after"), "d.cpp::after");
+        let repo = Repo::new(&[("a.h", &header), ("d.h", &outside[0]), ("d.cpp", &outside[1])]);
+        assert_eq!(members(&repo, "d.cpp::D::go"), wanted, "{header}{}", outside[0]);
+    }
+    // Types: `typename` may be written, and a base is itself a name of what is derived from it.
+    for using in ["using B::In;", "using typename B::In;", "typedef B Super; using typename Super::In;", "using typename B::Out, B::In;"] {
+        let text = format!(
+            "struct Z {{ struct In {{}}; }};\nstruct A {{ struct In {{}}; struct Out {{}}; }};\nstruct B : A {{}};\nstruct D : B {{ {using} void go() {{ In i; }} }};\n"
+        );
+        let repo = Repo::new(&[("d.cpp", &text)]);
+        assert_eq!(members(&repo, "d.cpp::D::go"), [("d.cpp::A::In".to_string(), 0.9)], "{using}");
+    }
+    let repo =
+        Repo::new(&[("d.cpp", "namespace z { struct A {}; }\nstruct A {};\nstruct B : A {};\nstruct D : B { using B::A; void go() { A a; } };\n")]);
+    assert_eq!(members(&repo, "d.cpp::D::go"), [("d.cpp::A".to_string(), 0.9)]);
+}
+
+#[test]
+fn a_file_scope_using_declaration_comes_before_a_global_it_can_see() {
+    let (g, p) = ("void log(int);\nstruct T {};\n", "namespace util { void log(const char *); struct T {}; }\n");
+    let calls = |files: &[(&str, &str)]| Repo::new(files).calls("x.cpp::go");
+    let both = "#include \"g.h\"\n#include \"p.h\"\n";
+    let go = "void go() { log(\"c\"); }\n";
+    let main = |using: &str| format!("{both}{using}\n{go}");
+    assert_eq!(calls(&[("g.h", g), ("p.h", p), ("x.cpp", &main("using util::log;"))]), ["p.h::util::log"]);
+    assert_eq!(calls(&[("g.h", g), ("p.h", p), ("x.cpp", &main("using ::util::log;"))]), ["p.h::util::log"]);
+    assert_eq!(
+        calls(&[("g.h", g), ("p.h", p), ("u.h", &format!("{both}using util::log;\n")), ("x.cpp", &format!("#include \"u.h\"\n{go}"))]),
+        ["p.h::util::log"]
+    );
+    let around = format!("{both}using util::log;\nnamespace z {{ {go} }}\n");
+    assert_eq!(Repo::new(&[("g.h", g), ("p.h", p), ("x.cpp", &around)]).calls("x.cpp::z::go"), ["p.h::util::log"]);
+    // The global one if the other isn't indexed, or is only in some file not included.
+    for using in ["using std::log;", "using gone::log;"] {
+        assert_eq!(calls(&[("g.h", g), ("p.h", p), ("x.cpp", &main(using))]), ["g.h::log"], "{using}");
+    }
+    assert_eq!(calls(&[("g.h", g), ("old/p.h", p), ("x.cpp", &format!("#include \"g.h\"\nusing util::log;\n{go}"))]), ["g.h::log"]);
+}
+
+#[test]
+fn edits_to_a_base_or_its_alias_reach_the_classes_that_use_it() {
+    let d = "#include \"sup.h\"\nclass D : public Super { using Super::Base; using Super::put; void m(); };\n";
+    let base = "struct Base { int a; void put(int); };\nstruct Other { int b; };\n";
+    let sup = |target: &str| format!("#include \"base.h\"\nusing Super = {target};\n");
+    let source = "#include \"d.h\"\nvoid D::m() { Base *b = 0; put(1); }\n";
+    let mut repo = Repo::new(&[("base.h", base), ("sup.h", &sup("Base")), ("d.h", d), ("d.cpp", source)]);
+    let refers = |repo: &Repo| repo.store.edges_from("d.cpp::D::m", None, 100).unwrap().into_iter().map(|e| e.to).collect::<Vec<_>>();
+    assert_eq!(refers(&repo), ["base.h::Base", "base.h::Base::put"]);
+    repo.edit("sup.h", &sup("Other"));
+    assert!(refers(&repo).is_empty());
+    repo.edit("sup.h", &sup("Base"));
+    assert_eq!(refers(&repo), ["base.h::Base", "base.h::Base::put"]);
+    // Through a second alias, and what the base inherits, each in a file of its own.
+    repo.edit("sup.h", "#include \"two.h\"\nusing Super = Two;\n");
+    repo.edit("two.h", "#include \"base.h\"\ntypedef Other Two;\n");
+    assert!(refers(&repo).is_empty());
+    repo.edit("two.h", "#include \"base.h\"\ntypedef Base Two;\n");
+    assert_eq!(refers(&repo), ["base.h::Base", "base.h::Base::put"]);
+    repo.edit("base.h", "#include \"root.h\"\nstruct Base : Root {};\nstruct Other {};\n");
+    repo.edit("root.h", "struct Root { void put(int); };\n");
+    assert_eq!(repo.calls("d.cpp::D::m"), ["root.h::Root::put"]);
+    repo.edit("root.h", "struct Root { };\nstruct Far { void put(int); };\n");
+    assert!(repo.calls("d.cpp::D::m").is_empty());
+    repo.edit("root.h", "struct Far { void put(int); };\nstruct Root : Far { };\n");
+    assert_eq!(repo.calls("d.cpp::D::m"), ["root.h::Far::put"]);
+}
+
+#[test]
+fn a_name_in_an_inline_namespace_is_one_of_the_namespace_around_it_too() {
+    let to = |header: &str, body: &str, from: &str| -> Vec<String> {
+        let repo = Repo::new(&[("l.h", header), ("x.cpp", &format!("#include \"l.h\"\n{body}\n"))]);
+        assert_eq!(repo.find("after"), "l.h::lib::after", "{header}");
+        repo.store.edges_from(from, None, 100).unwrap().into_iter().map(|e| e.to).collect()
+    };
+    let inside = "void put(int); struct W { int a; static void s(); };";
+    let headers = [
+        format!("namespace lib {{ inline namespace v1 {{ {inside} }} void after(int); }}\n"),
+        format!("namespace lib\n{{\ninline\nnamespace v1\n{{\n{inside}\n}}\nvoid after(int);\n}}\n"),
+        format!("namespace lib::inline v1 {{ {inside} }}\nnamespace lib {{ void after(int); }}\n"),
+        format!("namespace lib {{ namespace v0 {{ {inside} }} inline namespace v1 {{ {inside} }} void after(int); }}\n"),
+    ];
+    let all = ["l.h::lib::v1::W", "l.h::lib::v1::put"];
+    for header in &headers {
+        for body in [
+            "using lib::put; using lib::W; void go() { put(1); W w; }",
+            "using namespace lib; void go() { put(1); W w; }",
+            "void go() { lib::put(1); lib::W w; }",
+            "void go() { using lib::put; put(1); lib::W *w; }",
+            "namespace q = lib; void go() { q::put(1); q::W w; }",
+            "void go() { lib::v1::put(1); lib::v1::W w; }",
+        ] {
+            assert_eq!(to(header, body, "x.cpp::go"), all, "{header}{body}");
+        }
+        assert_eq!(to(header, "namespace lib { void go() { put(1); W w; } }", "x.cpp::lib::go"), all, "{header}");
+        assert_eq!(to(header, "void go() { lib::W::s(); }", "x.cpp::go"), ["l.h::lib::v1::W::s"], "{header}");
+    }
+    let nested = "namespace lib { inline namespace a { inline namespace b { void put(int); } } void after(int); }\n";
+    assert_eq!(to(nested, "using lib::put; void go() { put(1); lib::a::put(2); }", "x.cpp::go"), ["l.h::lib::a::b::put"]);
+    let plain = "namespace lib { namespace v1 { void put(int); } void after(int); }\n";
+    assert!(to(plain, "using lib::put; void go() { put(1); lib::put(1); }", "x.cpp::go").is_empty());
+}
+
+#[test]
+fn a_definition_of_what_an_inline_namespace_declares() {
+    let header = "namespace lib { inline namespace v1 { void put(int); struct W { void s(); }; } }\n";
+    let main = "#include \"l.h\"\nvoid go() { lib::put(1); lib::W::s(); lib::v1::put(1); }\n";
+    let mut repo = Repo::new(&[("l.h", header), ("l.cpp", "#include \"l.h\"\nvoid lib::put(int) { }\nvoid lib::W::s() { }\n"), ("x.cpp", main)]);
+    assert_eq!(repo.calls("x.cpp::go"), ["l.cpp::lib::W::s", "l.cpp::lib::put"]);
+    assert_eq!([repo.find("lib::v1::put"), repo.find("lib::v1::W::s")], ["l.cpp::lib::put", "l.cpp::lib::W::s"]);
+    repo.edit("l.h", &header.replace("inline ", ""));
+    repo.edit("l.h", header);
+    assert_eq!(repo.calls("x.cpp::go"), ["l.cpp::lib::W::s", "l.cpp::lib::put"]);
+}
+
+#[test]
+fn a_definition_written_through_an_alias_of_a_header_is_found_by_its_full_name() {
+    let names = "namespace a { namespace b { void f(int); struct K { void m(); }; } }\n";
+    let main = "#include \"h.h\"\nvoid go() { a::b::f(1); a::b::K::m(); }\n";
+    for (header, first, scope) in [
+        (format!("{names}namespace n = a::b;\n"), "", "n"),
+        (format!("{names}namespace m = a;\n"), "namespace n = m::b;\n", "n"),
+        (format!("{names}namespace m = a;\nnamespace n = m::b;\n"), "", "n"),
+        (format!("{names}namespace n = a;\n"), "", "n::b"),
+    ] {
+        let source = format!("#include \"h.h\"\n{first}void {scope}::f(int) {{ }}\nvoid {scope}::K::m() {{ }}\n");
+        // The alias in the header itself, and in one that it includes.
+        for (top, deep) in [(header.as_str(), ""), ("#include \"deep.h\"\n", header.as_str())] {
+            let repo = Repo::new(&[("h.h", top), ("deep.h", deep), ("s.cpp", &source), ("m.cpp", main)]);
+            let (f, m) = (format!("s.cpp::{scope}::f"), format!("s.cpp::{scope}::K::m"));
+            assert_eq!([repo.find("a::b::f"), repo.find("a::b::K::m")], [f.clone(), m.clone()], "{header}{first}");
+            let mut calls = [f, m];
+            calls.sort();
+            assert_eq!(repo.calls("m.cpp::go"), calls, "{header}{first}");
+        }
+    }
+    // An alias of something else pairs with that.
+    let other = format!("{names}namespace z {{ void f(int); }}\nnamespace n = z;\n");
+    let repo = Repo::new(&[("h.h", &other), ("s.cpp", "#include \"h.h\"\nvoid n::f(int) { }\n")]);
+    assert_eq!([repo.find("a::b::f"), repo.find("z::f")], ["h.h::a::b::f", "s.cpp::n::f"]);
+}
+
+#[test]
+fn source_files_that_one_file_includes_see_those_before_them() {
+    let (macros, main) = ("#define SQ(x) ((x)*(x))\nstatic int sq(int x) { return x; }\n", "int b(void) { return SQ(3) + sq(3); }\n");
+    let calls = |files: &[(&str, &str)], from: &str| Repo::new(files).calls(from);
+    let unit = "#include \"util.c\"\n#include \"main.c\"\n";
+    assert_eq!(calls(&[("all.c", unit), ("util.c", macros), ("main.c", main)], "main.c::b"), ["util.c::SQ", "util.c::sq"]);
+    // Whether through headers, and also in what the later one includes.
+    let files = [("all.c", "#include \"u.h\"\n#include \"main.c\"\n"), ("u.h", "#include \"util.c\"\n"), ("util.c", macros)];
+    let deeper = [("main.c", "#include \"in.h\"\n"), ("in.h", main)];
+    assert_eq!(calls(&[files.as_slice(), &deeper].concat(), "in.h::b"), ["util.c::SQ", "util.c::sq"]);
+    // Not what comes later, nor what nothing includes together, and its own first.
+    let swapped = "#include \"main.c\"\n#include \"util.c\"\n";
+    assert!(calls(&[("all.c", swapped), ("util.c", macros), ("main.c", main)], "main.c::b").is_empty());
+    assert!(calls(&[("util.c", macros), ("main.c", main)], "main.c::b").is_empty());
+    let own = format!("static int sq(int x) {{ return 1; }}\n{main}");
+    assert_eq!(calls(&[("all.c", unit), ("util.c", macros), ("main.c", &own)], "main.c::b"), ["main.c::sq", "util.c::SQ"]);
+    // In C++ the macros only.
+    let unit = "#include \"util.cpp\"\n#include \"main.cpp\"\n";
+    let mut repo = Repo::new(&[("all.cpp", unit), ("util.cpp", macros), ("main.cpp", main)]);
+    assert_eq!(repo.calls("main.cpp::b"), ["util.cpp::SQ"]);
+    repo.edit("all.cpp", "#include \"main.cpp\"\n#include \"util.cpp\"\n");
+    assert!(repo.calls("main.cpp::b").is_empty());
+}
+
+#[test]
+fn a_namespace_is_named_without_the_inline_one_it_is_in() {
+    let one = "namespace a { inline namespace v { namespace b { void t(int); struct K { static void s(); }; } } }\n";
+    let two = "namespace a { inline namespace v { inline namespace w { namespace b { inline namespace x { void t(int); struct K { static void s(); }; } } } } }\n";
+    let other = "namespace zz { void t(int); struct K { static void s(); }; }\n";
+    let source = "#include \"home.h\"\nvoid a::b::t(int) { }\nvoid a::b::K::s() { }\n";
+    for (home, full) in [(one, "a::v::b"), (two, "a::v::w::b::x")] {
+        for (header, body, from) in [
+            ("using namespace a::b;", "void go() { t(1); K::s(); }", "go"),
+            ("using namespace ::a::b;", "void go() { t(1); K::s(); }", "go"),
+            ("", "using namespace a::b;\nvoid go() { t(1); K::s(); }", "go"),
+            ("", "void go() { using namespace a::b; t(1); K::s(); }", "go"),
+            ("", "namespace a { using namespace b; void go() { t(1); K::s(); } }", "a::go"),
+            ("namespace z { using namespace a::b; }", "void go() { z::t(1); z::K::s(); }", "go"),
+            ("namespace q = a; using namespace q::b;", "void go() { t(1); K::s(); }", "go"),
+            ("namespace q = a::b;", "void go() { q::t(1); q::K::s(); }", "go"),
+            ("using a::b::t; using a::b::K;", "void go() { t(1); K::s(); }", "go"),
+        ] {
+            let header = format!("#include \"home.h\"\n{header}\n");
+            let main = format!("#include \"home.h\"\n#include \"other.h\"\n#include \"use.h\"\n{body}\n");
+            let mut repo = Repo::new(&[("home.h", home), ("other.h", other), ("use.h", &header), ("main.cpp", &main), ("def.cpp", source)]);
+            let from = format!("main.cpp::{from}");
+            assert_eq!(repo.calls(&from), ["def.cpp::a::b::K::s", "def.cpp::a::b::t"], "{home}{header}{body}");
+            repo.edit("def.cpp", "");
+            assert_eq!(repo.calls(&from), [format!("home.h::{full}::K::s"), format!("home.h::{full}::t")], "{home}{header}{body}");
+        }
+    }
+    // Without `inline`, nothing may be left out; and one of that very name comes first.
+    let plain = one.replace("inline ", "");
+    let main = "#include \"home.h\"\nusing namespace a::b;\nvoid go() { t(1); }\n";
+    let mut repo = Repo::new(&[("home.h", &format!("{one}namespace a {{ namespace b {{ void t(int); }} }}\n")), ("main.cpp", main)]);
+    assert_eq!(repo.calls("main.cpp::go"), ["home.h::a::b::t"]);
+    repo.edit("home.h", &plain);
+    repo.edit("home.h", one);
+    assert_eq!(repo.calls("main.cpp::go"), ["home.h::a::v::b::t"]);
+}
+
+#[test]
+fn types_and_calls_reach_an_inline_namespace_through_the_headers_of_headers() {
+    let declared = "void t(int); struct W { int a; };";
+    let other = "namespace zz { void t(int); struct W { int z; }; }\n";
+    for (home, full) in [
+        (format!("namespace a {{ inline namespace v {{ namespace b {{ {declared} }} }} }}\n"), "a::v::b"),
+        (format!("namespace a {{ inline namespace v {{ inline namespace w {{ namespace b {{ {declared} }} }} }} }}\n"), "a::v::w::b"),
+        (format!("namespace a {{ inline namespace v {{ namespace b {{ inline namespace x {{ {declared} }} }} }} }}\n"), "a::v::b::x"),
+        (format!("namespace a::inline v::b {{ {declared} }}\n"), "a::v::b"),
+    ] {
+        for using in ["using namespace a::b;", "namespace q = a::b;\nusing namespace q;", "using a::b::t;\nusing a::b::W;"] {
+            // Each header sees the one before it, and the caller only the last.
+            let (deep, top) = (format!("#include \"home.h\"\n{using}\n"), "#include \"other.h\"\n#include \"deep.h\"\n");
+            let main = "#include \"top.h\"\nvoid go() { t(1); W w; }\n";
+            let mut repo = Repo::new(&[("home.h", &home), ("other.h", other), ("deep.h", &deep), ("top.h", top), ("main.cpp", main)]);
+            let refers =
+                |repo: &Repo| repo.store.edges_from("main.cpp::go", None, 100).unwrap().into_iter().map(|e| (e.to, e.confidence)).collect::<Vec<_>>();
+            let wanted = [(format!("home.h::{full}::W"), 0.85), (format!("home.h::{full}::t"), 0.85)];
+            assert_eq!(refers(&repo), wanted, "{home}{using}");
+            // `edit` compares with a fresh index each time.
+            repo.edit("home.h", &home.replace("inline ", ""));
+            repo.edit("deep.h", "#include \"home.h\"\n");
+            repo.edit("home.h", &home);
+            repo.edit("deep.h", &deep);
+            assert_eq!(refers(&repo), wanted, "{home}{using}");
+        }
+    }
+}
+
+#[test]
+fn a_namespace_of_many_segments_opens_those_around_it() {
+    let home = "namespace a::inline v::b { void t(int); }\n";
+    let last = "namespace a::b::inline v { void t(int); }\n";
+    let other = "namespace zz { void t(int); }\n";
+    for (home, full) in [(home, "a::v::b"), (last, "a::b::v")] {
+        for (using, call) in
+            [("", "a::b::t(1);"), ("namespace q = a;", "q::b::t(1);"), ("using namespace a;", "b::t(1);"), ("using namespace a::b;", "t(1);")]
+        {
+            let main = format!("#include \"home.h\"\n#include \"other.h\"\n{using}\nvoid go() {{ {call} }}\n");
+            let source = "#include \"home.h\"\nvoid a::b::t(int) { }\n";
+            let mut repo = Repo::new(&[("home.h", home), ("other.h", other), ("main.cpp", &main), ("def.cpp", source)]);
+            assert_eq!(repo.calls("main.cpp::go"), ["def.cpp::a::b::t"], "{home}{main}");
+            repo.edit("def.cpp", "");
+            assert_eq!(repo.calls("main.cpp::go"), [format!("home.h::{full}::t")], "{home}{main}");
+        }
+    }
+}
+
+#[test]
+fn a_definition_in_a_namespace_reopened_without_its_inline_one() {
+    let inside = "void t(int); template <class T> void m(T); struct K { static void s(); }; struct F; extern int n;";
+    let other = "namespace zz { void t(int); template <class T> void m(T); struct K { static void s(); }; struct F { int z; }; }\n";
+    let defined = "void t(int) { } template <class T> void m(T) { } void K::s() { } struct F { static void r() { } };";
+    let homes = [
+        (format!("namespace a {{ inline namespace v {{ namespace b {{ {inside} }} }} }}\n"), "a::v::b"),
+        (format!("namespace a {{ inline namespace v {{ inline namespace w {{ namespace b {{ {inside} }} }} }} }}\n"), "a::v::w::b"),
+        (format!("namespace a::inline v::b {{ {inside} }}\n"), "a::v::b"),
+        (format!("inline namespace v {{ namespace a {{ namespace b {{ {inside} }} }} }}\n"), "v::a::b"),
+    ];
+    let source = |open: &str, close: &str| format!("#include \"home.h\"\n{open} {defined} {close}\n");
+    for (home, full) in &homes {
+        for source in [
+            source("namespace a { namespace b {", "} }"),
+            source("namespace a::b {", "}"),
+            source("namespace a { namespace b { void own(); } } namespace a::b {", "}"),
+        ] {
+            for (using, body) in [
+                ("using namespace a::b;", "t(1); m(1); K::s(); F::r();"),
+                ("", "a::b::t(1); a::b::m(1); a::b::K::s(); a::b::F::r();"),
+                ("namespace q = a::b;", "q::t(1); q::m(1); q::K::s(); q::F::r();"),
+            ] {
+                let main = format!("#include \"home.h\"\n#include \"other.h\"\n{using}\nvoid go() {{ {body} }}\n");
+                let mut repo = Repo::new(&[("home.h", home), ("other.h", other), ("main.cpp", &main), ("def.cpp", &source)]);
+                let all = ["def.cpp::a::b::F::r", "def.cpp::a::b::K::s", "def.cpp::a::b::m", "def.cpp::a::b::t"];
+                assert_eq!(repo.calls("main.cpp::go"), all, "{home}{source}{main}");
+                // Asked for by the full name, it is found too.
+                let named = repo.store.nodes_named(&format!("{full}::t"), None, 9).unwrap();
+                assert!(named.iter().any(|n| n.id == "def.cpp::a::b::t"), "{home}{source}");
+                // `edit` compares with a fresh index each time.
+                repo.edit("home.h", &home.replace("inline ", ""));
+                repo.edit("home.h", home);
+                repo.edit("def.cpp", &source.replace("#include \"home.h\"\n", ""));
+                repo.edit("def.cpp", &source);
+                assert_eq!(repo.calls("main.cpp::go"), all, "{home}{source}{main}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_reopened_namespace_that_is_another_one_or_may_be() {
+    let home = "namespace a { inline namespace v { namespace b { void t(int); } } }\n";
+    let main = "#include \"home.h\"\nvoid go() { a::v::b::t(1); }\n";
+    let body = "namespace a { namespace b { void t(int) { } } }\n";
+    let sees = format!("#include \"home.h\"\n{body}");
+    let both = format!("#include \"home.h\"\n#include \"more.h\"\n{body}");
+    let more = "namespace a { namespace b { void u(); } }\n";
+    let reopens = format!("#include \"home.h\"\n{more}");
+    for (home, more, source, to) in [
+        (home, "", sees.as_str(), "def.cpp::a::b::t"),
+        // Another header that sees the first only opens the same again.
+        (home, reopens.as_str(), both.as_str(), "def.cpp::a::b::t"),
+        // One that doesn't has an `a::b` of its own.
+        (home, more, both.as_str(), "home.h::a::v::b::t"),
+        // The file doesn't see the header.
+        (home, "", body, "home.h::a::v::b::t"),
+        // Not inline; and one of this file alone.
+        (&home.replace("inline ", ""), "", sees.as_str(), "home.h::a::v::b::t"),
+        (home, "", &sees.replace("void t(int) { }", "static void t(int) { }"), "home.h::a::v::b::t"),
+        (home, "", &sees.replace("void t(int) { }", "namespace { void t(int) { } }"), "home.h::a::v::b::t"),
+        // Nothing declares it there.
+        (home, "", &sees.replace("void t(", "void w("), "home.h::a::v::b::t"),
+    ] {
+        let mut repo = Repo::new(&[("home.h", home), ("more.h", more), ("main.cpp", main), ("def.cpp", source)]);
+        assert_eq!(repo.calls("main.cpp::go"), [to], "{home}{more}{source}");
+        repo.edit("more.h", "");
+        repo.edit("more.h", more);
+        repo.edit("def.cpp", "");
+        repo.edit("def.cpp", source);
+        assert_eq!(repo.calls("main.cpp::go"), [to], "{home}{more}{source}");
+    }
+}

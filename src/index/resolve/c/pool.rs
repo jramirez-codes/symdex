@@ -5,10 +5,10 @@
 //! only asks for the ones it can name: by qualified name, or in the files it sees.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 use super::super::Key;
+use super::pair::is_source_file;
 use crate::model::NodeKind;
 
 /// A [`Pool`] several threads ask for and one builds.
@@ -35,16 +35,20 @@ pub fn is_callable(kind: NodeKind) -> bool {
     matches!(kind, NodeKind::Function | NodeKind::Method | NodeKind::Macro)
 }
 
-/// Whether `n` is a macro defined in a source file, which holds in that file, what includes it and
-/// what it includes, and nowhere else.
+/// Whether `n` is a macro defined in a source file, which holds in that file, what includes it, what
+/// it includes and what is included after it ([`Includes::before`]), and nowhere else.
+///
+/// [`Includes::before`]: super::Includes::before
 pub fn is_source_macro(n: &Key) -> bool {
-    n.kind == NodeKind::Macro
-        && Path::new(n.file).extension().is_some_and(|e| ["c", "cc", "cpp", "cxx", "c++"].iter().any(|s| e.eq_ignore_ascii_case(s)))
+    n.kind == NodeKind::Macro && is_source_file(n.file)
 }
 
 /// Some of a name's nodes.
 pub struct Group<'a> {
     pub nodes: Vec<&'a Key<'a>>,
+    /// Whether every file can name one of them; and whether one that is callable.
+    pub open: [bool; 2],
+    pub has_source_macros: bool,
     /// By file, built when asked.
     by_file: OnceLock<HashMap<&'a str, Vec<&'a Key<'a>>>>,
     /// What they mean to a file that sees none of them: the same for all of those.
@@ -53,7 +57,10 @@ pub struct Group<'a> {
 
 impl<'a> Group<'a> {
     fn new(nodes: Vec<&'a Key<'a>>) -> Self {
-        Group { nodes, by_file: OnceLock::new(), far: Default::default() }
+        let open = |n: &&Key| !n.marks.internal && !is_source_macro(n);
+        let open = [nodes.iter().any(|n| open(n)), nodes.iter().any(|n| open(n) && is_callable(n.kind))];
+        let has_source_macros = nodes.iter().any(|n| is_source_macro(n));
+        Group { nodes, open, has_source_macros, by_file: OnceLock::new(), far: Default::default() }
     }
 
     /// The nodes of each file that has any.
