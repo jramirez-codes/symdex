@@ -15,6 +15,8 @@
 //! The quotes and brackets are what tell a file from a namespace:
 //! [`module_files`](Language::module_files) gives files only for the first two.
 
+mod guard;
+
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::ops::Range;
@@ -75,6 +77,10 @@ impl Language for CFamily {
 
     fn prepare<'s>(&self, src: &'s [u8]) -> Cow<'s, [u8]> {
         blank_macros(src, self.id == "cpp")
+    }
+
+    fn range_doubt(&self, src: &[u8], range: Range<usize>, name: &str, kind: NodeKind) -> Option<&'static str> {
+        guard::doubt(src, range, name, kind == NodeKind::Macro)
     }
 
     fn set_aside(&self, src: &[u8], prepared: &[u8]) -> Option<Vec<u8>> {
@@ -2086,7 +2092,10 @@ impl<'s> Code<'s> {
         if shown < Parameters::Yes && capitals && (alone() || field()) {
             return None;
         }
-        if shown == Parameters::No && self.old_parameters(open).is_none() {
+        // `LONG __stdcall f(POINT* p);`: only a function's name follows `__stdcall`, though `POINT* p`
+        // could be a product. In `int __cdecl CALL(2) f(void);` it is the next one.
+        let called = first > 0 && is_calling_convention(self.text(first - 1)) && !self.is_value(open + 1);
+        if shown == Parameters::No && !called && self.old_parameters(open).is_none() {
             return None;
         }
         let found = self.after_function(open)?;
@@ -2650,7 +2659,18 @@ impl<'s> Code<'s> {
                 }
                 _ => false,
             };
-            let starts = after && !self.scope[i].declarations && self.starts_line(i) && values.last() != Some(&true);
+            let stands = after && !self.scope[i].declarations && values.last() != Some(&true);
+            // `TRY {\n f();\n}\nCATCH(E, e) {`: no `;` or operator after the `}`, so this is a block and
+            // not a `TRY{...}`, which the grammars take it for, losing the braces that follow.
+            if stands
+                && is_macro(word)
+                && self.text(i + 1) == b"{"
+                && self.closing[i + 1].is_some_and(|close| self.is_word(close + 1) || self.text(close + 1) == b"}")
+            {
+                blanked.push(self.tokens[i].start..self.tokens[i].end);
+                continue;
+            }
+            let starts = stands && self.starts_line(i);
             let other = is_operator_word(word) || is_statement_word(word) || is_qualifier(word) || is_builtin_type(word);
             if !starts || other || !self.is_word(i) || self.text(i + 1) != b"(" {
                 continue;
@@ -5015,6 +5035,52 @@ mod tests {
         }
         let src = "TPL_DEC\nCLASS_DEC::\nthin_heap(const Foo& o)\n: m(o)\n{ }\nint after(int);\n";
         assert_eq!(symbols(src), ["method CLASS_DEC::thin_heap", "function after"]);
+    }
+
+    /// `TRY {` is a block, not a value of a type `TRY`, which would take braces from its neighbours.
+    #[test]
+    fn a_macro_before_a_block_keeps_the_braces_around_it() {
+        let bodies = [
+            "TRY {\n      ff();\n    }\n    CATCH(E, e) {\n      gg();\n    }\n    END_CATCH",
+            "TRY {\n      ff();\n    }\n    CATCH(E, e) {\n      gg();\n    }",
+            "TRY_ {\n      ff();\n    }\n    CATCH_(loc)",
+            "TRY_\n    {\n      ff();\n    }\n    CATCH_ALL()",
+            "if (x) TRY { ff(); } CATCH_(loc)",
+            "for (;;) {\n      TRY {\n        ff();\n      }\n      CATCH_(loc)\n    }",
+        ];
+        for body in bodies {
+            let guarded = "#ifdef W\n  void bb(long b) {\n    if (b) {\n    }\n  }\n#endif\n";
+            for next in ["  void bb() { }\n", guarded] {
+                let src = format!("struct S {{\n  void aa() {{\n    {body}\n  }}\n{next}  void last();\n}};\nint after(int);\n");
+                let found = symbols_in("a.h", &src);
+                for name in ["struct S", "method S::aa", "method S::bb", "method S::last", "function after"] {
+                    assert!(found.iter().any(|s| s == name), "{src}{found:?}");
+                }
+                let index = index("a.h", &src);
+                let line = |name: &str| index.nodes.iter().find(|n| n.name == name).map(|n| (n.span.start_line as usize, n.span.end_line as usize));
+                assert_eq!(line("S"), Some((1, src.lines().count() - 1)), "{src}");
+            }
+        }
+        // These are values, and keep their type.
+        for value in ["RGB{1, 2};", "RGB{1, 2}.show();", "return RGB{1};", "RGB a[] = { RGB{1}, RGB{2} };"] {
+            let src = format!("void ff() {{\n  {value}\n}}\n");
+            assert_eq!(prepared(&src), src);
+        }
+    }
+
+    #[test]
+    fn a_calling_convention_says_that_a_name_is_a_functions() {
+        in_each("int __cdecl CALL(2) GET_IT(RGB);\nint next(int c);\n", &["function GET_IT", "function next"]);
+        for head in ["static LONG __stdcall", "LONG __stdcall", "long __stdcall", "DWORD * __fastcall", "extern const LONG __cdecl"] {
+            for list in ["EXCEPTION_POINTERS* p", "HWND *a, HWND *b", "FOO& a", "P a"] {
+                let src = format!("{head} ff({list});\nint next(int c)\n{{\n  return 0;\n}}\n");
+                for file in ["a.h", "a.cpp"] {
+                    let index = index(file, &src);
+                    let found: Vec<_> = index.nodes.iter().map(|n| (n.name.as_str(), n.span.start_line, n.span.end_line)).collect();
+                    assert!(found.ends_with(&[("ff", 1, 1), ("next", 2, 5)]), "{src}{found:?}");
+                }
+            }
+        }
     }
 
     /// A macro on a line of its own is a result type only where what follows ends as a function does.

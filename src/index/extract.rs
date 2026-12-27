@@ -20,7 +20,7 @@ use crate::{Error, Result};
 /// Bump when extraction changes (this file, the shared hooks in `lang/common.rs`, a language's
 /// `signature`, `doc`, `imports`, `prepare`, `definitions` or `reference` hook): every file is then extracted again, even unchanged
 /// ones.
-pub const EXTRACTOR_VERSION: u32 = 11;
+pub const EXTRACTOR_VERSION: u32 = 12;
 
 /// What extracts a file of `lang`: [`EXTRACTOR_VERSION`] and the language's tags query, hashed.
 /// Stored with each file, so a file is extracted again when its language's query changes.

@@ -28,7 +28,7 @@ impl Tool for ReplaceSymbol {
     }
 
     fn description(&self) -> &'static str {
-        "Replace one symbol's whole source (by id, or name and file) with new text, without reading its file. Refuses if the file changed since it was indexed. Returns the symbol's new id, lines and signature, with a note naming any other symbols the replaced source held (`b`, replacing `a` of `int a, b;`) that the new source leaves out. Refuses source cut short by get_symbol_source's '… (N more lines)' marker."
+        "Replace one symbol's whole source (by id, or name and file) with new text, without reading its file. Refuses if the file changed since it was indexed, and in C and C++ if the symbol's indexed lines may hold other code too (a macro misled the parser): nothing is written then, so edit the file directly. Returns the symbol's new id, lines and signature, with a note naming any other symbols the replaced source held (`b`, replacing `a` of `int a, b;`) that the new source leaves out. Refuses source cut short by get_symbol_source's '… (N more lines)' marker."
     }
 
     fn schema(&self) -> Value {

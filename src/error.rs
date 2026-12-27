@@ -28,6 +28,12 @@ pub enum Error {
     /// refresh and retry: the caller fetches the symbol again and decides.
     #[error("{file} changed since it was indexed, so nothing was written: fetch the symbol again (get_symbol_source) and retry")]
     EditStale { file: String },
+    /// An edit refused because the range indexed for the symbol may hold other code too.
+    #[error(
+        "nothing was written: lines {}-{} of {file}, indexed as {symbol}, may not be exactly that symbol: {why}. Replacing them could delete other code: edit the file directly",
+        lines.0, lines.1
+    )]
+    UnsafeEdit { symbol: String, file: String, lines: (u32, u32), why: &'static str },
     #[error("not found: {0}")]
     NotFound(String),
 }

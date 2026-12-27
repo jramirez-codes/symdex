@@ -54,6 +54,12 @@ pub fn replace_symbol(store: &mut dyn Store, langs: &Languages, selector: &Symbo
     };
     let target = read_for_edit(store, &old.file)?;
     let new_bytes = splice(&target.bytes, &old.span, text)?;
+    let range = old.span.start_byte as usize..old.span.end_byte as usize;
+    let doubt = langs.for_path(Path::new(&old.file)).and_then(|lang| lang.range_doubt(&target.bytes, range, &old.name, old.kind));
+    if let Some(why) = doubt {
+        let lines = (old.span.start_line, old.span.end_line);
+        return Err(Error::UnsafeEdit { symbol: old.id, file: old.file, lines, why });
+    }
     let held = held_beside(store, langs, &old)?;
     write_atomic(&target.path, &new_bytes)?;
     // `splice` accepted the span, so it lies within the old bytes.
@@ -461,6 +467,49 @@ mod tests {
         let result = replace(&mut store, &by_id("src/a.rs::one"), "pub fn uno() {}");
         assert!(matches!(result, Err(Error::InvalidArgs(_))));
         assert_eq!(read(outside.path(), "outside.rs"), TWO_FNS);
+    }
+
+    /// The new text is what a person would write for that symbol alone.
+    #[test]
+    fn a_c_edit_keeps_the_neighbours() {
+        let prototype = "static LONG __stdcall fn(EXCEPTION_POINTERS* p);\nint next(int c)\n{\n  return 0;\n}\n";
+        let class = "struct S {\n  void a() {\n    TRY {\n      f();\n    }\n    CATCH(E, e) {\n      g();\n    }\n    END_CATCH\n  }\n  void b() { }\n  void c();\n};\n";
+        let logger = "class API logger {\n    void log_(int a) {\n        TRY_ {\n            f();\n        }\n        CATCH_(loc)\n    }\n#ifdef W\n    void log_(long b) {\n        if (b) {\n        }\n    }\n#endif\n    void tail();\n};\n";
+        let doc = "/** What it does. */\ntemplate <class T>\nEXPORT T add(T a) {\n#if A\n  if (a) {\n#else\n  {\n#endif\n  }\n}\nint after;\n";
+        for (src, id, old, new) in [
+            (prototype, "a.h::next", "int next(int c)\n{\n  return 0;\n}", "int next(int c)\n{\n  return 1;\n}"),
+            (class, "a.h::S::b", "void b() { }", "void b() { h(); }"),
+            (logger, "a.h::logger::tail", "void tail();", "void tail(int);"),
+            (
+                doc,
+                "a.h::add",
+                &doc[doc.find("template").unwrap()..doc.find("\nint after").unwrap()],
+                "template <class T>\nEXPORT T add(T a) { return a; }",
+            ),
+            ("int a, b;\nint c;\n", "a.h::a", "int a, b;", "int a, b, d;"),
+        ] {
+            for crlf in [false, true] {
+                let line = |text: &str| if crlf { text.replace('\n', "\r\n") } else { text.to_string() };
+                let (dir, mut store) = repo(&[("a.h", &line(src))]);
+                replace(&mut store, &by_id(id), &line(new)).unwrap();
+                assert_eq!(read(dir.path(), "a.h"), line(&src.replacen(old, new, 1)));
+            }
+        }
+    }
+
+    /// A range the parser still gets wrong: a macro above an access label is read into the constructor.
+    #[test]
+    fn a_c_edit_whose_range_holds_more_is_refused() {
+        let src = "class Foo {\n  Q_OBJECT\n  QML_UNCREATABLE(\"\")\n  Q_PROPERTY(int x READ x)\npublic:\n  explicit Foo(int a);\n  void g();\n};\n";
+        let (dir, mut store) = repo(&[("a.h", src)]);
+        let old = store.node("a.h::Foo::Foo").unwrap().unwrap();
+        assert!(old.span.start_line < 6, "the parser reads this now: find another case");
+        let err = replace(&mut store, &by_id("a.h::Foo::Foo"), "explicit Foo(int a, int b);").unwrap_err();
+        assert!(matches!(&err, Error::UnsafeEdit { file, .. } if file == "a.h"), "{err}");
+        assert!(err.to_string().contains("edit the file directly"), "{err}");
+        assert_eq!(read(dir.path(), "a.h"), src);
+        // Its neighbour is still to be edited.
+        replace(&mut store, &by_id("a.h::Foo::g"), "void g(int);").unwrap();
     }
 
     #[test]

@@ -94,7 +94,7 @@ If your client starts servers somewhere other than the repository, name it:
 | `get_callers` | the call sites of a function or method, the same way |
 | `get_call_chain` | what a symbol calls (or, `direction: callers`, what calls it) transitively, to `depth` 3 (max 6), as an edge table with cycles marked |
 | `get_editing_context` | what you need to edit a symbol in one call: its source plus the signatures of its callers, callees and the types it uses |
-| `replace_symbol` | writes `source` over one symbol's whole source (by id, or name and `file`) without you reading the file, then reindexes the file; returns the symbol's new id, kind, lines and signature. When the replaced source also held other symbols (`b`, replacing `a` of `int a, b;`) that the new source leaves out, a note names them. Refuses when the file changed since it was indexed (fetch the symbol again and retry), when it is outside the repository, when `source` is empty or cut short by get_symbol_source's `… (N more lines)` marker (fetch it in full first), or when the symbol's bytes aren't valid UTF-8. The file is written to a temporary file and renamed over the old one, so hard links to it are broken and its owner and xattrs aren't kept; on Unix a read-only file is replaced too (on Windows it is refused) |
+| `replace_symbol` | writes `source` over one symbol's whole source (by id, or name and `file`) without you reading the file, then reindexes the file; returns the symbol's new id, kind, lines and signature. When the replaced source also held other symbols (`b`, replacing `a` of `int a, b;`) that the new source leaves out, a note names them. Refuses when the file changed since it was indexed (fetch the symbol again and retry), when it is outside the repository, when `source` is empty or cut short by get_symbol_source's `… (N more lines)` marker (fetch it in full first), when the symbol's bytes aren't valid UTF-8, or, in C and C++, when its indexed lines may hold other code too (edit the file directly). The file is written to a temporary file and renamed over the old one, so hard links to it are broken and its owner and xattrs aren't kept; on Unix a read-only file is replaced too (on Windows it is refused) |
 
 Every tool takes `limit`, `max_tokens` and `cursor` (pass a response's `next_cursor` back for the
 next page) and `format` (NCX1 by default, below; `"format": "json"` for JSON), and says when it
@@ -191,6 +191,11 @@ What it can't do:
   expanding them can cost the symbols around it their namespace, or hide them: a comparison in a macro's
   arguments inside `template <...>`, or an `#if` in the middle of an expression or whose branches leave
   different numbers of braces open.
+- A range can still be wrong after a macro the parser misreads. So for C and C++ `replace_symbol` first
+  checks, in the original text, that the range is one whole declaration or definition, and refuses to
+  write if it may not be (about 1 symbol in 1,000 over 27 repositories): edit the file directly then. It
+  can't tell a macro call on the line above a declaration (`DECLARE_X(a)`) from a part of it, so look at
+  what `get_symbol_source` returns and keep such a line.
 - An old definition without a result type (`find(b) char *b; { }`) is no symbol in a `.c` file, nor is
   an `extern template` line in C++. In a `.c` file, what `#ifdef __cplusplus` holds is skipped.
 - A namespace opened by a macro isn't known. A `using fmt::detail::cast;` whose full path finds nothing
