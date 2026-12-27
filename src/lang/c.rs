@@ -1006,6 +1006,24 @@ fn directive_line(src: &[u8], token: Token) -> (&[u8], &[u8]) {
     (line, &line[..line.iter().position(|&b| !is_word_byte(b)).unwrap_or(line.len())])
 }
 
+/// The comments a `#define` goes on after, `#define A(x) f(x); /* why */ \`: the grammar ends the
+/// macro at the first of them, and takes the lines left of it for code.
+fn comments_in_define(src: &[u8], token: Token) -> Vec<Range<usize>> {
+    let text = &src[token.start..token.end];
+    if directive_line(src, token).1 != b"define" || !text.windows(2).any(|two| two == b"/*") {
+        return Vec::new();
+    }
+    // Without its `#`, or it would be one token.
+    let comments = lex(&text[1..]).into_iter().filter(|t| matches!(t.what, Lexeme::BlockComment));
+    let whole = comments.map(|t| token.start + 1 + t.start..token.start + 1 + t.end);
+    let goes_on = |range: &Range<usize>| {
+        let rest = &src[range.end..token.end];
+        let line = rest.split(|&b| b == b'\n').next().unwrap_or(rest);
+        !src[range.clone()].contains(&b'\n') && !line.trim_ascii().is_empty() && !line.trim_ascii().starts_with(b"//")
+    };
+    whole.filter(goes_on).collect()
+}
+
 /// Where the `#if`s start whose branch nothing ends: neither an `#endif` nor an `#else`.
 fn unclosed_branches(src: &[u8], all: &[Token]) -> HashSet<usize> {
     let mut open = Vec::new();
@@ -2995,6 +3013,7 @@ fn blank_macros(src: &[u8], cpp: bool) -> Cow<'_, [u8]> {
     let all = lex(src);
     let code = Code::new(src, &all, cpp);
     let mut blank: Vec<Range<usize>> = code.foreign.clone();
+    blank.extend(all.iter().filter(|t| matches!(t.what, Lexeme::Directive)).flat_map(|t| comments_in_define(src, *t)));
     let mut tokens = |first: usize, last: usize| blank.push(code.tokens[first].start..code.tokens[last].end);
     // The C++ grammar doesn't read the declarations between old C's parameters and the body, nor
     // does the C one where the function returns a pointer.
@@ -3022,6 +3041,17 @@ fn blank_macros(src: &[u8], cpp: bool) -> Cow<'_, [u8]> {
     let mut read = 0;
     let (mut put, mut lines) = (Vec::new(), Vec::new());
     for i in 0..code.tokens.len() {
+        // `A<T>::template make<int>(x)`: the word only says that a `<` follows, and the grammar's node
+        // for it hides the name.
+        let within = |i: usize| match code.text(i - 1) {
+            b"." => true,
+            b":" => i > 1 && code.text(i - 2) == b":",
+            b">" => i > 1 && code.text(i - 2) == b"-",
+            _ => false,
+        };
+        if cpp && i > 0 && code.text(i) == b"template" && within(i) && code.is_word(i + 1) {
+            tokens(i, i);
+        }
         if !cpp && code.lacks_semicolon(i) {
             // `(int count)` becomes `(int coun);` and `(void)` becomes `(   );`.
             let last = code.tokens[i - 1];
@@ -3638,7 +3668,9 @@ mod tests {
                 let define = "#define M \\\n".to_string() + &line.repeat(lines) + "  y()\n";
                 let src = define.repeat(2) + "int z;\n";
                 let before = STEPS.get();
-                assert!(matches!(CPP.prepare(src.as_bytes()), Cow::Borrowed(_)));
+                // Only a comment that more of the macro follows on its line is blanked.
+                let as_it_was = matches!(CPP.prepare(src.as_bytes()), Cow::Borrowed(_));
+                assert_eq!(as_it_was, !line.contains("/* c */"));
                 let steps = STEPS.get() - before;
                 assert!(steps > lines && steps < 3 * src.len(), "{line:?}, {lines} lines: {steps} steps for {} bytes", src.len());
             }
@@ -4803,6 +4835,35 @@ mod tests {
         assert!(!prepared(src).contains("ALLOW"));
         for kept in ["enum E {\n  FIRST,\n  LAST\n};\n", "enum E {\n  LAST\n};\n", "int f(void) {\n  int a[] = {\n    ONE\n  };\n  return a[0];\n}\n"]
         {
+            assert_eq!(prepared(kept), kept);
+        }
+    }
+
+    #[test]
+    fn a_template_word_inside_a_name_is_left_out() {
+        for (src, plain) in [
+            ("int u() { return D<G>::template Call<\n    int>(0); }\n", "int u() { return D<G>::         Call<\n    int>(0); }\n"),
+            ("void u() { a.template f<1>(); p->template f<1>(); }\n", "void u() { a.         f<1>(); p->         f<1>(); }\n"),
+            ("using R = typename T::template rebind<U>;\n", "using R = typename T::         rebind<U>;\n"),
+        ] {
+            assert_eq!(prepared(src), plain);
+        }
+        let declared = "template <class T> struct A { template <class U> void f(U u); };\n";
+        assert_eq!(prepared(declared), declared);
+    }
+
+    #[test]
+    fn a_define_goes_on_after_a_comment() {
+        let src =
+            "#define EACH(op) \\\n  if (a) /* first */ \\\n  { \\\n    switch (a) /* \"b\" */ { \\\n  f(\"b\")\nint after(void) { return 0; }\n";
+        assert_eq!(symbols(src), ["macro EACH", "function after"]);
+        let text = "#define A(x) f(\"/* no */\", x) \\\n  g(x)\n";
+        assert_eq!(prepared(text), text);
+        for kept in [
+            "#define A 1 /* one */\n#define B 2 // two /* */\nint x;\n",
+            "#define C /* begins\n  ends */ 3\nint x;\n",
+            "#if 0 /* no */ || A\n#endif\n",
+        ] {
             assert_eq!(prepared(kept), kept);
         }
     }
