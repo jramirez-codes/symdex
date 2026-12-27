@@ -2060,12 +2060,14 @@ impl<'s> Code<'s> {
             return self.after_function(second);
         }
         let shown = self.parameters(open);
+        // `XPORT(int)` may be the type, `PROPERTY(int x)` is not.
+        let wraps_type = |open: usize| self.holds_sure_type(open) && !self.arguments(open).iter().any(|argument| self.is_parameter(argument));
         // `BEGIN_NS\nTEST(Foo, Bar) {`: a macro on a line of its own is no sign of a type.
         let alone = || {
             parts.iter().all(|part| match part.what {
                 PartKind::Macro => true,
                 PartKind::Capitals => self.is_alone(part.first),
-                PartKind::Wrapped => self.starts_line(part.last + 1) && !self.holds_sure_type(part.first + 1),
+                PartKind::Wrapped => self.starts_line(part.last + 1) && !wraps_type(part.first + 1),
                 _ => false,
             })
         };
@@ -2093,9 +2095,15 @@ impl<'s> Code<'s> {
             let least = if is_macro(self.text(at)) || is_annotation(self.text(at)) { Parameters::Yes } else { Parameters::Capitals };
             close > at + 2 && self.text(at + 1) == b"(" && self.parameters(at + 1) >= least
         };
+        let closed = matches!(self.text(found.1), b";" | b"{" | b"=" | b"," | b"-" | b"try" | b"requires");
+        // `Q_OBJECT\nQ_PROPERTY(int x READ x)\npublic:`: calls that go on into the next item, however
+        // much their arguments look like parameters. `BOOL\nINIT(int x);` ends as a function does. A
+        // `:` is a label's there: only constructors have initializers, and they are seen above.
+        if !closed && capitals && alone() {
+            return None;
+        }
         // `IMPLEMENT(T)\nint f(`: only for a function that shows itself is a missing `;` supplied.
-        let ended = matches!(self.text(found.1), b";" | b"{" | b"=" | b":" | b"," | b"-" | b"try" | b"requires")
-            || self.after_directive.get(found.1) == Some(&true);
+        let ended = closed || self.text(found.1) == b":" || self.after_directive.get(found.1) == Some(&true);
         if shown < Parameters::Yes && !ended && self.old_parameters(open).is_none() {
             return None;
         }
@@ -5007,6 +5015,48 @@ mod tests {
         }
         let src = "TPL_DEC\nCLASS_DEC::\nthin_heap(const Foo& o)\n: m(o)\n{ }\nint after(int);\n";
         assert_eq!(symbols(src), ["method CLASS_DEC::thin_heap", "function after"]);
+    }
+
+    /// A macro on a line of its own is a result type only where what follows ends as a function does.
+    #[test]
+    fn a_macro_call_below_a_lone_macro_is_no_function() {
+        let members = ["explicit Foo(QObject *parent = nullptr);", "void gg();", "enum Bar { ONE };"];
+        let names = ["method Foo::Foo", "method Foo::gg", "enum Foo::Bar"];
+        let runs = [
+            "Q_OBJECT\n    Q_PROPERTY(int x READ x)\n",
+            "Q_OBJECT\n\n    Q_PROPERTY(int x READ x)\n\n",
+            "Q_GADGET\n    Q_PROPERTY(int x READ x WRITE setX NOTIFY xChanged)\n    Q_PROPERTY(QString name READ name)\n",
+            "Q_OBJECT\n    Q_PROPERTY(int x READ x)\n    Q_DISABLE_COPY(Foo)\n",
+            "Q_OBJECT\n    Q_PROPERTY(int x READ x)\n    Q_CLASSINFO(\"a\", \"b\")\n    Q_DECLARE_PRIVATE(Foo)\n",
+            "DECLARE_MSG\n    PARAM(float speed)\n",
+            "DECLARE_MSG\n    PARAM(const Foo &a, int b)\n    PARAM(float speed)\n",
+            "FRIEND_TEST(A, B)\n    FIELD(int x)\n    DISALLOW_COPY(Foo)\n",
+        ];
+        for file in ["a.h", "a.cpp"] {
+            for run in runs {
+                for label in ["", "public:\n"] {
+                    for (member, name) in members.iter().zip(names) {
+                        let src = format!(
+                            "int first;\nclass Foo : public QObject\n{{\n    {run}{label}    {member}\n    void last();\n}};\nint after(int);\n"
+                        );
+                        let found = symbols_in(file, &src);
+                        let macros = ["PROPERTY", "PARAM", "FIELD", "MSG", "OBJECT", "GADGET"];
+                        assert!(!found.iter().any(|s| macros.iter().any(|m| s.contains(m))), "{file}: {src}{found:?}");
+                        for expected in [name, "method Foo::last", "function after"] {
+                            assert!(found.iter().any(|s| s == expected), "{file}: {src}{found:?}");
+                        }
+                    }
+                }
+            }
+        }
+        for array in ["DEFINE_ARRAY(int x)", "DEFINE_ARRAY(int x, char *y)", "DEFINE_ARRAY(int x)\nDEFINE_ARRAY(int y)"] {
+            in_each(&format!("BEGIN_DECLS\n{array}\nint f1(void);\nint f2(void);\n"), &["function f1", "function f2"]);
+        }
+        // The same lines are a function's head when a `;` or a body follows.
+        for end in [";", " ATTR(1);", "\n{ return 0; }", " NOTHROW\n{\n}"] {
+            in_each(&format!("BOOL\nINIT(int x){end}\nint f1(void);\n"), &["function INIT", "function f1"]);
+            in_each(&format!("XPORT(BOOL)\nINIT(HANDLE h, int x){end}\nint f1(void);\n"), &["function INIT", "function f1"]);
+        }
     }
 
     #[test]
