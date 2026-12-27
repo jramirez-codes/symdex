@@ -146,6 +146,12 @@ impl Language for CFamily {
                     if let Some(name) = node.child_by_field_name("name") {
                         let name = squash(&node_text(name, src));
                         let name = name.split('<').next().unwrap_or_default();
+                        if node.kind() == "namespace_definition" {
+                            let is_inline = node.children(&mut node.walk()).any(|c| c.kind() == "inline");
+                            imports.extend(inline_namespaces(&scope, name, is_inline).into_iter().map(|module| glob(module, node)));
+                        }
+                        // As the symbols in `a::inline b` are named.
+                        let name = name.replace("inline ", "");
                         scope = if scope.is_empty() { Rc::from(name) } else { Rc::from(format!("{scope}::{name}")) };
                     }
                 }
@@ -733,37 +739,105 @@ fn doc(def: Node<'_>, src: &[u8]) -> Option<String> {
     })
 }
 
+/// The import of all of `module` that `node` is.
+fn glob(module: String, node: Node<'_>) -> Import {
+    Import { local: Import::GLOB.to_string(), module, symbol: None, line: line(node) }
+}
+
+/// The inline namespaces among those that `namespace name` opens in `scope`, each as the module of
+/// a `using namespace` in the one around it, which has all that an inline one has. `name` may be
+/// `a::inline b`; the first is inline if `is_inline`.
+fn inline_namespaces(scope: &str, name: &str, is_inline: bool) -> Vec<String> {
+    let mut outer = scope.to_string();
+    let mut modules = Vec::new();
+    for (i, segment) in name.split("::").enumerate() {
+        let (segment, inline) = segment.strip_prefix("inline ").map_or((segment, i == 0 && is_inline), |name| (name, true));
+        if inline {
+            modules.push(if outer.is_empty() { segment.to_string() } else { format!("{segment}@{outer}") });
+        }
+        outer = if outer.is_empty() { segment.to_string() } else { format!("{outer}::{segment}") };
+    }
+    modules
+}
+
 /// The import an `#include` or `using` line makes, as the table at the top of this file says.
-fn import(node: Node<'_>, src: &[u8], scope: &str, block: Option<(&str, u32)>) -> Option<Import> {
+fn import(node: Node<'_>, src: &[u8], scope: &str, block: Option<(&str, u32)>) -> Vec<Import> {
     // Where a `using` or alias holds, written after its module (see `resolve::c`).
     let placed = |module: String| match block {
         Some((function, end)) => format!("{module}@{function}#{end}"),
         None if scope.is_empty() => module,
         None => format!("{module}@{scope}"),
     };
-    let glob = |module: String| Import { local: Import::GLOB.to_string(), module, symbol: None, line: line(node) };
+    let glob = |module: String| glob(module, node);
     let mut cursor = node.walk();
     let words: Vec<&str> = node.children(&mut cursor).map(|c| c.kind()).collect();
     match node.kind() {
         "preproc_include" => {
-            let path = node.child_by_field_name("path")?;
-            matches!(path.kind(), "string_literal" | "system_lib_string").then(|| glob(node_text(path, src).replace('\\', "/")))
+            let path = node.child_by_field_name("path").filter(|p| matches!(p.kind(), "string_literal" | "system_lib_string"));
+            path.map(|path| glob(node_text(path, src).replace('\\', "/"))).into_iter().collect()
         }
         "namespace_alias_definition" => {
-            let name = node.child_by_field_name("name")?;
-            let target = named_children(node).into_iter().rfind(|&c| c != name && c.kind() != "comment")?;
-            Some(Import { local: node_text(name, src), module: placed(squash(&node_text(target, src))), symbol: None, line: line(node) })
+            let Some(name) = node.child_by_field_name("name") else { return Vec::new() };
+            let target = named_children(node).into_iter().rfind(|&c| c != name && c.kind() != "comment");
+            let alias =
+                |target| Import { local: node_text(name, src), module: placed(squash(&node_text(target, src))), symbol: None, line: line(node) };
+            target.map(alias).into_iter().collect()
         }
-        _ if words.contains(&"enum") => None,
+        _ if words.contains(&"enum") => Vec::new(),
         _ => {
-            let target = named_children(node).into_iter().find(|c| matches!(c.kind(), "identifier" | "qualified_identifier"))?;
+            let target = named_children(node).into_iter().find(|c| matches!(c.kind(), "identifier" | "qualified_identifier"));
+            let Some(target) = target else { return Vec::new() };
             if words.contains(&"namespace") {
-                return Some(glob(placed(squash(&node_text(target, src)))));
+                return vec![glob(placed(squash(&node_text(target, src))))];
             }
-            let Name { receiver, name, .. } = split_name(target, src);
-            Some(Import { local: name.clone(), module: placed(receiver?), symbol: Some(name), line: line(node) })
+            // The grammar knows neither `using typename B::T;` nor `using a::f, a::g;`.
+            let names = if target.has_error() || node_text(target, src).starts_with("typename") {
+                using_names(&node_text(node, src))
+            } else {
+                let Name { receiver, name, .. } = split_name(target, src);
+                receiver.map(|module| (module, name)).into_iter().collect()
+            };
+            names
+                .into_iter()
+                .map(|(module, name)| Import { local: name.clone(), module: placed(module), symbol: Some(name), line: line(node) })
+                .collect()
         }
     }
+}
+
+/// What the using-declaration `text` declares: what each name is qualified with, and the name.
+fn using_names(text: &str) -> Vec<(String, String)> {
+    let mut names = Vec::new();
+    // The segments of a name so far, without template arguments.
+    let mut path = vec![String::new()];
+    let mut depth = 0;
+    let text = text.trim_start().strip_prefix("using").unwrap_or(text);
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '<' | '(' => depth += 1,
+            '>' | ')' => depth -= 1,
+            _ if depth > 0 => {}
+            ':' => {
+                chars.next_if_eq(&':');
+                path.push(String::new());
+            }
+            ',' | ';' => names.push(std::mem::replace(&mut path, vec![String::new()])),
+            _ => path.last_mut().expect("never empty").push(c),
+        }
+    }
+    let clean = |segment: &String| {
+        let segment = squash(segment.trim_end().trim_end_matches('.'));
+        // Of `typename ::a::b` the first is empty.
+        segment.strip_prefix("typename").filter(|rest| rest.is_empty() || rest.starts_with(' ')).unwrap_or(&segment).trim().to_string()
+    };
+    let split = |path: Vec<String>| {
+        let (name, module) = path.split_last()?;
+        let name = clean(name);
+        let is_name = !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_');
+        (is_name && !module.is_empty()).then(|| (module.iter().map(clean).collect::<Vec<_>>().join("::"), name))
+    };
+    names.into_iter().filter_map(split).collect()
 }
 
 /// `_*[A-Z][A-Z0-9_]*`, two characters or more: how macros are spelled by convention.
@@ -4560,5 +4634,32 @@ mod tests {
                 assert!(many < few * 5, "{shape:?} (cpp: {cpp}): {few} for 500 and {many} for 2000");
             }
         }
+    }
+
+    #[test]
+    fn using_declarations_with_typename_and_of_several_names() {
+        let imports = |src: &str| -> Vec<String> {
+            let index = extract("a.cpp", src.as_bytes(), &CPP).unwrap();
+            index.refs.iter().filter_map(Import::from_raw_ref).map(|i| format!("{} {}", i.module, i.symbol.unwrap_or_default())).collect()
+        };
+        assert_eq!(imports("struct D : B { using typename B::In; int x; };\n"), ["B@D In"]);
+        assert_eq!(imports("struct D : B { using typename n::B<T, U<int>>::In;\n using  typename\n Super::It; };\n"), ["n::B@D In", "Super@D It"]);
+        assert_eq!(imports("using a::f, a::b::g;\nusing typename ::a::h;\n"), ["a f", "a::b g", "::a h"]);
+        assert_eq!(imports("struct D : B { using B::f, B::g, typename B::T; };\n"), ["B@D f", "B@D g", "B@D T"]);
+        assert_eq!(imports("template <class... B> struct D : B... { using B::f...; };\n"), ["B@D f"]);
+        assert_eq!(imports("void f() { using a::g, a::h; }\n"), ["a@f#1 g", "a@f#1 h"]);
+    }
+
+    #[test]
+    fn an_inline_namespace_is_open_in_the_one_around_it() {
+        let imports = |src: &str| -> Vec<String> {
+            let index = extract("a.h", src.as_bytes(), &CPP).unwrap();
+            index.refs.iter().filter_map(Import::from_raw_ref).map(|i| format!("{} {}", i.local, i.module)).collect()
+        };
+        assert_eq!(imports("namespace a { inline namespace b { void f(); } }\n"), ["* b@a"]);
+        assert_eq!(imports("inline\nnamespace b\n{\nvoid f();\n}\nint x;\n"), ["* b"]);
+        assert_eq!(imports("namespace a { inline namespace b { inline namespace c { } } }\n"), ["* b@a", "* c@a::b"]);
+        assert_eq!(imports("namespace a::inline b { void f(); }\nnamespace a::b::inline c { }\n"), ["* b@a", "* c@a::b"]);
+        assert!(imports("namespace a { namespace b { inline void f(); } }\ninline namespace { }\n").is_empty());
     }
 }
