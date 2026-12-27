@@ -521,9 +521,18 @@ fn named<'t>(def: Node<'t>, name: Node<'t>, kind: NodeKind, src: &[u8], ancestry
         return Vec::new();
     }
     let mut symbol = if name.kind() == "nested_namespace_specifier" {
-        // `namespace a::b`: `b`, in `a`.
-        let mut parts = named_children(name);
-        parts.retain(|p| p.kind() != "comment");
+        // `namespace a::b`: `b`, in `a`. Of `a::inline b::c` all but `a` is a node of its own.
+        let mut parts = Vec::new();
+        let mut rest = Some(name);
+        while let Some(nested) = rest.take() {
+            for part in named_children(nested) {
+                match part.kind() {
+                    "comment" => {}
+                    "nested_namespace_specifier" => rest = Some(part),
+                    _ => parts.push(part),
+                }
+            }
+        }
         let Some(last) = parts.pop() else { return Vec::new() };
         let mut symbol = declared(kind, node_text(last, src), last.byte_range(), outermost(def, ancestry));
         symbol.receiver = (!parts.is_empty()).then(|| parts.iter().map(|&p| segment(p, src)).collect::<Vec<_>>().join("::"));
@@ -4661,5 +4670,18 @@ mod tests {
         assert_eq!(imports("namespace a { inline namespace b { inline namespace c { } } }\n"), ["* b@a", "* c@a::b"]);
         assert_eq!(imports("namespace a::inline b { void f(); }\nnamespace a::b::inline c { }\n"), ["* b@a", "* c@a::b"]);
         assert!(imports("namespace a { namespace b { inline void f(); } }\ninline namespace { }\n").is_empty());
+    }
+
+    #[test]
+    fn a_namespace_of_many_segments_is_called_by_its_last() {
+        let modules = |src: &str| -> Vec<String> {
+            let index = extract("a.h", src.as_bytes(), &CPP).unwrap();
+            index.nodes.iter().map(|n| format!("{} {}", n.name, n.qual_name)).collect()
+        };
+        assert_eq!(modules("namespace a::b { void f(); }\n"), ["b a::b", "f a::b::f"]);
+        assert_eq!(modules("namespace a::b::c::d { void f(); }\nvoid g();\n"), ["d a::b::c::d", "f a::b::c::d::f", "g g"]);
+        assert_eq!(modules("namespace a::inline v::b { void f(); }\n"), ["b a::v::b", "f a::v::b::f"]);
+        assert_eq!(modules("namespace a::inline v::inline /* 2 */ w {\nvoid f();\n}\n"), ["w a::v::w", "f a::v::w::f"]);
+        assert_eq!(modules("namespace z { namespace a::b::inline c { struct S {}; } }\n"), ["z z", "c z::a::b::c", "S z::a::b::c::S"]);
     }
 }

@@ -33,15 +33,19 @@ pub struct Namespaces<'a> {
 }
 
 impl<'a> Namespaces<'a> {
-    /// From the qualified name and file of every namespace node.
+    /// From the qualified name and file of every namespace node. `namespace a::b` has one of `a::b`
+    /// alone, and opens `a` too.
     pub fn new(nodes: impl Iterator<Item = (&'a str, &'a str)>) -> Self {
         let mut spaces = Namespaces::default();
         for (qual_name, file) in nodes {
-            let files = spaces.files.entry(qual_name).or_default();
-            if files.is_empty() {
-                spaces.by_name.entry(last_segment(qual_name)).or_default().push(qual_name);
+            let around = qual_name.match_indices("::").map(|(at, _)| &qual_name[..at]);
+            for name in around.chain([qual_name]) {
+                let files = spaces.files.entry(name).or_default();
+                if files.is_empty() {
+                    spaces.by_name.entry(last_segment(name)).or_default().push(name);
+                }
+                files.insert(file);
             }
-            files.insert(file);
         }
         spaces
     }

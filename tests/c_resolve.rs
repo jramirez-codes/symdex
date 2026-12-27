@@ -1097,3 +1097,51 @@ fn a_namespace_is_named_without_the_inline_one_it_is_in() {
     repo.edit("home.h", one);
     assert_eq!(repo.calls("main.cpp::go"), ["home.h::a::v::b::t"]);
 }
+
+#[test]
+fn types_and_calls_reach_an_inline_namespace_through_the_headers_of_headers() {
+    let declared = "void t(int); struct W { int a; };";
+    let other = "namespace zz { void t(int); struct W { int z; }; }\n";
+    for (home, full) in [
+        (format!("namespace a {{ inline namespace v {{ namespace b {{ {declared} }} }} }}\n"), "a::v::b"),
+        (format!("namespace a {{ inline namespace v {{ inline namespace w {{ namespace b {{ {declared} }} }} }} }}\n"), "a::v::w::b"),
+        (format!("namespace a {{ inline namespace v {{ namespace b {{ inline namespace x {{ {declared} }} }} }} }}\n"), "a::v::b::x"),
+        (format!("namespace a::inline v::b {{ {declared} }}\n"), "a::v::b"),
+    ] {
+        for using in ["using namespace a::b;", "namespace q = a::b;\nusing namespace q;", "using a::b::t;\nusing a::b::W;"] {
+            // Each header sees the one before it, and the caller only the last.
+            let (deep, top) = (format!("#include \"home.h\"\n{using}\n"), "#include \"other.h\"\n#include \"deep.h\"\n");
+            let main = "#include \"top.h\"\nvoid go() { t(1); W w; }\n";
+            let mut repo = Repo::new(&[("home.h", &home), ("other.h", other), ("deep.h", &deep), ("top.h", top), ("main.cpp", main)]);
+            let refers =
+                |repo: &Repo| repo.store.edges_from("main.cpp::go", None, 100).unwrap().into_iter().map(|e| (e.to, e.confidence)).collect::<Vec<_>>();
+            let wanted = [(format!("home.h::{full}::W"), 0.85), (format!("home.h::{full}::t"), 0.85)];
+            assert_eq!(refers(&repo), wanted, "{home}{using}");
+            // `edit` compares with a fresh index each time.
+            repo.edit("home.h", &home.replace("inline ", ""));
+            repo.edit("deep.h", "#include \"home.h\"\n");
+            repo.edit("home.h", &home);
+            repo.edit("deep.h", &deep);
+            assert_eq!(refers(&repo), wanted, "{home}{using}");
+        }
+    }
+}
+
+#[test]
+fn a_namespace_of_many_segments_opens_those_around_it() {
+    let home = "namespace a::inline v::b { void t(int); }\n";
+    let last = "namespace a::b::inline v { void t(int); }\n";
+    let other = "namespace zz { void t(int); }\n";
+    for (home, full) in [(home, "a::v::b"), (last, "a::b::v")] {
+        for (using, call) in
+            [("", "a::b::t(1);"), ("namespace q = a;", "q::b::t(1);"), ("using namespace a;", "b::t(1);"), ("using namespace a::b;", "t(1);")]
+        {
+            let main = format!("#include \"home.h\"\n#include \"other.h\"\n{using}\nvoid go() {{ {call} }}\n");
+            let source = "#include \"home.h\"\nvoid a::b::t(int) { }\n";
+            let mut repo = Repo::new(&[("home.h", home), ("other.h", other), ("main.cpp", &main), ("def.cpp", source)]);
+            assert_eq!(repo.calls("main.cpp::go"), ["def.cpp::a::b::t"], "{home}{main}");
+            repo.edit("def.cpp", "");
+            assert_eq!(repo.calls("main.cpp::go"), [format!("home.h::{full}::t")], "{home}{main}");
+        }
+    }
+}
