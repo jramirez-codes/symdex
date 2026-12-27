@@ -139,6 +139,13 @@ pub trait Language: Send + Sync {
         Cow::Borrowed(src)
     }
 
+    /// Why `range` of `src`, indexed as the whole source of the symbol `name`, may hold other code
+    /// or only a part of it, so that it must not be overwritten; `None` if it is safe. For
+    /// languages whose grammar can get a range wrong. Default: none.
+    fn range_doubt(&self, _src: &[u8], _range: Range<usize>, _name: &str, _kind: NodeKind) -> Option<&'static str> {
+        None
+    }
+
     /// Definitions that `prepared`, what [`Language::prepare`] made of `src`, has lost, in a source
     /// of their own of the same length, to be parsed by itself. Default: none.
     fn set_aside(&self, _src: &[u8], _prepared: &[u8]) -> Option<Vec<u8>> {
