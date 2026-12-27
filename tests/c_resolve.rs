@@ -852,3 +852,113 @@ fn edits_to_an_inner_namespace_of_one_that_a_macro_opened() {
     repo.edit("f.h", "int other;\n");
     assert!(repo.calls("m.cpp::z::go").iter().all(|to| to != "g.h::cast"));
 }
+
+/// The targets of all that `from` refers to, but for the classes `B…`, `D…` and `S…` themselves.
+fn members(repo: &Repo, from: &str) -> Vec<(String, f32)> {
+    let edges = repo.store.edges_from(from, None, 100).unwrap();
+    let is_class = |id: &str| id.rsplit("::").next().is_some_and(|name| name.starts_with(['B', 'D', 'S']));
+    let mut to: Vec<_> = edges.into_iter().filter(|e| !is_class(&e.to)).map(|e| (e.to, e.confidence)).collect();
+    to.sort_by(|a, b| a.0.cmp(&b.0));
+    to
+}
+
+#[test]
+fn a_using_declaration_in_a_class_names_what_its_base_has_or_inherits() {
+    // What `D::go` finds, where some other class has a `put` and an `In` too.
+    let cases = [
+        ("struct B { void put(int); };", "struct D : B { typedef B Super; using Super::put;", "a.h::B::put"),
+        ("struct B { void put(int); };", "struct D : public B { using Super = B; using Super::put;", "a.h::B::put"),
+        ("struct A { void put(int); }; struct B : A {};", "struct D : B { using B::put;", "a.h::A::put"),
+        (
+            "namespace n { struct A { void put(int); }; struct B : virtual protected A {}; struct B2 : B {}; }",
+            "struct D : n::B2 { using n::B2::put;",
+            "a.h::n::A::put",
+        ),
+        ("struct A { void put(int); }; struct B : A {}; using S1 = B; typedef S1 S2;", "struct D : S2 { using S2::put;", "a.h::A::put"),
+        (
+            "template <class T, int N> struct B { void put(int); };",
+            "template <class T> struct D : B<T, 1> { typedef B<T, 1> Base; using Base::put;",
+            "a.h::B::put",
+        ),
+        ("template <class T> struct B { void put(int); };", "template <class T> struct D : B<T> { using B<T>::put;", "a.h::B::put"),
+        ("struct B1 { void get(int); }; struct A { void put(int); }; struct B : B1, A {};", "struct D : B { using B::put;", "a.h::A::put"),
+        ("struct A { void put(int); }; struct B : A { void put(char); };", "struct D : B { using B::put;", "a.h::B::put"),
+        // Several names, in one or two declarations.
+        ("struct B { void put(int); void get(int); };", "struct D : B { typedef B Super; using Super::get, Super::put;", "a.h::B::put"),
+        // Of what isn't indexed, nothing is known; and bases may name each other by mistake.
+        ("struct B {};", "struct D : gone::B { typedef gone::B Super; using Super::put;", ""),
+        ("struct A : B {}; struct B : A {};", "struct D : B { using B::put;", ""),
+    ];
+    for (header, class, wanted) in cases {
+        let header = format!("struct Z {{ void put(int); }};\n{header}\n");
+        let inside = format!("#include \"a.h\"\n{class} void go() {{ put(2); }} }};\nint after(int);\n");
+        let outside = [format!("#include \"a.h\"\n{class} void go(); }};\n"), "#include \"d.h\"\nvoid D::go() { put(2); }\n".to_string()];
+        let wanted: Vec<_> = Some((wanted.to_string(), 0.85)).filter(|(w, _)| !w.is_empty()).into_iter().collect();
+        let repo = Repo::new(&[("a.h", &header), ("d.cpp", &inside)]);
+        assert_eq!(members(&repo, "d.cpp::D::go"), wanted, "{header}{inside}");
+        assert_eq!(repo.find("after"), "d.cpp::after");
+        let repo = Repo::new(&[("a.h", &header), ("d.h", &outside[0]), ("d.cpp", &outside[1])]);
+        assert_eq!(members(&repo, "d.cpp::D::go"), wanted, "{header}{}", outside[0]);
+    }
+    // Types: `typename` may be written, and a base is itself a name of what is derived from it.
+    for using in ["using B::In;", "using typename B::In;", "typedef B Super; using typename Super::In;", "using typename B::Out, B::In;"] {
+        let text = format!(
+            "struct Z {{ struct In {{}}; }};\nstruct A {{ struct In {{}}; struct Out {{}}; }};\nstruct B : A {{}};\nstruct D : B {{ {using} void go() {{ In i; }} }};\n"
+        );
+        let repo = Repo::new(&[("d.cpp", &text)]);
+        assert_eq!(members(&repo, "d.cpp::D::go"), [("d.cpp::A::In".to_string(), 0.9)], "{using}");
+    }
+    let repo =
+        Repo::new(&[("d.cpp", "namespace z { struct A {}; }\nstruct A {};\nstruct B : A {};\nstruct D : B { using B::A; void go() { A a; } };\n")]);
+    assert_eq!(members(&repo, "d.cpp::D::go"), [("d.cpp::A".to_string(), 0.9)]);
+}
+
+#[test]
+fn a_file_scope_using_declaration_comes_before_a_global_it_can_see() {
+    let (g, p) = ("void log(int);\nstruct T {};\n", "namespace util { void log(const char *); struct T {}; }\n");
+    let calls = |files: &[(&str, &str)]| Repo::new(files).calls("x.cpp::go");
+    let both = "#include \"g.h\"\n#include \"p.h\"\n";
+    let go = "void go() { log(\"c\"); }\n";
+    let main = |using: &str| format!("{both}{using}\n{go}");
+    assert_eq!(calls(&[("g.h", g), ("p.h", p), ("x.cpp", &main("using util::log;"))]), ["p.h::util::log"]);
+    assert_eq!(calls(&[("g.h", g), ("p.h", p), ("x.cpp", &main("using ::util::log;"))]), ["p.h::util::log"]);
+    assert_eq!(
+        calls(&[("g.h", g), ("p.h", p), ("u.h", &format!("{both}using util::log;\n")), ("x.cpp", &format!("#include \"u.h\"\n{go}"))]),
+        ["p.h::util::log"]
+    );
+    let around = format!("{both}using util::log;\nnamespace z {{ {go} }}\n");
+    assert_eq!(Repo::new(&[("g.h", g), ("p.h", p), ("x.cpp", &around)]).calls("x.cpp::z::go"), ["p.h::util::log"]);
+    // The global one if the other isn't indexed, or is only in some file not included.
+    for using in ["using std::log;", "using gone::log;"] {
+        assert_eq!(calls(&[("g.h", g), ("p.h", p), ("x.cpp", &main(using))]), ["g.h::log"], "{using}");
+    }
+    assert_eq!(calls(&[("g.h", g), ("old/p.h", p), ("x.cpp", &format!("#include \"g.h\"\nusing util::log;\n{go}"))]), ["g.h::log"]);
+}
+
+#[test]
+fn edits_to_a_base_or_its_alias_reach_the_classes_that_use_it() {
+    let d = "#include \"sup.h\"\nclass D : public Super { using Super::Base; using Super::put; void m(); };\n";
+    let base = "struct Base { int a; void put(int); };\nstruct Other { int b; };\n";
+    let sup = |target: &str| format!("#include \"base.h\"\nusing Super = {target};\n");
+    let source = "#include \"d.h\"\nvoid D::m() { Base *b = 0; put(1); }\n";
+    let mut repo = Repo::new(&[("base.h", base), ("sup.h", &sup("Base")), ("d.h", d), ("d.cpp", source)]);
+    let refers = |repo: &Repo| repo.store.edges_from("d.cpp::D::m", None, 100).unwrap().into_iter().map(|e| e.to).collect::<Vec<_>>();
+    assert_eq!(refers(&repo), ["base.h::Base", "base.h::Base::put"]);
+    repo.edit("sup.h", &sup("Other"));
+    assert!(refers(&repo).is_empty());
+    repo.edit("sup.h", &sup("Base"));
+    assert_eq!(refers(&repo), ["base.h::Base", "base.h::Base::put"]);
+    // Through a second alias, and what the base inherits, each in a file of its own.
+    repo.edit("sup.h", "#include \"two.h\"\nusing Super = Two;\n");
+    repo.edit("two.h", "#include \"base.h\"\ntypedef Other Two;\n");
+    assert!(refers(&repo).is_empty());
+    repo.edit("two.h", "#include \"base.h\"\ntypedef Base Two;\n");
+    assert_eq!(refers(&repo), ["base.h::Base", "base.h::Base::put"]);
+    repo.edit("base.h", "#include \"root.h\"\nstruct Base : Root {};\nstruct Other {};\n");
+    repo.edit("root.h", "struct Root { void put(int); };\n");
+    assert_eq!(repo.calls("d.cpp::D::m"), ["root.h::Root::put"]);
+    repo.edit("root.h", "struct Root { };\nstruct Far { void put(int); };\n");
+    assert!(repo.calls("d.cpp::D::m").is_empty());
+    repo.edit("root.h", "struct Far { void put(int); };\nstruct Root : Far { };\n");
+    assert_eq!(repo.calls("d.cpp::D::m"), ["root.h::Far::put"]);
+}
