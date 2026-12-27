@@ -183,11 +183,9 @@ declaration unless its name is written in full; `Derived::f()` doesn't follow a 
 seen. Macros aren't expanded: the usual export macros are read past, but code the parser can't read
 without expanding them, such as a comparison in a macro's arguments inside `template <...>`, or an
 `#if` in the middle of a statement or whose branches each open a brace, can cost the symbols around
-it their namespace, or hide them. A method that is `= delete` in one branch of an `#if` and has its
-body in the other can put the members after it in the wrong class (nlohmann's `json.hpp`). A result
-type in capitals right after a lowercase calling convention (`__cdecl RGB f(void)`) hides the
-function. In a `.c` file, what `#ifdef __cplusplus` holds is skipped, and a `#define` between the
-braces of an initializer is no symbol. A namespace opened by a macro isn't known. A `using
+it their namespace, or hide them. An old definition without a result type (`find(b) char *b; { }`)
+is no symbol in a `.c` file, nor is an `extern template` line in C++. In a `.c` file, what `#ifdef
+__cplusplus` holds is skipped. A namespace opened by a macro isn't known. A `using
 fmt::detail::cast;` whose full path finds nothing then means the visible `detail::cast` or `cast`, so
 a `using boost::swap;` without boost in the repository can mean a global `swap` of your own (`std` is
 left out of this).

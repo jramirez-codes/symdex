@@ -15,6 +15,7 @@
 //! [`module_files`](Language::module_files) gives files only for the first two.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -73,6 +74,10 @@ impl Language for CFamily {
 
     fn prepare<'s>(&self, src: &'s [u8]) -> Cow<'s, [u8]> {
         blank_macros(src, self.id == "cpp")
+    }
+
+    fn set_aside(&self, src: &[u8], prepared: &[u8]) -> Option<Vec<u8>> {
+        blanked_defines(src, prepared)
     }
 
     fn definitions<'t>(&self, def: Node<'t>, name: Node<'t>, kind: NodeKind, src: &[u8], ancestry: &Ancestry<'t>) -> Vec<Declared<'t>> {
@@ -907,6 +912,12 @@ fn lex(src: &[u8]) -> Vec<Token> {
     tokens
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often this thread looked at a token: what reading macros costs.
+    static LOOKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The code of a file: its tokens without comments and preprocessor lines.
 struct Code<'s> {
     src: &'s [u8],
@@ -920,9 +931,22 @@ struct Code<'s> {
     after_directive: Vec<bool>,
     /// The `}` of each `{`.
     closing: Vec<Option<usize>>,
+    /// The words that the file itself declares as types, or for `__name` writes like one.
+    types: HashSet<&'s [u8]>,
     /// What stands where the grammar can't read it: what a C file holds for C++ alone, which is in
     /// none of the above, and the `#define` and `#undef` lines between an initializer's braces.
     foreign: Vec<Range<usize>>,
+    /// The `#if`, `#else`, `#elif` and `#endif` lines, in order.
+    branches: Vec<Branch>,
+}
+
+/// A line that starts or ends what the preprocessor may leave out.
+struct Branch {
+    /// The token it comes before.
+    at: usize,
+    line: Range<usize>,
+    opens: bool,
+    closes: bool,
 }
 
 /// What the braces around a token make of it, as far as their heads tell.
@@ -976,17 +1000,46 @@ fn is_qualifier(word: &[u8]) -> bool {
     )
 }
 
+/// A preprocessor line without its `#`, and its first word.
+fn directive_line(src: &[u8], token: Token) -> (&[u8], &[u8]) {
+    let line = src[token.start + 1..token.end].trim_ascii_start();
+    (line, &line[..line.iter().position(|&b| !is_word_byte(b)).unwrap_or(line.len())])
+}
+
+/// Where the `#if`s start whose branch nothing ends: neither an `#endif` nor an `#else`.
+fn unclosed_branches(src: &[u8], all: &[Token]) -> HashSet<usize> {
+    let mut open = Vec::new();
+    for &t in all.iter().filter(|t| t.what == Lexeme::Directive) {
+        match directive_line(src, t).1 {
+            b"if" | b"ifdef" | b"ifndef" => open.push((t.start, false)),
+            b"else" | b"elif" | b"elifdef" | b"elifndef" => {
+                if let Some(last) = open.last_mut() {
+                    last.1 = true;
+                }
+            }
+            b"endif" => {
+                open.pop();
+            }
+            _ => {}
+        }
+    }
+    open.into_iter().filter(|&(_, ends)| !ends).map(|(start, _)| start).collect()
+}
+
 /// Whether a directive, without its `#`, opens a branch that only a C++ compiler reads.
 fn is_for_cpp(directive: &[u8]) -> bool {
     let text: Vec<u8> = directive.iter().copied().filter(|b| !b.is_ascii_whitespace() && !matches!(b, b'(' | b')')).collect();
     let rest = text.strip_prefix(b"ifdef__cplusplus").or_else(|| text.strip_prefix(b"ifdefined__cplusplus"));
-    rest.is_some_and(|rest| !rest.first().is_some_and(|&b| is_word_byte(b)) && !rest.contains(&b'|'))
+    // Of `defined(__cplusplus) == 0` and the like only more conditions are read.
+    let ends = |rest: &[u8]| rest.is_empty() || [b"&&".as_slice(), b"//", b"/*"].iter().any(|next| rest.starts_with(next));
+    rest.is_some_and(|rest| ends(rest) && !rest.contains(&b'|') && !rest.contains(&b'?'))
 }
 
 /// Whether a word that isn't spelled like a macro reads as an annotation: `__init`, and not
 /// `__m128i`, `__u32` or `__off_t`, which are types.
 fn is_annotation(word: &[u8]) -> bool {
-    word.starts_with(b"__") && !word.ends_with(b"_t") && !word.starts_with(b"__builtin") && !word.iter().any(u8::is_ascii_digit)
+    let type_like = [b"_t".as_slice(), b"_type", b"_ptr", b"_pointer", b"_iterator"].iter().any(|end| word.ends_with(end));
+    word.starts_with(b"__") && !type_like && !word.starts_with(b"__builtin") && !word.iter().any(u8::is_ascii_digit)
 }
 
 /// Whether a word can't be an annotation beside a type: `int`, `u32`, `_Bool`, `SDValue`, `crc_t`.
@@ -1098,25 +1151,20 @@ fn is_builtin_type(word: &[u8]) -> bool {
 
 const MAX_HEAD_TOKENS: usize = 64;
 
-/// The words between some token and the first one that can't be part of a declaration's head.
-struct Head {
-    /// The words that are not qualifiers; a `a::b` chain is one, by its last.
-    words: Vec<usize>,
-    /// The token the head stops at.
-    end: usize,
-}
+/// How many macro calls in a row without a `;` the C++ grammar is left to read.
+const MAX_OPEN_CALLS: usize = 8;
 
 impl<'s> Code<'s> {
     fn new(src: &'s [u8], all: &[Token], cpp: bool) -> Self {
         let mut tokens = Vec::new();
         let mut after_directive = Vec::new();
         let mut directive = false;
-        // The `#if`, `#else`, `#elif` and `#endif` lines, by the token each comes before.
         let mut branches = Vec::new();
         let mut foreign = Vec::new();
         let mut defines = Vec::new();
         // How many `#if`s are open inside an `#ifdef __cplusplus` of a C file, itself included.
         let mut skipped = 0;
+        let unclosed = if cpp { HashSet::new() } else { unclosed_branches(src, all) };
         for &t in all {
             match t.what {
                 Lexeme::Word | Lexeme::Punct | Lexeme::Literal if skipped > 0 => foreign.push(t.start..t.end),
@@ -1127,15 +1175,14 @@ impl<'s> Code<'s> {
                 }
                 Lexeme::Directive => {
                     directive = true;
-                    let line = src[t.start + 1..t.end].trim_ascii_start();
-                    let word = &line[..line.iter().position(|&b| !is_word_byte(b)).unwrap_or(line.len())];
+                    let (line, word) = directive_line(src, t);
                     if matches!(word, b"define" | b"undef") {
                         defines.push((tokens.len(), t.start..t.end));
                     }
                     if matches!(word, b"if" | b"ifdef" | b"ifndef" | b"else" | b"elif" | b"elifdef" | b"elifndef" | b"endif") {
-                        branches.push((tokens.len(), word[0] == b'i', word == b"endif"));
+                        branches.push(Branch { at: tokens.len(), line: t.start..t.end, opens: word[0] == b'i', closes: word == b"endif" });
                         skipped = match skipped {
-                            0 => usize::from(!cpp && is_for_cpp(line)),
+                            0 => usize::from(!cpp && is_for_cpp(line) && !unclosed.contains(&t.start)),
                             1 if word[0] == b'e' => 0,
                             _ if word[0] == b'i' => skipped + 1,
                             _ => skipped - usize::from(word == b"endif"),
@@ -1152,8 +1199,10 @@ impl<'s> Code<'s> {
             scope: Vec::new(),
             after_directive,
             closing: vec![None; tokens.len()],
+            types: HashSet::new(),
             foreign,
             tokens,
+            branches,
         };
         code.foreign.extend(code.in_initializers(defines));
         let (mut open, mut braces) = (Vec::new(), Vec::new());
@@ -1174,18 +1223,19 @@ impl<'s> Code<'s> {
                 _ => {}
             }
         }
+        code.types = code.declared_types();
         let file = Scope { declarations: true, outside: true, class: None };
         let mut around = vec![file];
         // Where the head of the next `{` starts.
         let mut head = 0;
         // What was open at each `#if` not yet closed.
         let mut saved: Vec<Vec<Scope>> = Vec::new();
-        let mut branches = branches.into_iter().peekable();
+        let mut branches = code.branches.iter().peekable();
         for i in 0..code.tokens.len() {
-            while let Some((_, opens, closes)) = branches.next_if(|b| b.0 <= i) {
-                if opens {
+            while let Some(branch) = branches.next_if(|b| b.at <= i) {
+                if branch.opens {
                     saved.push(around.clone());
-                } else if closes {
+                } else if branch.closes {
                     saved.pop();
                 } else if let Some(before) = saved.last() {
                     around.clone_from(before);
@@ -1227,6 +1277,53 @@ impl<'s> Code<'s> {
         found
     }
 
+    /// The words that are types by what the file says: `struct x`, `typedef ... x;`, `using x =`,
+    /// `typename x`. And `__x` in `(__x *` or `__x<`, which no annotation is.
+    fn declared_types(&self) -> HashSet<&'s [u8]> {
+        let mut found = HashSet::new();
+        // The braces and parentheses open, and how many there were at a `typedef`.
+        let (mut depth, mut typedef) = (0u32, None);
+        for i in 0..self.tokens.len() {
+            match self.text(i) {
+                b"{" | b"(" => depth += 1,
+                b"}" | b")" => depth = depth.saturating_sub(1),
+                b"typedef" => typedef = Some(depth),
+                b";" | b"," if typedef == Some(depth) => {
+                    if self.is_word(i - 1) {
+                        found.insert(self.text(i - 1));
+                    }
+                    typedef = typedef.filter(|_| self.text(i) == b",");
+                }
+                b"using" if self.text(i + 2) == b"=" => {
+                    found.insert(self.text(i + 1));
+                }
+                b"struct" | b"union" | b"enum" | b"class" | b"typename" if self.is_word(i + 1) => {
+                    // `struct __packed x {`
+                    let annotation = self.text(i + 2) == b"("
+                        || self.is_word(i + 2) && self.text(i + 2) != b"final" && matches!(self.text(i + 3), b"{" | b":")
+                        || self.is_word(i + 2) && is_annotation(self.text(i + 1)) && self.text(i) != b"typename";
+                    if !annotation {
+                        found.insert(self.text(i + 1));
+                    }
+                }
+                word if word.starts_with(b"__") => {
+                    let first = i == 0 || !self.is_word(i - 1) || matches!(self.text(i - 1), b"const" | b"typename");
+                    if first && matches!(self.text(i + 1), b"*" | b"&" | b"<") && !is_qualifier(word) && !follows_parameters(word) {
+                        found.insert(word);
+                    }
+                }
+                _ => {}
+            }
+        }
+        found
+    }
+
+    /// Whether the word at `i`, in a declaration's head, reads as an annotation: `__init`. In
+    /// `FOO __node *f(void)` the word before the `*` is the type.
+    fn annotates(&self, i: usize) -> bool {
+        is_annotation(self.text(i)) && !self.types.contains(self.text(i)) && !matches!(self.text(i + 1), b"*" | b"&" | b"<")
+    }
+
     /// The scope a `{` at `brace` opens, given the tokens from `head` on before it.
     fn opened(&self, head: usize, brace: usize) -> Scope {
         let mut scope = Scope { declarations: false, outside: false, class: None };
@@ -1257,6 +1354,8 @@ impl<'s> Code<'s> {
     /// The text of token `i`, empty past the end. In a C file a word that only C++ keeps for
     /// itself is given as another one, so that every rule reads it as the name it is there.
     fn text(&self, i: usize) -> &'s [u8] {
+        #[cfg(test)]
+        LOOKS.with(|looks| looks.set(looks.get() + 1));
         let word = self.tokens.get(i).map_or(b"".as_slice(), |t| &self.src[t.start..t.end]);
         if self.cpp { word } else { plain_in_c(word).unwrap_or(word) }
     }
@@ -1325,41 +1424,17 @@ impl<'s> Code<'s> {
         None
     }
 
-    /// The head of a declaration that starts at `from`. No real one is long; a cap keeps a
-    /// file of nothing but words from being read once for each of them.
-    fn head(&self, from: usize) -> Head {
-        let (mut words, mut i) = (Vec::new(), from);
-        while i < from + MAX_HEAD_TOKENS {
-            match self.text(i) {
-                b"<" => match self.angle_end(i) {
-                    Some(close) => i = close,
-                    None => break,
-                },
-                b"*" | b"&" => {}
-                b":" if self.text(i + 1) == b":" => {
-                    // The chain so far was only a scope.
-                    words.pop_if(|&mut w| self.scope_before(i + 2) == Some(w));
-                    i += 1;
-                }
-                word if self.is_word(i) => {
-                    if !is_qualifier(word) {
-                        words.push(i);
-                    }
-                }
-                _ => break,
-            }
-            i += 1;
-        }
-        Head { words, end: i }
-    }
-
     /// R1: `class EXPORT Foo {`. The range of tokens to blank.
     fn after_class_key(&self, i: usize) -> Option<(usize, usize)> {
         let key = self.text(i);
         if !matches!(key, b"class" | b"struct" | b"union" | b"enum") {
             return None;
         }
-        let end = self.macro_end(i + 1)?;
+        let mut end = self.macro_end(i + 1)?;
+        // `class LOCKABLE ALIGNED(8) Foo {`
+        while let Some(further) = self.macro_end(end + 1).filter(|&e| self.is_word(e + 1) && self.text(e + 1) != b"final") {
+            end = further;
+        }
         // `typedef struct ALIGNED(32) {`: what takes arguments is not the struct's name.
         if end > i + 1 && self.text(end + 1) == b"{" {
             return Some((i + 1, end));
@@ -1388,7 +1463,7 @@ impl<'s> Code<'s> {
     /// before a `*`, else the last that doesn't read as a calling convention or an export).
     /// None if what starts at `i` is no such head.
     fn declaration(&self, i: usize) -> Option<Declaration> {
-        let (mut words, mut calls, mut locals) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut words, mut calls) = (Vec::new(), Vec::new());
         let (mut at, mut stars, mut typed, mut wrapped_type) = (i, None, false, None);
         let mut steps = 0;
         while steps < MAX_HEAD_TOKENS && (at == i || !self.after_directive.get(at).copied().unwrap_or(true)) {
@@ -1413,8 +1488,7 @@ impl<'s> Code<'s> {
                     return macros.then_some(Declaration { blanked, words, end: at });
                 }
                 b"template" => {}
-                // zlib's `static`.
-                b"local" => locals.push(at),
+                b"local" => {}
                 b"__attribute__" | b"__declspec" | b"alignas" if self.text(at + 1) == b"(" => at = self.partner[at + 1]?,
                 b"struct" | b"union" | b"enum" | b"class" => {
                     typed = true;
@@ -1489,9 +1563,8 @@ impl<'s> Code<'s> {
         // `ns::DWORD` is a type however it is spelled.
         let spelled = |w: usize| is_macro(self.text(w)) && !self.after_scope(w);
         // `__init RGB f(void)`: beside nothing but annotations, a macro is the type.
-        let annotated = !typed
-            && words.iter().all(|&w| spelled(w) || is_annotation(self.text(w)))
-            && words.iter().any(|&w| spelled(w) && !is_modifier(self.text(w)));
+        let annotated =
+            !typed && words.iter().all(|&w| spelled(w) || self.annotates(w)) && words.iter().any(|&w| spelled(w) && !is_modifier(self.text(w)));
         let plain = typed || !annotated && words.iter().any(|&w| !spelled(w));
         let kept = (!plain).then(|| {
             let before_star = stars.filter(|&n| n > 0 && n <= words.len()).map(|n| n - 1).filter(|&k| spelled(words[k]));
@@ -1504,20 +1577,6 @@ impl<'s> Code<'s> {
             .filter(|&(k, &w)| Some(k) != kept && (spelled(w) || annotated) && !is_tag_key(self.text(w.wrapping_sub(1))))
             .map(|(_, &w)| (w, w))
             .collect();
-        // `local ATTR crc_t f(int x)`: a grammar reads one word before the name as the type, so where
-        // a macro stood among the words, those that aren't the type go with it.
-        if self.text(end) == b"(" && self.scope[i].declarations {
-            let others: Vec<usize> = words.iter().copied().filter(|&w| !spelled(w)).collect();
-            let sure = |w: usize| self.after_scope(w) || is_known_type(self.text(w)) || is_tag_key(self.text(w.wrapping_sub(1)));
-            let known = wrapped_type.is_some() || others.iter().any(|&w| sure(w));
-            let last = others.iter().rposition(|&w| !is_annotation(self.text(w))).unwrap_or(others.len().saturating_sub(1));
-            if !blanked.is_empty() || !locals.is_empty() {
-                blanked.extend(others.iter().enumerate().filter(|&(k, &w)| if known { !sure(w) } else { k != last }).map(|(_, &w)| (w, w)));
-            }
-            if kept.is_some() || wrapped_type.is_some() || others.iter().any(|&w| !is_builtin_type(self.text(w))) {
-                blanked.extend(locals.iter().map(|&w| (w, w)));
-            }
-        }
         // The C grammar knows a type in a macro; the C++ one takes `STACK_OF(T) *f(T *x);` for an
         // expression, so there only the type is left.
         if let Some((first, close)) = wrapped_type.filter(|_| self.cpp) {
@@ -1541,6 +1600,380 @@ impl<'s> Code<'s> {
         }
         words.extend(name);
         Some(Declaration { blanked, words, end })
+    }
+
+    /// `int f(int x)\nfoo_t y;` in a C file, with the `;` missing: whether after the parameters that
+    /// end at `close` another declaration starts, for which the grammar would drop them both.
+    fn lacks_semicolon(&self, close: usize) -> bool {
+        let Some(open) = self.partner[close].filter(|&open| open + 1 < close && self.text(close) == b")") else { return false };
+        let next = self.text(close + 1);
+        let item = is_builtin_type(next)
+            || matches!(next, b"static" | b"extern" | b"typedef")
+            || is_type_like(next) && self.is_word(close + 2) && matches!(self.text(close + 3), b";" | b"=" | b"[" | b"," | b"(");
+        item && self.starts_line(close + 1)
+            && !self.after_directive[close + 1]
+            && self.scope[open].declarations
+            && self.shows_parameters(open)
+            && self.declares_parameters(open)
+            && self.old_parameters(open).is_none()
+    }
+
+    /// Whether a `:` that starts a constructor's initializers follows the parameters at `open`.
+    fn has_initializers(&self, open: usize) -> bool {
+        let Some(mut at) = self.partner.get(open).copied().flatten().filter(|&c| c > open).map(|c| c + 1) else { return false };
+        while self.text(at) == b"noexcept" || is_macro(self.text(at)) {
+            at = self.partner.get(at + 1).copied().flatten().filter(|_| self.text(at + 1) == b"(").unwrap_or(at) + 1;
+        }
+        self.scope[open].declarations && self.text(at) == b":" && self.text(at + 1) != b":" && self.is_word(at + 1)
+    }
+
+    /// The head of the function declared or defined from `i` on, if one is. Which word is the name,
+    /// which is the type and which are macros is decided with all of them in view, so that what is
+    /// left never depends on how a grammar recovers from the rest.
+    ///
+    /// The name is the first word or path that has a type before it and parameters after it, with
+    /// nothing but annotations from there to the end. Where the roles can't be told, None.
+    fn function(&self, i: usize) -> Option<Function> {
+        let starts = i == 0
+            || self.after_directive[i]
+            || match self.text(i - 1) {
+                b";" | b"{" | b"}" => true,
+                b":" => i > 1 && self.text(i - 2) != b":",
+                _ => false,
+            };
+        if !(starts && self.scope[i].declarations) {
+            return None;
+        }
+        let mut i = i;
+        let (mut parts, mut blanked, mut attributes) = (Vec::<Part>::new(), Vec::new(), Vec::new());
+        // How many parts come before the first `*`.
+        let mut star = None;
+        let mut at = i;
+        for _ in 0..MAX_HEAD_TOKENS {
+            if at > i && self.after_directive.get(at) != Some(&false) {
+                return None;
+            }
+            // `DEFINE(T)\nstatic int f(`: nothing stands before these, so calls there are items.
+            let items = |parts: &[Part]| {
+                parts.iter().all(|part| {
+                    if part.first < part.last { self.starts_line(part.last + 1) && self.scope[at].class.is_none() } else { self.is_alone(part.first) }
+                })
+            };
+            if starts_item(self.text(at)) && !is_tag_key(self.text(at)) && !parts.is_empty() && items(&parts) {
+                let values = parts.iter().filter(|part| part.first < part.last && self.is_value(part.first + 2));
+                blanked.extend(values.map(|part| (part.first, part.last)));
+                parts.clear();
+                (i, star) = (at, None);
+            }
+            match self.text(at) {
+                b"template" if self.text(at + 1) == b"<" => at = self.angle_end(at + 1)?,
+                b"extern" if self.tokens.get(at + 1).is_some_and(|t| t.what == Lexeme::Literal) => at += 1,
+                b"*" | b"&" => star = star.or(Some(parts.len())),
+                // `[[nodiscard]]`
+                b"[" if self.text(at + 1) == b"[" => {
+                    at = (at..at + MAX_HEAD_TOKENS).find(|&j| self.text(j) == b"]" && self.text(j + 1) == b"]")? + 1;
+                }
+                b"__attribute__" | b"__attribute" | b"__declspec" | b"alignas" if self.text(at + 1) == b"(" => {
+                    let close = self.partner[at + 1]?;
+                    if !parts.is_empty() {
+                        attributes.push((at, close));
+                    }
+                    at = close;
+                }
+                word if is_calling_convention(word) => blanked.push((at, at)),
+                word if is_statement_word(word) || starts_item(word) && !is_qualifier(word) && !is_tag_key(word) => return None,
+                word if is_qualifier(word) => {
+                    if self.text(at + 1) == b"(" {
+                        return None;
+                    }
+                }
+                _ => {
+                    let (name, last) = self.path(at)?;
+                    if self.text(last + 1) != b"(" {
+                        parts.push(Part { first: at, last, what: self.part_kind(at, name, last) });
+                        at = last;
+                    } else {
+                        let close = self.partner[last + 1]?;
+                        if let Some((after, end)) = self.names_function(&parts, star, (at, name, last)) {
+                            blanked.extend(after);
+                            let start = self.pick_type(i, &parts, star, self.is_special(name, last + 1), &mut blanked);
+                            // The grammars read these, but not beside everything.
+                            if !blanked.is_empty() || is_macro(self.text(name)) {
+                                blanked.extend(attributes);
+                            }
+                            return Some(Function { blanked, start, end });
+                        }
+                        let wraps = is_macro(self.text(name)) && self.holds_type(last + 1);
+                        parts.push(Part { first: at, last: close, what: if wraps { PartKind::Wrapped } else { PartKind::Macro } });
+                        at = close;
+                    }
+                }
+            }
+            at += 1;
+        }
+        None
+    }
+
+    /// The name at `at`, which may be a path or an operator's, as the token that says it and the
+    /// last one before what follows: for `struct foo`, `a::Foo<T>`, `X::~X`, `operator+=`.
+    fn path(&self, at: usize) -> Option<(usize, usize)> {
+        let mut name = at + usize::from(is_tag_key(self.text(at)) || self.text(at) == b"typename");
+        loop {
+            if self.text(name) == b":" && self.text(name + 1) == b":" {
+                name += 2 + usize::from(self.text(name + 2) == b"template");
+            }
+            if self.text(name) == b"~" {
+                name += 1;
+            }
+            if !self.is_word(name) {
+                return None;
+            }
+            if matches!(self.text(name), b"decltype" | b"typeof" | b"__typeof__" | b"_Atomic") && self.text(name + 1) == b"(" {
+                return Some((name, self.partner[name + 1]?));
+            }
+            if self.text(name) == b"operator" {
+                let symbol = name + if self.text(name + 1) == b"(" && self.text(name + 2) == b")" { 3 } else { 1 };
+                let open = (symbol..name + MAX_HEAD_TOKENS).find(|&j| matches!(self.text(j), b"(" | b"" | b";" | b"{"))?;
+                return (self.text(open) == b"(").then_some((name, open - 1));
+            }
+            let last = if self.text(name + 1) == b"<" { self.angle_end(name + 1)? } else { name };
+            let goes_on = self.text(last + 1) == b":" && self.text(last + 2) == b":" && !is_builtin_type(self.text(name));
+            // `WINAPI ::f(` is no path.
+            if !goes_on {
+                return Some((name, last));
+            }
+            name = last + 1;
+        }
+    }
+
+    fn part_kind(&self, first: usize, name: usize, last: usize) -> PartKind {
+        let word = self.text(name);
+        let known = if is_macro(word) { is_sized(word) } else { is_known_type(word) };
+        if first != last || known || self.types.contains(word) {
+            PartKind::Type
+        } else if is_modifier(word) || self.annotates(name) || word == b"local" {
+            PartKind::Macro
+        } else if is_macro(word) {
+            PartKind::Capitals
+        } else {
+            PartKind::Word
+        }
+    }
+
+    /// Whether the function named at `name` has no result type: a constructor, a destructor, a
+    /// conversion, or whatever a constructor's initializers follow.
+    fn is_special(&self, name: usize, open: usize) -> bool {
+        let word = self.text(name);
+        let conversion = word == b"operator" && self.is_word(name + 1) && !matches!(self.text(name + 1), b"new" | b"delete" | b"co_await");
+        self.cpp && (conversion || self.is_constructor(name) || name > 0 && self.text(name - 1) == b"~" || self.has_initializers(open))
+    }
+
+    /// Whether the path from `first` to `last` is the function's name, given what is before it: then
+    /// the annotations after its parameters, and the token the head ends at.
+    fn names_function(
+        &self,
+        parts: &[Part],
+        star: Option<usize>,
+        (first, name, last): (usize, usize, usize),
+    ) -> Option<(Vec<(usize, usize)>, usize)> {
+        let open = last + 1;
+        if self.is_special(name, open) {
+            return self.after_function(open);
+        }
+        let typed = |part: &Part| part.what != PartKind::Macro;
+        if !parts.iter().any(typed) || is_operator_word(self.text(name)) || is_builtin_type(self.text(name)) || is_tag_key(self.text(first)) {
+            return None;
+        }
+        let capitals = is_macro(self.text(name)) && first == last;
+        // `jint JAVA(run)(JNIEnv *env) {`: a call that makes the name, and then the parameters.
+        if let Some(second) = self.partner[open].map(|close| close + 1).filter(|&at| capitals && self.text(at) == b"(")
+            && parts.iter().any(|part| matches!(part.what, PartKind::Type | PartKind::Word))
+            && self.parameters(second) == Parameters::Yes
+        {
+            return self.after_function(second);
+        }
+        let shown = self.parameters(open);
+        // `BEGIN_NS\nTEST(Foo, Bar) {`: a macro on a line of its own is no sign of a type.
+        let alone = || {
+            parts.iter().all(|part| match part.what {
+                PartKind::Macro => true,
+                PartKind::Capitals => self.is_alone(part.first),
+                PartKind::Wrapped => self.starts_line(part.last + 1) && !self.holds_sure_type(part.first + 1),
+                _ => false,
+            })
+        };
+        // `Foo h GUARDED_BY(Mu);`: a name stands before it, and a type before that.
+        let field = || {
+            let Some((before, types)) = parts.split_last() else { return false };
+            let word = self.text(before.first);
+            let named = match before.what {
+                PartKind::Word => types.iter().any(typed),
+                // `Foo Bar GUARDED_BY(Mu);`
+                PartKind::Type => before.first == before.last && !is_builtin_type(word) && types.last().is_some_and(|t| t.what == PartKind::Type),
+                _ => false,
+            };
+            !word.starts_with(b"__") && (named || before.what == PartKind::Word && star.is_some_and(|n| n < parts.len()))
+        };
+        if shown < Parameters::Yes && capitals && (alone() || field()) {
+            return None;
+        }
+        if shown == Parameters::No && self.old_parameters(open).is_none() {
+            return None;
+        }
+        let found = self.after_function(open)?;
+        // `RGB CALL(X) name(int x);`: the later one shows its parameters, or is no macro.
+        let later = |&(at, close): &(usize, usize)| {
+            let least = if is_macro(self.text(at)) || is_annotation(self.text(at)) { Parameters::Yes } else { Parameters::Capitals };
+            close > at + 2 && self.text(at + 1) == b"(" && self.parameters(at + 1) >= least
+        };
+        // `IMPLEMENT(T)\nint f(`: only for a function that shows itself is a missing `;` supplied.
+        let ended = matches!(self.text(found.1), b";" | b"{" | b"=" | b":" | b"," | b"-" | b"try" | b"requires")
+            || self.after_directive.get(found.1) == Some(&true);
+        if shown < Parameters::Yes && !ended && self.old_parameters(open).is_none() {
+            return None;
+        }
+        if shown < Parameters::Yes && capitals && found.0.iter().any(later) {
+            return None;
+        }
+        Some(found)
+    }
+
+    /// Whether what a macro wraps can be nothing but a type: `(foo_t)`, `(struct x)`, `(T *)`.
+    fn holds_sure_type(&self, open: usize) -> bool {
+        let sure = |j: usize| {
+            let word = self.text(j);
+            matches!(word, b"*" | b"&") || is_builtin_type(word) || is_tag_key(word) || word.ends_with(b"_t")
+        };
+        self.partner[open].is_some_and(|close| (open + 1..close).any(sure))
+    }
+
+    /// Whether a macro's argument starts with a number, a string or a size.
+    fn is_value(&self, i: usize) -> bool {
+        self.tokens[i].what == Lexeme::Literal || self.text(i)[0].is_ascii_digit() || self.text(i) == b"sizeof"
+    }
+
+    /// What the `(` at `open` holds, as far as it can be a function's parameters.
+    fn parameters(&self, open: usize) -> Parameters {
+        let arguments = self.arguments(open);
+        let value = |argument: &Range<usize>| argument.is_empty() || self.is_value(argument.start) || self.text(argument.start) == b"(";
+        let sure = |argument: &Range<usize>| {
+            let word = self.text(argument.start);
+            is_builtin_type(word) || is_tag_key(word) || word == b"const" || word == b"std"
+        };
+        let types = self.names_types(open, true);
+        if self.partner[open] == Some(open + 1) {
+            Parameters::Yes
+        } else if arguments.iter().any(value) {
+            Parameters::No
+        } else if arguments.iter().any(|argument| self.is_parameter(argument)) || types && arguments.iter().any(sure) {
+            Parameters::Yes
+        } else if self.names_types(open, false) {
+            Parameters::Types
+        } else if types {
+            Parameters::Capitals
+        } else {
+            Parameters::No
+        }
+    }
+
+    /// The annotations after the parameters at `open`, and the token that ends the head: a `;`, a
+    /// body, the initializers, old C's declarations, or, where a `;` is missing, what comes next.
+    fn after_function(&self, open: usize) -> Option<(Vec<(usize, usize)>, usize)> {
+        let mut found = Vec::new();
+        let mut at = self.partner[open]? + 1;
+        if self.old_parameters(open).is_some() {
+            return Some((found, at));
+        }
+        for _ in 0..MAX_HEAD_TOKENS {
+            let Some(token) = self.tokens.get(at) else { return Some((found, at)) };
+            let word = self.text(at);
+            let call = self.text(at + 1) == b"(";
+            let end = if call { self.partner[at + 1]? } else { at };
+            if self.after_directive[at] {
+                return Some((found, at));
+            }
+            match word {
+                b"=" if !matches!(self.text(at + 1), b"0" | b"default" | b"delete") => return None,
+                b";" | b"{" | b"=" | b"," | b"-" | b"try" | b"requires" => return Some((found, at)),
+                b":" => return (self.text(at + 1) != b":").then_some((found, at)),
+                b"const" | b"volatile" | b"override" | b"final" | b"&" => {}
+                b"noexcept" | b"throw" | b"asm" | b"__asm" | b"__asm__" => at = end,
+                b"[" if self.text(at + 1) == b"[" => at = (at..at + MAX_HEAD_TOKENS).find(|&j| self.text(j) == b"]" && self.text(j + 1) == b"]")? + 1,
+                b"__attribute__" | b"__attribute" | b"__declspec" => {
+                    found.push((at, end));
+                    at = end;
+                }
+                _ if !self.is_word(at) => return None,
+                _ if is_macro(word) || is_annotation(word) => {
+                    found.push((at, end));
+                    at = end;
+                }
+                _ => {
+                    // `int f(int x)\nfoo_t y;`: a type and a name on one line, with a `;` missing.
+                    let new_line = token.line != self.tokens[at - 1].line;
+                    let own = is_qualifier(word) || is_builtin_type(word) || is_tag_key(word) || starts_item(word);
+                    let pair = self.is_word(at + 1) && self.tokens[at + 1].line == token.line;
+                    if new_line && (own || pair) {
+                        return Some((found, at));
+                    }
+                    if own || is_statement_word(word) || pair && is_type_like(word) || call && self.parameters(at + 1) == Parameters::Yes {
+                        return None;
+                    }
+                    found.push((at, end));
+                    at = end;
+                }
+            }
+            at += 1;
+        }
+        None
+    }
+
+    /// Of the parts before a function's name, which is its type: `blanked` gets the others. Returns
+    /// where the head starts, which a macro's call on lines of its own before it does not say.
+    fn pick_type(&self, i: usize, parts: &[Part], star: Option<usize>, special: bool, blanked: &mut Vec<(usize, usize)>) -> usize {
+        let ends_line = |part: &Part| self.tokens.get(part.last + 1).is_none_or(|next| next.line != self.tokens[part.last].line);
+        let beside = parts.iter().any(|part| part.what == PartKind::Capitals && !ends_line(part));
+        let rank = |k: usize| {
+            let part = &parts[k];
+            match part.what {
+                PartKind::Macro => 0,
+                _ if special => 0,
+                PartKind::Type => 6,
+                PartKind::Capitals | PartKind::Word if star == Some(k + 1) => 5,
+                PartKind::Word => 4,
+                // `REGISTER(int)\nDWORD f(`: an item of its own above, unless it reads as an export.
+                PartKind::Wrapped if beside && ends_line(part) && !is_export(self.text(part.first)) => 1,
+                PartKind::Wrapped => 3,
+                PartKind::Capitals => 2,
+            }
+        };
+        let best = (0..parts.len()).map(rank).max().unwrap_or(0);
+        // Of several words the last is the type; of several types the first.
+        let mut ranked = (0..parts.len()).filter(|&k| best > 0 && rank(k) == best);
+        let kept = if best == 6 { ranked.next() } else { ranked.next_back() };
+        let builtin = |k: usize| parts[k].first == parts[k].last && is_builtin_type(self.text(parts[k].first));
+        let mut start = i;
+        for (k, part) in parts.iter().enumerate() {
+            if Some(k) == kept {
+                if part.what == PartKind::Wrapped && (self.cpp || star != Some(k + 1)) {
+                    let end = self.arguments(part.first + 1).first().map_or(part.last, |argument| argument.end);
+                    blanked.extend([(part.first, part.first + 1), (end, part.last)]);
+                }
+            } else if kept.is_some_and(|kept| builtin(kept) && builtin(k)) {
+                // `unsigned ATTR long`
+            } else if part.first == start
+                && part.last > part.first
+                && ends_line(part)
+                && self.scope[i].class.is_none()
+                && !self.is_value(part.first + 2)
+            {
+                // `REGISTER(a, b)` above a function may be an item of its own, and stays: `ATTR(2)` is none.
+                start = part.last + 1;
+            } else {
+                blanked.push((part.first, part.last));
+            }
+        }
+        start
     }
 
     /// Whether what follows a macro's call at `at` can be more of a declaration's head, as in
@@ -1572,7 +2005,10 @@ impl<'s> Code<'s> {
         let before = name.wrapping_sub(1);
         let typed =
             matches!(self.text(before), b"*" | b"&" | b">") || self.is_word(before) && !is_qualifier(self.text(before)) && !self.is_alone(before);
-        let unnamed = close == open + 1 || !is_macro(self.text(before)) && self.names_types(open);
+        // Behind nothing but exports and the like the word before is the type: `API Foo MAP(RGB);`.
+        let first = (0..before).rev().take(MAX_HEAD_TOKENS).find(|&j| !is_qualifier(self.text(j)) && !is_modifier(self.text(j)));
+        let sure = !is_modifier(self.text(before)) && first.is_none_or(|j| !self.is_word(j) || self.tokens[j].line != self.tokens[before].line);
+        let unnamed = close == open + 1 || (sure || !is_macro(self.text(before))) && self.names_types(open, sure);
         if !(self.takes_parameters(name, open) || typed && unnamed) {
             return false;
         }
@@ -1628,7 +2064,8 @@ impl<'s> Code<'s> {
         let Some(close) = self.partner[open].filter(|_| self.cpp && self.scope[open].declarations) else { return found };
         let wraps = |j: usize| {
             let end = self.macro_end(j).filter(|&end| end == j + 3 && self.is_word(j + 2))?;
-            (self.text(end + 1) == b"*" && self.is_word(end + 2) && matches!(self.text(end + 3), b"," | b")")).then_some(end)
+            let name = (end + 1..end + 5).find(|&j| self.text(j) != b"*")?;
+            (name > end + 1 && self.is_word(name) && matches!(self.text(name + 1), b"," | b")")).then_some(end)
         };
         let product = self.is_word(open + 1) && self.text(open + 2) == b"*" || wraps(open + 1).is_some();
         for j in (open + 1..close.min(open + MAX_HEAD_TOKENS)).filter(|_| product) {
@@ -1639,14 +2076,207 @@ impl<'s> Code<'s> {
         found
     }
 
-    /// Whether the `(` at `open` holds only types: `(SDValue, int *)`.
-    fn names_types(&self, open: usize) -> bool {
-        let Some(close) = self.partner[open].filter(|&c| c > open + 1 && c < open + MAX_HEAD_TOKENS) else { return false };
-        (open + 1..close).all(|j| match self.text(j) {
-            b"*" | b"&" => true,
-            b"," => j > open + 1,
-            word => is_type_like(word) && matches!(self.text(j - 1), b"(" | b","),
-        })
+    /// What the `(` at `open` holds, cut at its own commas: not at those of a template's
+    /// arguments or in more parentheses.
+    fn arguments(&self, open: usize) -> Vec<Range<usize>> {
+        let Some(close) = self.partner[open].filter(|&c| c > open + 1) else { return Vec::new() };
+        let (mut found, mut from, mut at) = (Vec::new(), open + 1, open + 1);
+        while at < close {
+            match self.text(at) {
+                b"(" => at = self.partner[at].unwrap_or(at),
+                b"<" => at = self.angle_end(at).filter(|&end| end < close).unwrap_or(at),
+                b"," => {
+                    found.push(from..at);
+                    from = at + 1;
+                }
+                _ => {}
+            }
+            at += 1;
+            // Enough to tell what they are.
+            if at >= open + MAX_HEAD_TOKENS && !found.is_empty() {
+                return found;
+            }
+        }
+        found.push(from..close);
+        found
+    }
+
+    /// Whether an argument can only be a parameter: `T x`, `const T *x`, `int (*f)(T)`, `...`. What
+    /// is in parentheses or template arguments of its own says nothing (`sizeof(unsigned long)`), and
+    /// `a * b` is a product unless `a` reads as a type.
+    fn is_parameter(&self, argument: &Range<usize>) -> bool {
+        let is_type = |j: usize| {
+            let word = self.text(j);
+            is_type_like(word) || word.len() == 1 && word[0].is_ascii_uppercase() || self.types.contains(word)
+        };
+        let named = |j: usize| self.is_word(j) && !is_builtin_type(self.text(j)) && !is_qualifier(self.text(j)) && !is_statement_word(self.text(j));
+        let mut at = argument.start;
+        // The type before the token: `const T`, and through any `*`.
+        let (mut typed, mut angles, mut words) = (false, 0, 0);
+        while at < argument.end {
+            match self.text(at) {
+                b"." => return self.text(at + 1) == b"." && at == argument.start,
+                b"(" if self.text(at + 1) == b"*" && at > argument.start && self.is_word(at - 1) && !is_operator_word(self.text(at - 1)) => {
+                    return self.partner[at].is_some_and(|c| self.text(c + 1) == b"(");
+                }
+                b"(" => at = self.partner[at].unwrap_or(at),
+                b"<" => {
+                    // `vector<T> &x`
+                    typed = self.angle_end(at).is_some();
+                    at = self.angle_end(at).unwrap_or(at);
+                    angles = at;
+                }
+                b"*" | b"&" => {}
+                b":" if self.text(at + 1) == b":" => at += 1,
+                _ if self.is_word(at) => {
+                    let beside = at > argument.start && (self.is_word(at - 1) || self.text(at - 1) == b">" && angles == at - 1);
+                    // What follows `const` or `struct` is the type itself: the name comes after it.
+                    let is_the_type = words == 0 && beside && (is_tag_key(self.text(at - 1)) || is_qualifier(self.text(at - 1)));
+                    words += usize::from(!is_tag_key(self.text(at)) && !is_qualifier(self.text(at)));
+                    let scoped = at > argument.start && self.text(at - 1) == b":";
+                    if named(at) && !is_the_type && !scoped && (typed || beside && !is_statement_word(self.text(at - 1))) {
+                        return true;
+                    }
+                    typed = is_the_type || is_type(at) || typed && (scoped || is_qualifier(self.text(at))) || self.text(at) == b"std";
+                }
+                _ => typed = false,
+            }
+            at += 1;
+        }
+        false
+    }
+
+    /// The macros among the parameters at `open`, each beside a type and a name: `T *RESTRICT x`,
+    /// `int UNUSED x`, `T x UNUSED`.
+    fn parameter_macros(&self, open: usize) -> Vec<usize> {
+        let mut found = Vec::new();
+        for argument in self.arguments(open) {
+            for j in argument.start + 1..argument.end {
+                let (before, next) = (self.text(j - 1), self.text(j + 1));
+                // `T *nonnull x`: behind a `*` only one word can be the name, so the first of two is
+                // a macro however it is spelled.
+                let words = self.is_word(j) && !is_qualifier(self.text(j)) && j + 1 < argument.end && self.is_word(j + 1) && !is_qualifier(next);
+                if words && matches!(before, b"*" | b"&") {
+                    found.push(j);
+                    continue;
+                }
+                if !is_macro(self.text(j)) {
+                    continue;
+                }
+                let plain = |j: usize| self.is_word(j) && !is_macro(self.text(j)) && !is_qualifier(self.text(j)) && !is_tag_key(self.text(j));
+                let named = |j: usize| plain(j) && !is_builtin_type(self.text(j));
+                let ends = j + 1 == argument.end;
+                let after_name = ends
+                    && named(j - 1)
+                    && j > argument.start + 1
+                    && (plain(j - 2)
+                        || found.last() == Some(&(j - 2))
+                        || is_macro(self.text(j - 2))
+                        || matches!(self.text(j - 2), b"*" | b"&" | b">"));
+                if !ends && self.is_word(j + 1) && !is_qualifier(next) && (matches!(before, b"*" | b"&" | b">") || plain(j - 1)) || after_name {
+                    found.push(j);
+                }
+            }
+        }
+        found
+    }
+
+    /// Whether the `(` at `open` holds what can only be parameters.
+    fn shows_parameters(&self, open: usize) -> bool {
+        self.text(open + 1) == b"void" || self.arguments(open).iter().any(|argument| self.is_parameter(argument))
+    }
+
+    /// Whether the `(` at `open` holds only types or parameters: `(SDValue, int *)`, `(std::string)`.
+    /// `capitals` says whether a word spelled like a macro may be a type.
+    fn names_types(&self, open: usize, capitals: bool) -> bool {
+        let is_type = |argument: &Range<usize>| {
+            let (mut at, mut typed, mut library) = (argument.start, false, false);
+            while at < argument.end {
+                match self.text(at) {
+                    b"*" | b"&" if typed => {}
+                    b":" if self.text(at + 1) == b":" => {
+                        (typed, library) = (false, library || at > argument.start && self.text(at - 1) == b"std");
+                        at += 1;
+                    }
+                    b"<" if typed => match self.angle_end(at) {
+                        Some(end) => at = end,
+                        None => return false,
+                    },
+                    b"const" | b"volatile" | b"struct" | b"union" | b"enum" | b"class" | b"typename" => {}
+                    word if self.is_word(at) && (!typed || is_builtin_type(word)) => {
+                        let tagged = at > argument.start && is_tag_key(self.text(at - 1));
+                        let scope = self.text(at + 1) == b":";
+                        let spelled = is_type_like(word) || self.types.contains(word) || capitals && is_macro(word);
+                        typed = tagged || scope || library || spelled;
+                        if !typed {
+                            return false;
+                        }
+                    }
+                    _ => return false,
+                }
+                at += 1;
+            }
+            typed
+        };
+        let arguments = self.arguments(open);
+        !arguments.is_empty() && arguments.iter().all(|argument| is_type(argument) || self.is_parameter(argument))
+    }
+
+    /// `bool f(T a)\n#if OLD\n= delete;\n#else\n{ ... }\n#endif`: no grammar reads an `#if` between a
+    /// function's head, which ends before the token `end`, and the rest of it. The bytes to blank, so
+    /// that one branch is left: the one with the body, or else the first. Where several have a
+    /// body, all stay, for the calls in them.
+    fn branches_after_head(&self, end: usize) -> Vec<Range<usize>> {
+        let from = self.branches.partition_point(|b| b.at < end);
+        let Some(first) = self.branches.get(from).filter(|b| b.at == end && b.opens) else { return Vec::new() };
+        let (mut depth, mut parts, mut lines, mut start) = (0, Vec::new(), Vec::new(), first.at);
+        for branch in self.branches[from..].iter().take(MAX_HEAD_TOKENS) {
+            depth += usize::from(branch.opens);
+            if depth == 1 {
+                if !branch.opens {
+                    parts.push(start..branch.at);
+                }
+                start = branch.at;
+                lines.push(branch.line.clone());
+            }
+            depth -= usize::from(branch.closes);
+            if depth == 0 {
+                break;
+            }
+        }
+        let goes_on = |part: &Range<usize>| {
+            let word = self.text(part.start);
+            part.is_empty() || matches!(word, b"{" | b"=" | b":" | b"requires" | b";" | b"try") || follows_parameters(word) || is_macro(word)
+        };
+        let has_body = |part: &Range<usize>| part.clone().any(|at| self.text(at) == b"{");
+        let bodies = parts.iter().filter(|part| has_body(part)).count();
+        if depth > 0 || bodies > 1 || !parts.iter().all(goes_on) {
+            return Vec::new();
+        }
+        let kept = parts.iter().position(has_body).unwrap_or(0);
+        let left_out = parts.iter().enumerate().filter(|&(k, part)| k != kept && !part.is_empty());
+        lines.extend(left_out.map(|(_, part)| self.tokens[part.start].start..self.tokens[part.end - 1].end));
+        lines
+    }
+
+    /// `extern template void f<int>(T &x);` names what another file instantiates and declares
+    /// nothing; the C++ grammar doesn't know it, and takes its parameters for variables. The `;`
+    /// that ends one which starts at `i`.
+    fn instantiation(&self, i: usize) -> Option<usize> {
+        if self.text(i) != b"extern" || self.text(i + 1) != b"template" || self.text(i + 2) == b"<" {
+            return None;
+        }
+        let mut at = i + 2;
+        for _ in 0..MAX_HEAD_TOKENS {
+            match self.text(at) {
+                b";" => return Some(at),
+                b"(" => at = self.partner[at]?,
+                b"" | b"{" | b"}" => return None,
+                _ => {}
+            }
+            at += 1;
+        }
+        None
     }
 
     /// The `{` of an old C definition whose parameters start at `open`: `main(argc, argv) int
@@ -1687,9 +2317,16 @@ impl<'s> Code<'s> {
         // In `static DEFINE(x) name(a) {` and `static define(x) name(a) {` the name is the second.
         let name = open.checked_sub(1)?;
         let before = self.text(name.checked_sub(1)?);
-        let declared = !is_macro(self.text(name)) && !is_qualifier(before);
-        let has_parameters = |open: usize| self.partner[open] == Some(open + 1) || self.holds_parameters(open) || self.names_types(open);
+        // `static BOOL INIT(HANDLE) __nothrow;`: behind a return type the first is.
+        let typed = || is_annotation(word) && !is_modifier(before) && (self.is_word(name - 1) || matches!(before, b"*" | b"&"));
+        let declared = !is_qualifier(before) && (!is_macro(self.text(name)) || typed());
+        let has_parameters = |open: usize| self.partner[open] == Some(open + 1) || self.holds_parameters(open) || self.names_types(open, false);
         if !declared || !is_annotation(word) && !has_parameters(open) {
+            return None;
+        }
+        // `int f(int x)\nfoo_t y;`, with a `;` missing: a type and a name on one line.
+        let pair = self.is_word(at + 1) && self.tokens[at + 1].line == self.tokens[at].line;
+        if pair && !is_annotation(word) && (is_type_like(word) || self.tokens[at].line != self.tokens[at - 1].line) {
             return None;
         }
         if self.text(at + 1) != b"(" {
@@ -1699,46 +2336,10 @@ impl<'s> Code<'s> {
         if is_annotation(word) || !has_parameters(at + 1) { self.partner[at + 1] } else { None }
     }
 
-    /// R3 for constructors, destructors and conversions, which have no type to leave:
-    /// `CONSTEXPR Foo(` in `Foo` or before `Foo::Foo(`, `API ~Foo(`, `API operator bool(`. The
-    /// macros to blank.
-    fn before_constructor(&self, i: usize) -> Vec<usize> {
-        if !is_macro(self.text(i)) || !(self.starts_line(i) || matches!(self.text(i.wrapping_sub(1)), b"{" | b"}" | b";" | b":")) {
-            return Vec::new();
-        }
-        let Head { mut words, end } = self.head(i);
-        let conversion = words.iter().position(|&w| self.text(w) == b"operator").filter(|&k| self.is_word(words[k] + 1));
-        let special = if let Some(k) = conversion {
-            words.truncate(k);
-            true
-        } else if self.text(end) == b"~" {
-            self.names_class(end + 1) || self.scope_before(end).is_some_and(|scope| self.text(scope) == self.text(end + 1))
-        } else {
-            self.text(end) == b"(" && words.pop().is_some_and(|name| self.is_constructor(name))
-        };
-        if !special || !words.iter().all(|&w| is_macro(self.text(w))) {
-            words.clear();
-        }
-        words
-    }
-
-    /// R4: `EXPORT(type) name(`, at the start of a line. The `)` closing the macro.
-    fn around_type(&self, i: usize) -> Option<usize> {
-        if !self.starts_line(i) || !is_macro(self.text(i)) || self.is_constructor(i) || self.text(i + 1) != b"(" || !self.is_word(i + 2) {
-            return None;
-        }
-        let close = self.partner[i + 1]?;
-        if !(self.scope[i].declarations && self.holds_type(i + 1) && self.is_word(close + 1) && self.text(close + 2) == b"(") {
-            return None;
-        }
-        // `ASSERT(x)` on a line of its own and a call on the next look the same otherwise.
-        let typed = || (i + 2..close).any(|j| matches!(self.text(j), b"*" | b"&") || is_builtin_type(self.text(j)));
-        (!self.starts_line(close + 1) || typed()).then_some(close)
-    }
-
     /// Whether what the `(` at `open` holds can be a type: `(const char *)`, `(a::B<C>)`.
     fn holds_type(&self, open: usize) -> bool {
-        let in_type = |j: usize| self.is_word(j) || matches!(self.text(j), b"*" | b"&" | b":" | b"<" | b">");
+        let word = |j: usize| self.is_word(j) && !self.text(j)[0].is_ascii_digit();
+        let in_type = |j: usize| word(j) || matches!(self.text(j), b"*" | b"&" | b":" | b"<" | b">");
         self.is_word(open + 1) && self.partner[open].is_some_and(|close| (open + 1..close).all(in_type))
     }
 
@@ -1783,7 +2384,20 @@ impl<'s> Code<'s> {
     fn after_parameters(&self, i: usize) -> Vec<(usize, usize)> {
         let mut found = Vec::new();
         let Some(open) = self.partner[i].filter(|_| self.text(i) == b")") else { return found };
-        if !self.declares_parameters(open) {
+        // Between declarations a name in capitals here is no function's: [`Code::function`] reads those.
+        let capitals = open > 0 && is_macro(self.text(open - 1)) && self.scope[i].declarations;
+        let first = |mut at: usize| {
+            while at > 0 && is_qualifier(self.text(at - 1)) {
+                at -= 1;
+            }
+            at
+        };
+        // `typedef STACK_OF(X) LIST PACKED;`: this call is the type, and what follows it the name.
+        let wraps = capitals && {
+            let first = first(open - 1);
+            first < open - 1 || first > 0 && self.text(first - 1) == b"typedef"
+        };
+        if capitals && !wraps || !self.declares_parameters(open) {
             return found;
         }
         let mut at = i + 1;
@@ -1811,36 +2425,10 @@ impl<'s> Code<'s> {
         };
         if !stands {
             found.clear();
-        } else if matches!(self.text(at), b";" | b"=" | b"[") && !found.is_empty() && self.is_type_call(open) {
-            // The first word is the name; only what follows it says something about it.
+        } else if wraps && !found.is_empty() {
             found.remove(0);
         }
         found
-    }
-
-    /// `typedef STACK_OF(X) LIST;`: whether the `(` at `open` follows a macro that is the type
-    /// of what is declared, so that the word after it is the declared name. With nothing but
-    /// `typedef`, `static` and the like before it there is no return type, and so no function.
-    /// Behind another macro, as in `EXPORT STACK_OF(X) LIST;`, it is one only if what is in the
-    /// parentheses is no parameter list.
-    fn is_type_call(&self, open: usize) -> bool {
-        let Some(name) = open.checked_sub(1) else { return false };
-        if !is_macro(self.text(name)) || self.is_constructor(name) || self.text(open + 1) == b")" {
-            return false;
-        }
-        let (mut at, mut qualified, mut macros) = (name, false, false);
-        while let Some(before) = at.checked_sub(1).filter(|&b| self.is_word(b)) {
-            match self.text(before) {
-                b"virtual" | b"explicit" | b"friend" => return false,
-                b"typedef" => return true,
-                word if is_qualifier(word) => qualified = true,
-                word if is_macro(word) => macros = true,
-                _ => return false,
-            }
-            at = before;
-        }
-        let starts = !matches!(at.checked_sub(1).map(|b| self.text(b)), Some(b"*" | b"&" | b">" | b"~" | b"]"));
-        starts && (qualified || macros) && (!macros || !self.takes_parameters(name, open))
     }
 
     /// `void (*hook)() = NULL;`: with nothing in the last parentheses the C++ grammar takes the
@@ -1853,6 +2441,18 @@ impl<'s> Code<'s> {
         let close = self.partner[i]?;
         let empty = self.text(close + 1) == b"(" && self.text(close + 2) == b")" && self.text(close + 3) == b"=";
         (empty && self.is_word(close - 1)).then_some([i, close, close + 1, close + 2])
+    }
+
+    /// `BOOL init(int (*cb)(HANDLE));`: the C++ grammar takes this for a variable made from a call.
+    /// The parentheses to blank, so that `int *cb(HANDLE)` is left, which it can only declare.
+    fn pointer_parameter(&self, i: usize) -> Option<[usize; 2]> {
+        if !(self.text(i) == b"(" && self.text(i + 1) == b"*" && self.scope[i].declarations && is_builtin_type(self.text(i.checked_sub(1)?))) {
+            return None;
+        }
+        let close = self.partner[i].filter(|&c| c == i + 3 && self.is_word(i + 2) && self.text(c + 1) == b"(")?;
+        // The first parameter; the others follow the reading of that one.
+        let open = (0..i).rev().take_while(|&j| self.is_word(j) || self.text(j) == b"(").find(|&j| self.text(j) == b"(")?;
+        (open > 1 && self.is_word(open - 1) && !is_operator_word(self.text(open - 1))).then_some([i, close])
     }
 
     /// R7: `int count_ GUARDED_BY(mu);`, a macro's call between a variable's name and its end.
@@ -1879,22 +2479,18 @@ impl<'s> Code<'s> {
             return None;
         }
         let end = self.macro_end(i)?;
-        // `API SDValue LEA(SDValue);`
-        let unnamed = || is_macro(self.text(before)) && is_type_like(self.text(name)) && self.names_types(i + 1);
-        if end == i + 2 || self.holds_parameters(i + 1) || unnamed() {
+        // `API SDValue LEA(SDValue);`: what stands behind an export is the type.
+        let unnamed =
+            || is_modifier(self.text(before)) || is_macro(self.text(before)) && is_type_like(self.text(name)) && self.names_types(i + 1, false);
+        if end == i + 2 || self.shows_parameters(i + 1) || unnamed() {
             return None;
         }
         let outside = self.scope[i].class.is_none();
-        if outside && (is_macro(self.text(name)) || self.text(name).starts_with(b"__") || !self.takes_values(i + 1)) {
+        // `name OF((int))` wraps a list of parameters.
+        if outside && (is_macro(self.text(name)) || self.text(name).starts_with(b"__") || self.text(i + 2) == b"(") {
             return None;
         }
         matches!(self.text(end + 1), b";" | b"=" | b"{" | b",").then_some((i, end))
-    }
-
-    /// Whether the `(` at `open` holds something, and nothing written like a parameter:
-    /// `name OF((int))` wraps a list of them.
-    fn takes_values(&self, open: usize) -> bool {
-        self.partner[open].is_some_and(|close| close > open + 1) && self.text(open + 1) != b"(" && !self.holds_parameters(open)
     }
 
     /// Whether something between the `(` at `open` and its `)` is written like a parameter:
@@ -1967,7 +2563,8 @@ impl<'s> Code<'s> {
         // And MSVC's `warning(...)` pragma, wherever it is wrapped.
         let unreadable =
             self.text(i + 2) == b"warning" || bare_operator || (i + 3..end).any(|j| self.is_word(j - 1) && (self.is_word(j) || literal(j)));
-        (ends_line && unreadable && !self.is_constructor(i) && !matches!(self.text(close + 1), b";" | b"{")).then_some(close)
+        let own = !self.is_constructor(i) && !matches!(self.text(close + 1), b";" | b"{");
+        (ends_line && unreadable && own).then_some(close)
     }
 
     /// The first and last token of the macro's call at `i`, if it is an item of its own with no `;` after it:
@@ -1985,7 +2582,7 @@ impl<'s> Code<'s> {
         let close = self.partner[i + 1]?;
         let ends = self.tokens.get(close + 1).is_none_or(|next| self.is_word(close + 1) && next.line != self.tokens[close].line);
         let own = (self.starts_line(i) || self.text(i - 1) == b"}") && !self.after_directive[i + 1..=close].contains(&true);
-        (ends && own && self.old_parameters(i + 1).is_none() && self.around_type(i).is_none()).then_some((i, close))
+        (ends && own && self.old_parameters(i + 1).is_none()).then_some((i, close))
     }
 
     /// The last token of the table that starts at `i` in a C file with a call of two arguments or
@@ -2043,7 +2640,11 @@ impl<'s> Code<'s> {
     /// back: the C one takes `IMPLEMENT(T)\nIMPLEMENT(U)\nint *f(void) {` for one function. The
     /// first and last tokens of those to close: in C all, and also the one after a table's `}`; in
     /// C++, which reads one of them well, the last.
-    fn unclosed_calls(&self, claimed: &[bool]) -> Vec<(usize, usize)> {
+    ///
+    /// Of a few in a row in C++ only the last is closed: the grammar reads past the others. Of more
+    /// than [`MAX_OPEN_CALLS`] all are here, and the third says so: they are a table, and go, since
+    /// after some hundreds the grammar gives up and makes functions of the next ones.
+    fn unclosed_calls(&self, claimed: &[bool]) -> Vec<(usize, usize, bool)> {
         let mut found = Vec::new();
         let mut i = 0;
         while i < self.tokens.len() {
@@ -2053,7 +2654,9 @@ impl<'s> Code<'s> {
                 && self.text(i - 1) == b")"
                 && self.partner[i - 1].is_some_and(|open| open >= 3 && self.text(open - 2) == b"=" && self.text(open - 3) == b")");
             let mut run = Vec::new();
-            if self.scope[i].outside && (i == 0 || after_brace || after_value || matches!(self.text(i - 1), b";" | b"{")) {
+            // `T(a)\n#endif\nT(b)\nT(c)`: the table goes on.
+            let after_line = i > 0 && self.after_directive[i] && self.text(i - 1) == b")";
+            if self.scope[i].outside && (i == 0 || after_brace || after_value || after_line || matches!(self.text(i - 1), b";" | b"{")) {
                 let table = after_value || after_brace && !self.starts_line(i);
                 let mut tables = false;
                 loop {
@@ -2075,11 +2678,12 @@ impl<'s> Code<'s> {
                 let closed = run.len() > 1 || starts_item(self.text(i)) || !self.cpp && (table || tables);
                 if !closed {
                     run.clear();
-                } else if self.cpp {
+                } else if self.cpp && run.len() <= MAX_OPEN_CALLS {
                     run = run.pop().into_iter().collect();
                 }
             }
-            found.extend(run);
+            let several = self.cpp && run.len() > 1;
+            found.extend(run.into_iter().map(|(first, last)| (first, last, several)));
             i += 1;
         }
         found
@@ -2112,6 +2716,50 @@ impl<'s> Code<'s> {
         }
         found
     }
+}
+
+/// A part of a function's head before its name.
+struct Part {
+    first: usize,
+    /// Its last token: of `ns::Foo<T>` the `>`, of a macro's call the `)`.
+    last: usize,
+    what: PartKind,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum PartKind {
+    /// `int`, `struct foo`, `ns::Foo`, `Foo<T>`, or a word that the file or its spelling shows to be a type.
+    Type,
+    /// Any other word that isn't spelled like a macro or an annotation.
+    Word,
+    /// A word spelled like a macro, which types are too.
+    Capitals,
+    /// A macro's call around what can be a type: `EXPORT(void *)`.
+    Wrapped,
+    /// `API`, `WINAPI`, `__init`, `ATTR(2)`: never the type.
+    Macro,
+}
+
+/// A function's head, as [`Code::function`] read it: `type name(parameters) end` once `blanked` is.
+struct Function {
+    blanked: Vec<(usize, usize)>,
+    /// Its first token, which macro calls on lines of their own may come before.
+    start: usize,
+    /// The token after the head.
+    end: usize,
+}
+
+/// How surely the parentheses after a word hold a function's parameters.
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
+enum Parameters {
+    /// `(2)`, `(mu)`, `(a * b)`, `((x))`
+    No,
+    /// `(RGB, DWORD)`
+    Capitals,
+    /// `(Foo, bar_t *)`
+    Types,
+    /// `(int x)`, `(void)`, `()`, `(...)`
+    Yes,
 }
 
 /// A declaration's head, as [`Code::declaration`] read it.
@@ -2147,6 +2795,17 @@ fn is_statement_word(word: &[u8]) -> bool {
     )
 }
 
+/// `U32`, `Z_U8`: a number of bits says that a word in capitals is a type.
+fn is_sized(word: &[u8]) -> bool {
+    let last = word.rsplit(|&b| b == b'_').next().unwrap_or_default();
+    matches!(last, [b'U' | b'S' | b'I' | b'F', bits @ ..] if matches!(bits, b"8" | b"16" | b"32" | b"64" | b"128"))
+}
+
+/// Microsoft's words between a function's type and its name.
+fn is_calling_convention(word: &[u8]) -> bool {
+    matches!(word, b"__cdecl" | b"__stdcall" | b"__fastcall" | b"__thiscall" | b"__vectorcall" | b"__clrcall")
+}
+
 /// Words that start a declaration, and before which no type stands.
 fn starts_item(word: &[u8]) -> bool {
     matches!(word, b"typedef" | b"static" | b"extern" | b"struct" | b"enum" | b"class" | b"namespace" | b"template" | b"using")
@@ -2168,6 +2827,25 @@ fn is_export(word: &[u8]) -> bool {
     last.ends_with(b"API") || last.ends_with(b"EXPORT") || matches!(last, b"EXPORTS" | b"DLL" | b"VISIBLE" | b"VISIBILITY" | b"IMPORT")
 }
 
+/// The `#define`s that `prepared` has blanked, and every comment, with spaces for all else: the
+/// grammars can't read one between an initializer's braces, but alone they can.
+fn blanked_defines(src: &[u8], prepared: &[u8]) -> Option<Vec<u8>> {
+    let blanked = |t: &Token| t.what == Lexeme::Directive && prepared[t.start] != b'#' && directive_line(src, *t).1 == b"define";
+    // Most files have none, and are not read again.
+    if !src.iter().zip(prepared).any(|(&was, &is)| was == b'#' && is != b'#') {
+        return None;
+    }
+    let all = lex(src);
+    if !all.iter().any(blanked) {
+        return None;
+    }
+    let mut out: Vec<u8> = src.iter().map(|&b| if matches!(b, b'\n' | b'\r') { b } else { b' ' }).collect();
+    for t in all.iter().filter(|t| blanked(t) || matches!(t.what, Lexeme::LineComment | Lexeme::BlockComment)) {
+        out[t.start..t.end].copy_from_slice(&src[t.start..t.end]);
+    }
+    Some(out)
+}
+
 /// Overwrite with spaces the macros the grammar can't read past, by the rules R1 to R9 named
 /// on their matchers, so that what is around them still parses. Nothing moves; the `;` that R8
 /// adds takes the place of a byte of the call. A macro that may be a type, or a call, is left: a
@@ -2177,10 +2855,66 @@ fn blank_macros(src: &[u8], cpp: bool) -> Cow<'_, [u8]> {
     let code = Code::new(src, &all, cpp);
     let mut blank: Vec<Range<usize>> = code.foreign.clone();
     let mut tokens = |first: usize, last: usize| blank.push(code.tokens[first].start..code.tokens[last].end);
+    // The C++ grammar doesn't read the declarations between old C's parameters and the body, nor
+    // does the C one where the function returns a pointer.
+    let old_parameters = |i: usize, tokens: &mut dyn FnMut(usize, usize)| {
+        if code.text(i) == b")"
+            && let Some(open) = code.partner[i].filter(|&open| open > 0)
+            && let Some(brace) = code.old_parameters(open)
+        {
+            let stars = (0..open - 1).rev().take_while(|&at| code.text(at) == b"*").count();
+            let first = open - 1 - stars;
+            // Without a type the C grammar reads no function, and would take these for variables.
+            let typed = first > 0 && (code.is_word(first - 1) || code.text(first - 1) == b")");
+            if cpp || !typed {
+                tokens(i + 1, brace - 1);
+            } else if stars > 0 {
+                // Without its `*` the C grammar reads it all, the types of the parameters too.
+                tokens(first, open - 2);
+            }
+        }
+    };
     let mut claimed = vec![false; code.tokens.len()];
+    // Where the last function's head ends.
+    let mut inside = 0;
     // Where the last head read ends: none starts inside it.
     let mut read = 0;
+    let (mut put, mut lines) = (Vec::new(), Vec::new());
     for i in 0..code.tokens.len() {
+        if !cpp && code.lacks_semicolon(i) {
+            // `(int count)` becomes `(int coun);` and `(void)` becomes `(   );`.
+            let last = code.tokens[i - 1];
+            if !code.is_word(i - 2) || is_qualifier(code.text(i - 2)) || is_builtin_type(code.text(i - 1)) {
+                tokens(i - 1, i - 1);
+            }
+            put.extend([(last.end - 1, b')'), (code.tokens[i].start, b';')]);
+        }
+        if let Some(end) = Some(i).filter(|&i| cpp && i >= inside).and_then(|i| code.instantiation(i)) {
+            tokens(i, end);
+            claimed[i..=end].fill(true);
+            inside = end + 1;
+            continue;
+        }
+        if let Some(function) = Some(i).filter(|&i| i >= inside).and_then(|i| code.function(i)) {
+            for (first, last) in function.blanked {
+                tokens(first, last);
+            }
+            claimed[function.start..function.end].fill(true);
+            for at in (function.start..function.end).filter(|&at| cpp && code.text(at) == b"(") {
+                for at in
+                    code.wrapped_parameters(at).into_iter().chain(code.pointer_parameter(at).into_iter().flatten()).chain(code.parameter_macros(at))
+                {
+                    tokens(at, at);
+                }
+            }
+            inside = function.end;
+            lines.extend(code.branches_after_head(function.end));
+        }
+        // The rules below are for what is no function's head.
+        if i < inside && claimed[i] {
+            old_parameters(i, &mut tokens);
+            continue;
+        }
         if i >= read && code.starts_line(i) && code.is_word(i) {
             if let Some(declaration) = code.declaration(i) {
                 for (first, last) in declaration.blanked {
@@ -2202,17 +2936,9 @@ fn blank_macros(src: &[u8], cpp: bool) -> Cow<'_, [u8]> {
         {
             tokens(first, last);
         }
-        for at in code.before_constructor(i) {
+        old_parameters(i, &mut tokens);
+        for at in Some(i).filter(|_| cpp).and_then(|i| code.pointer_parameter(i)).into_iter().flatten() {
             tokens(at, at);
-        }
-        // The C++ grammar doesn't read the declarations between old C's parameters and the body,
-        // nor does the C one where the function returns a pointer.
-        if code.text(i) == b")" {
-            let open = code.partner[i].filter(|&open| cpp || open >= 2 && code.text(open - 2) == b"*");
-            let brace = open.and_then(|open| code.old_parameters(open));
-            for at in i + 1..brace.unwrap_or(0) {
-                tokens(at, at);
-            }
         }
         for at in code.empty_pointer(i).into_iter().flatten() {
             tokens(at, at);
@@ -2220,28 +2946,24 @@ fn blank_macros(src: &[u8], cpp: bool) -> Cow<'_, [u8]> {
         for at in Some(i).filter(|_| cpp).into_iter().flat_map(|i| code.type_in_call(i)) {
             tokens(at, at);
         }
-        if let Some(close) = code.around_type(i) {
-            tokens(i, i + 1);
-            tokens(close, close);
-        }
     }
     for (first, last) in code.lone_macros(&claimed) {
         tokens(first, last);
     }
     let unclosed = code.unclosed_calls(&claimed);
-    if blank.is_empty() && unclosed.is_empty() {
+    blank.extend(lines);
+    if blank.is_empty() && unclosed.is_empty() && put.is_empty() {
         return Cow::Borrowed(src);
     }
     let mut out = src.to_vec();
-    let mut put = Vec::new();
     let mut before = None;
-    for (first, close) in unclosed {
+    for (first, close, several) in unclosed {
         // What only follows other items, and doesn't end a table: `} END(T)`, `T(a, b) = { ... }`.
         let ended =
             |last: usize| before == Some(last) || matches!(code.text(last), b";" | b"{") || code.text(last) == b"}" && code.starts_line(first);
         let alone = code.partner[first + 1] == Some(close) && first.checked_sub(1).is_none_or(ended);
         before = Some(close);
-        if cpp || alone {
+        if cpp && !several || !cpp && alone {
             let (open, end) = (code.tokens[first + 1], code.tokens[close]);
             // `NAME(T)` becomes `NAME( );`, on the lines it was on.
             if let Some(last) = (open.end..end.start).rev().find(|&at| !matches!(src[at], b'\n' | b'\r')) {
@@ -2860,8 +3582,11 @@ mod tests {
     type Shape<'a> = &'a dyn Fn(usize) -> String;
 
     /// Looking up from every node with `Node::parent` made these cubic, and climbing to the root
-    /// from every node is quadratic. Every look upwards is counted: four times the depth may take
-    /// about four times as many, and not the sixteen of a quadratic walk.
+    /// from every node is quadratic. What is counted is [`Ancestry::above`], which finds what is
+    /// around a node: four times the depth may take about four times as many, and not the sixteen
+    /// of a quadratic walk. Steps through [`Ancestry::parent`], `ancestors` and `templates`, and the
+    /// extractor's own walks, are not counted; a search among those that went to the root from every
+    /// node would only show in how long the last file here takes.
     #[test]
     fn time_grows_with_the_depth_of_a_file_and_no_faster() {
         let sum = |n: usize| format!("int s(void) {{ return {}; }}\n", vec!["g(1)"; n].join(" + "));
@@ -3299,8 +4024,8 @@ mod tests {
             "static const node_t all[] = {\n#define OP(m) {NAME(#m), CHILD(named, m##_x)},\nEVERY_ONE\n#undef OP\n  {NAME(\"r\"), CTL(r)}\n};\n";
         for file in ["a.c", "a.h", "a.cpp"] {
             let found = symbols_in(file, &format!("{src}int after(void) {{ return 1; }}\n#define LATER 1\n"));
-            assert_eq!(found.len(), 3, "{file}: {found:?}");
-            assert!(found[0].ends_with(" all") && found[1] == "function after" && found[2] == "macro LATER", "{file}: {found:?}");
+            assert_eq!(found.len(), 4, "{file}: {found:?}");
+            assert!(found[0].ends_with(" all") && found[1..] == ["macro OP", "function after", "macro LATER"], "{file}: {found:?}");
         }
     }
 
@@ -3552,5 +4277,288 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{} of {}:\n{}", wrong.len(), sources.len() * words.len(), wrong[..wrong.len().min(12)].join("\n"));
+    }
+
+    /// A prototype or definition in every form its result, name, parameters and annotations can
+    /// take, between two other symbols: one wrong span would take the second with it.
+    #[test]
+    fn annotations_after_parameters_never_reach_the_code_after_them() {
+        let results = ["BOOL ", "RGB *", "const char *", "foo_t ", "struct foo *", "API UINT ", "static BOOL ", "EXPORT Foo *"];
+        let names = ["INIT", "init"];
+        let parameters = ["HANDLE", "HANDLE, DWORD", "RGB *", "void", "HANDLE h, DWORD d", "const char *, ...", "int (*)(int)", "int (*cb)(HANDLE)"];
+        let annotations = ["", " NOTHROW", " PURE NOTHROW", " ATTR(1, 2) PURE", "\n  ATTR(x)", " __nothrow"];
+        let mut wrong = Vec::new();
+        for file in ["a.c", "a.h", "a.cpp"] {
+            for result in results {
+                for name in names {
+                    for parameters in parameters {
+                        for annotation in annotations {
+                            for end in [";", "\n{ return 0; }"] {
+                                let head = format!("{result}{name}({parameters}){annotation}{end}");
+                                let src = format!(
+                                    "int first(int);\n{head}\nint mid(int);\nstruct st1 {{ int a; }};\nint after(int x) {{ g(x); return x; }}\n"
+                                );
+                                let found = symbols_in(file, &src);
+                                let named = format!("function {name}");
+                                if found != ["function first", &named, "function mid", "struct st1", "function after"] {
+                                    wrong.push(format!("{file}: {head}\n    {found:?}"));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    const FILES: [&str; 3] = ["a.c", "a.h", "a.cpp"];
+
+    /// What a file refers to as types.
+    fn types_in(file: &str, src: &str) -> Vec<String> {
+        index(file, src).refs.into_iter().filter(|r| r.kind == EdgeKind::References).map(|r| r.name).collect()
+    }
+
+    /// Each head, with a name put in for `NAME`, declares or defines one function between two others,
+    /// at file scope and, for C++, in a namespace and in a class. The names are short and long, since
+    /// a grammar that guesses decides by length too.
+    fn each_is_one_function(heads: &[&str], files: &[&str]) {
+        let mut wrong = Vec::new();
+        for file in files {
+            for head in heads {
+                for name in ["GET", "do_q", "GET_THE_WHOLE_OF_IT_FROM_THERE", "do_the_whole_of_it_from_there"] {
+                    for end in [";", " { return 0; }"] {
+                        let head = format!("{}{end}", head.replace("NAME", name));
+                        let mut wraps = vec![("", "", "", "function")];
+                        if *file != "a.c" {
+                            wraps.extend([("namespace ns {\n", "}\n", "ns::", "function"), ("class Kk {\n", "};\n", "Kk::", "method")]);
+                        }
+                        for (open, close, scope, kind) in wraps {
+                            let src = format!("{open}int first(int);\n{head}\nint after(int x) {{ return x; }}\n{close}int last(int);\n");
+                            let mut found = symbols_in(file, &src);
+                            found.retain(|s| s != "module ns" && s != "class Kk");
+                            let expected = [
+                                format!("{kind} {scope}first"),
+                                format!("{kind} {scope}{name}"),
+                                format!("{kind} {scope}after"),
+                                "function last".into(),
+                            ];
+                            if found != expected {
+                                wrong.push(format!("{file}: {open}{head}\n    {found:?}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    #[test]
+    fn a_function_is_one_whatever_stands_around_its_type_and_name() {
+        each_is_one_function(
+            &[
+                "static BOOL NAME(HANDLE, DWORD) NOTHROW",
+                "EXPORT UINT NAME(HANDLE) PURE",
+                "static RGB NAME(RGB) ATTR_CONST",
+                "int NAME(int a) __nothrow",
+                "int CALL(2) NAME(int a)",
+                "__attribute__((pure)) int NAME(int a) LOCKS(mu)",
+                "int WINAPI __cdecl NAME(int a)",
+                "int WINAPI NAME(RGB, DWORD)",
+                "__cdecl RGB NAME(void)",
+                "void __declspec(naked) NAME(void)",
+                "EXPORT const struct foo *NAME(const struct foo *p)",
+                "ALLOC_SIZE(sizeof(int) * 2)\nEXPORT\nstruct foo *\nNAME(RGB, DWORD)",
+                "API foo_t *NAME(const char *f, ...) ATTR(1, 2)",
+                "XPORT(foo_t) NAME(foo_t *const a, int b)",
+                "XPORT(foo_t *)\nATTR_MALLOC\nATTR_ALLOC_SIZE(2)\nNAME(foo_t p, int y)",
+                "int NAME(int (*cb)(HANDLE), int (*)(int)) PURE",
+                "API unsigned long NAME()",
+            ],
+            &FILES,
+        );
+        each_is_one_function(
+            &[
+                "API Foo NAME(std::string)",
+                "API std::vector<Foo> NAME(const std::vector<Foo> &v) NOTHROW",
+                "[[nodiscard]] API ns2::Foo NAME(ns2::Foo) noexcept PURE",
+                "API Foo &NAME(Foo &&a, Foo UNUSED b)",
+            ],
+            &["a.h", "a.cpp"],
+        );
+    }
+
+    #[test]
+    fn a_constructor_keeps_its_class_behind_any_macros() {
+        for head in ["", "ATTR_X ", "EXPORT CALL(2) ", "EXPORT\n", "ATTR(1, 2)\n", "__declspec(dllexport) "] {
+            for parameters in ["int a", "void", "", "const Foo &o", "RGB", "const char *f, ..."] {
+                let src = format!("struct Xx {{\n  {head}Xx({parameters}) NOTHROW;\n}};\n{head}Xx::Xx({parameters}) : m(0) {{ }}\nint after(int);\n");
+                for file in ["a.h", "a.cpp"] {
+                    assert_eq!(symbols_in(file, &src), ["struct Xx", "method Xx::Xx", "method Xx::Xx", "function after"], "{file}: {src}");
+                }
+            }
+        }
+        let src = "TPL_DEC\nCLASS_DEC::\nthin_heap(const Foo& o)\n: m(o)\n{ }\nint after(int);\n";
+        assert_eq!(symbols(src), ["method CLASS_DEC::thin_heap", "function after"]);
+    }
+
+    #[test]
+    fn a_type_spelled_like_an_annotation_is_a_type() {
+        for file in FILES {
+            for name in ["__node_ptr", "__node_type", "__hash_iterator", "__node"] {
+                let src = format!("struct {name} {{ int a; }};\nFOO {name} *rr(int x) {{ return 0; }}\nint after(int);\n");
+                assert_eq!(symbols_in(file, &src), [&format!("struct {name}"), "function rr", "function after"], "{file}: {src}");
+                assert_eq!(types_in(file, &src), [name], "{file}: {src}");
+            }
+            // The type is what the file declares as one, whichever word it is.
+            let src = "typedef int bar;\nstatic INLINE bar pick me(int);\nint after(int);\n";
+            assert!(types_in(file, src).contains(&"bar".to_string()), "{file}");
+            assert!(symbols_in(file, src).contains(&"function after".to_string()), "{file}");
+        }
+    }
+
+    #[test]
+    fn a_field_with_an_annotation_is_no_method() {
+        let fields = "  Foo h ALIGNED(sizeof(unsigned long));\n  int m_ GUARDED_BY(a * b);\n  Foo k GUARDED_BY(&mu);\n  \
+                      Foo *p GUARDED_BY(mu);\n  Foo a_[4] GUARDED_BY(mu);\n";
+        let methods = "  API Foo SET(std::string);\n  API Foo LOG(...);\n  API Foo ON(int (*cb)(int));\n  API Foo MAP(RGB);\n";
+        let src = format!("class Aa {{\n{fields}{methods}  int z;\n}};\nint after(int);\n");
+        for file in ["a.h", "a.cpp"] {
+            assert_eq!(
+                symbols_in(file, &src),
+                ["class Aa", "method Aa::SET", "method Aa::LOG", "method Aa::ON", "method Aa::MAP", "function after"],
+                "{file}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_define_between_an_initializers_braces_is_a_symbol() {
+        let src = "static struct option o[] = {\n#define OPT_A 256\n {\"a\", OPT_A},\n#undef OPT_A\n};\nint after(int);\n";
+        in_each(src, &["variable o", "macro OPT_A", "function after"]);
+        for file in FILES {
+            let nodes = index(file, src).nodes;
+            assert_eq!(nodes[1].signature, "#define OPT_A 256", "{file}");
+        }
+    }
+
+    #[test]
+    fn only_what_cpp_alone_reads_is_left_out_of_a_c_file() {
+        for condition in ["defined(__cplusplus) == 0", "defined(__cplusplus) || X", "defined(__cplusplus) ? 0 : 1", "!defined(__cplusplus)"] {
+            let src = format!("#if {condition}\nint in(void);\n#endif\nint after(int);\n");
+            assert_eq!(symbols_in("a.c", &src), ["function in", "function after"], "{src}");
+        }
+        for condition in ["defined(__cplusplus)", "defined(__cplusplus) && X", "defined(__cplusplus) /* c++ */"] {
+            let src = format!("#if {condition}\nint in(void);\n#endif\nint after(int);\n");
+            assert_eq!(symbols_in("a.c", &src), ["function after"], "{src}");
+        }
+        // With its `#endif` missing it would take the whole file.
+        let src = "#ifdef __cplusplus\nextern \"C\" {\nint aa(void);\nint bb(void);\nint after(int x) { return x; }\n";
+        assert_eq!(symbols_in("a.c", src), ["function aa", "function bb", "function after"]);
+    }
+
+    #[test]
+    fn a_missing_semicolon_costs_no_function() {
+        in_each("int ff(int x)\nfoo_t bar1;\nint after(int);\n", &["function ff", "variable bar1", "function after"]);
+        in_each("int ff(void)\nstatic int bar1;\nint after(int);\n", &["function ff", "variable bar1", "function after"]);
+    }
+
+    #[test]
+    fn old_parameters_are_types_of_the_function_and_not_variables() {
+        let src = "struct bar { int a; };\nstruct foo *\nfind(b) const struct bar *b; { return 0; }\nint after(int);\n";
+        assert_eq!(symbols_in("a.c", src), ["struct bar", "function find", "function after"]);
+        assert!(types_in("a.c", src).contains(&"bar".to_string()));
+        // The C grammar reads no function without a type, but its parameters are no variables.
+        let src = "find(b, n)\n char *b;\n int n;\n{ }\nint after(int);\n";
+        assert_eq!(symbols_in("a.c", src), ["function after"]);
+    }
+
+    #[test]
+    fn an_if_between_a_head_and_its_body_leaves_one_function() {
+        let forms = [
+            "\n#if OLD\n    = delete;\n#else\n{\n    return g(a);\n}\n#endif\n",
+            "\n#ifndef OLD\n{\n    return g(a);\n}\n#else\n    = delete;\n#endif\n",
+            " ATTR\n#if CPP >= 20\n    requires(Yes<T>::value)\n#endif\n{\n    return g(a);\n}\n",
+        ];
+        for form in forms {
+            let src =
+                format!("namespace ns {{\ntemplate <typename T>\ninline bool operator==(const T &a, const Foo<T> &b){form}int after(int);\n}}\n");
+            for file in ["a.h", "a.cpp"] {
+                assert_eq!(symbols_in(file, &src), ["module ns", "function ns::operator==", "function ns::after"], "{file}: {src}");
+            }
+            assert_eq!(refs(&src, EdgeKind::Calls), ["g"], "{src}");
+        }
+        // Two bodies hold calls of their own, and both stay.
+        let src = "int ff(int a)\n#if OLD\n{ return g(a); }\n#else\n{ return h(a); }\n#endif\n";
+        assert_eq!(prepared(src), src);
+    }
+
+    #[test]
+    fn an_explicit_instantiation_elsewhere_declares_nothing() {
+        let src = "namespace ns {\nextern template void ff<0, false>(Aa &, int);\nextern template void clear<true>(\n    Aa &c, const Bb &policy, Fn destroy);\n\
+                   extern template class Vv<int>;\nint after(int);\n}\n";
+        assert_eq!(symbols(src), ["module ns", "function ns::after"]);
+    }
+
+    #[test]
+    fn macros_among_parameters_and_before_a_class_name_are_read_past() {
+        let src = "namespace ns {\nATTR Span<T> make(\n    T* absl_nullable begin LIFETIME_BOUND,\n    X<T> value CAPTURED,\n    \
+                   T *RESTRICT end) noexcept {\n  return Span<T>(begin, end);\n}\nint after(int);\n}\n";
+        assert_eq!(symbols(src), ["module ns", "function ns::make", "function ns::after"]);
+        for head in ["LOCKABLE WARN_UNUSED", "LOCKABLE ALIGNED(8)", "A_B(x) C_D", "API LOCKABLE ALIGNED(8)"] {
+            let src = format!("class {head} Mutex {{\n  void ff();\n}};\nint after(int);\n");
+            assert_eq!(symbols(&src), ["class Mutex", "method Mutex::ff", "function after"], "{src}");
+        }
+    }
+
+    #[test]
+    fn a_name_made_by_a_macro_is_no_type_and_no_variable() {
+        in_each(
+            "JNIEXPORT jint JNICALL JAVA_INTERFACE(nativeX)(\n    JNIEnv *env, jclass cls);\nJNIEXPORT jint JNICALL JAVA_INTERFACE(run)(int a)\n{\n}\nint after(int);\n",
+            &["function JAVA_INTERFACE", "function JAVA_INTERFACE", "function after"],
+        );
+    }
+
+    #[test]
+    fn a_long_table_of_calls_makes_no_symbols() {
+        let table = |n: usize| (0..n).map(|k| format!("PROC(void,Fn{k},(Foo *a,const char *b),(a,b),return)\n")).collect::<String>();
+        for n in [9, 700] {
+            in_each(&format!("{}int after(int);\n", table(n)), &["function after"]);
+            in_each(&format!("#ifndef NO\n{}#endif\n{}int after(int);\n", table(3), table(n)), &["function after"]);
+        }
+    }
+
+    /// Every look at a token is counted while macros are read. Heads that never end, and what may
+    /// follow a head, are looked through a bounded way, so four times the file is four times the work.
+    #[test]
+    fn reading_macros_takes_time_in_the_length_of_a_file() {
+        let shapes = [
+            "API ",
+            "API(x) ",
+            "API(",
+            "int ff(int a) ATTR ",
+            "int ff(int a)\n#if X\n",
+            "int ff(int a)\n#if X\n{\n",
+            "extern template void ",
+            "class API ",
+            "T *a b, ",
+            "ff(a, b) int a; ",
+            "PROC(int,x)\n",
+            "[[",
+            "a::b<",
+            "int ff(T *API a, ",
+        ];
+        for shape in shapes {
+            for cpp in [false, true] {
+                let looks = |n: usize| {
+                    let before = LOOKS.with(std::cell::Cell::get);
+                    blank_macros(shape.repeat(n).as_bytes(), cpp);
+                    LOOKS.with(std::cell::Cell::get) - before
+                };
+                let (few, many) = (looks(500), looks(2000));
+                assert!(many < few * 5, "{shape:?} (cpp: {cpp}): {few} for 500 and {many} for 2000");
+            }
+        }
     }
 }
