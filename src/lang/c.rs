@@ -2085,8 +2085,8 @@ impl<'s> Code<'s> {
 
     /// `T *f(T *a, STACK_OF(T) *b);`: a macro around a parameter's type, which makes the C++ grammar
     /// take the line for a multiplication unless its first parameter shows itself to be one. The
-    /// tokens to blank, so that the type is left.
-    fn wrapped_parameters(&self, open: usize) -> Vec<usize> {
+    /// parentheses to write as `<` and `>`: a template type names both the macro and the type.
+    fn wrapped_parameters(&self, open: usize) -> Vec<(usize, usize)> {
         let mut found = Vec::new();
         let Some(close) = self.partner[open].filter(|_| self.cpp && self.scope[open].declarations) else { return found };
         let wraps = |j: usize| {
@@ -2096,8 +2096,8 @@ impl<'s> Code<'s> {
         };
         let product = self.is_word(open + 1) && self.text(open + 2) == b"*" || wraps(open + 1).is_some();
         for j in (open + 1..close.min(open + MAX_HEAD_TOKENS)).filter(|_| product) {
-            if let Some(end) = wraps(j).filter(|_| matches!(self.text(j - 1), b"(" | b",")) {
-                found.extend([j, j + 1, end]);
+            if let Some(end) = wraps(j).filter(|_| matches!(self.text(j - 1), b"(" | b"," | b"const")) {
+                found.push((j + 1, end));
             }
         }
         found
@@ -2369,9 +2369,10 @@ impl<'s> Code<'s> {
     /// `ERR(X)\nERR(Y)\n}` in a body: a call on lines of its own, where a statement starts and with
     /// another or the end of the block after it, is a whole one, whose `;` is in the macro. After
     /// some of them the grammar takes one for a function's head, and all that follows for its body.
-    /// Where to write each `;`: on a blank, since a newline has to stay for the lines to be right.
-    fn statement_ends(&self) -> Vec<usize> {
-        let mut found = Vec::new();
+    /// The bytes to write for each `;`: on a blank, since a newline has to stay for the lines to be
+    /// right. With no blank beside it, `ERR(a, V)` becomes `ERR(a );`: the bytes to blank for that.
+    fn statement_ends(&self) -> (Vec<(usize, u8)>, Vec<Range<usize>>) {
+        let (mut found, mut blanked) = (Vec::new(), Vec::new());
         // The `)` of the last call found, which another may follow.
         let mut last = None;
         // Whether each `{` that is open holds the values of an initializer, where a call is one.
@@ -2411,10 +2412,22 @@ impl<'s> Code<'s> {
                 let blank = |at: usize| matches!(self.src[at], b' ' | b'\t' | b'\r');
                 // What stands before the next token may be in another branch of an `#if`.
                 let before = Some(next.start - 1).filter(|_| !self.after_directive[close + 1]);
-                found.extend(Some(self.tokens[close].end).into_iter().chain(before).find(|&at| blank(at)));
+                let end = self.tokens[close];
+                if let Some(at) = Some(end.end).into_iter().chain(before).find(|&at| blank(at)) {
+                    found.push((at, b';'));
+                } else if before.is_some() && close > i + 2 && !matches!(self.src[end.start - 1], b'\n' | b'\r') {
+                    // The last argument, with the comma before it.
+                    let mut at = close - 1;
+                    while at > i + 1 && self.text(at) != b"," {
+                        at = self.partner[at].filter(|&open| open < at).unwrap_or(at) - 1;
+                    }
+                    let from = if at > i + 1 { self.tokens[at].start } else { self.tokens[i + 1].end };
+                    blanked.push(from..end.start);
+                    found.extend([(end.start - 1, b')'), (end.start, b';')]);
+                }
             }
         }
-        found
+        (found, blanked)
     }
 
     /// `unsigned(i) < n` in a body: the C++ grammar reads such a cast for types of one word only, and
@@ -3108,7 +3121,7 @@ fn blank_macros(src: &[u8], cpp: bool) -> Cow<'_, [u8]> {
     let mut inside = 0;
     // Where the last head read ends: none starts inside it.
     let mut read = 0;
-    let (mut put, mut lines) = (Vec::new(), Vec::new());
+    let (mut put, mut lines, mut angled) = (Vec::new(), Vec::new(), Vec::new());
     for i in 0..code.tokens.len() {
         // `A<T>::template make<int>(x)`: the word only says that a `<` follows, and the grammar's node
         // for such a call hides the name. That of a type, `typename A::template B<int>`, does not.
@@ -3163,9 +3176,8 @@ fn blank_macros(src: &[u8], cpp: bool) -> Cow<'_, [u8]> {
             }
             claimed[function.start..function.end].fill(true);
             for at in (function.start..function.end).filter(|&at| cpp && code.text(at) == b"(") {
-                for at in
-                    code.wrapped_parameters(at).into_iter().chain(code.pointer_parameter(at).into_iter().flatten()).chain(code.parameter_macros(at))
-                {
+                angled.extend(code.wrapped_parameters(at));
+                for at in code.pointer_parameter(at).into_iter().flatten().chain(code.parameter_macros(at)) {
                     tokens(at, at);
                 }
             }
@@ -3186,9 +3198,7 @@ fn blank_macros(src: &[u8], cpp: bool) -> Cow<'_, [u8]> {
                     claimed[word] = true;
                 }
                 if code.text(declaration.end) == b"(" {
-                    for at in code.wrapped_parameters(declaration.end) {
-                        tokens(at, at);
-                    }
+                    angled.extend(code.wrapped_parameters(declaration.end));
                 }
                 read = declaration.end;
             }
@@ -3212,7 +3222,12 @@ fn blank_macros(src: &[u8], cpp: bool) -> Cow<'_, [u8]> {
     for (first, last) in code.lone_macros(&claimed) {
         tokens(first, last);
     }
-    put.extend(code.statement_ends().into_iter().map(|at| (at, b';')));
+    for (open, close) in angled {
+        put.extend([(code.tokens[open].start, b'<'), (code.tokens[close].start, b'>')]);
+    }
+    let (ends, shortened) = code.statement_ends();
+    put.extend(ends);
+    lines.extend(shortened);
     let (shared, closed) = code.shared_bodies();
     lines.extend(shared);
     put.extend(closed);
@@ -5013,6 +5028,31 @@ mod tests {
         let class = format!("class A {{\npublic:\n{apart}  static INLINE int GET(int a) __nothrow;\n}};\n");
         assert_eq!(symbols(&class), ["class A", "method A::GET"]);
         assert_eq!(symbols("BOOL\n\nf(int a) {\n  return 0;\n}\nint after();\n"), ["function f", "function after"]);
+    }
+
+    #[test]
+    fn a_statement_call_at_the_start_of_a_line_ends_there_too() {
+        for call in ["ERR(V0)", "ERR(a, V0)", "ERR(a, f(b, c))", "ERR(\"s\")"] {
+            let src = format!(
+                "const char *name(int e)\n{{\nswitch (e) {{\n{}default:\nbreak;\n}}\nreturn 0;\n}}\nint after(void) {{ return 0; }}\n",
+                format!("{call}\n").repeat(12)
+            );
+            for language in [&C, &CPP] {
+                let out = language.prepare(src.as_bytes());
+                assert_eq!(out.iter().filter(|&&b| b == b'\n').count(), src.matches('\n').count());
+                assert_eq!(out.windows(2).filter(|two| two == b");").count(), 12, "{}", String::from_utf8_lossy(&out));
+            }
+            assert_eq!(symbols(&src), ["function name", "function after"], "{call}");
+        }
+        assert_eq!(prepared("void f() {\nERR(a, V0)\nERR(b)\n}\n"), "void f() {\nERR(a   );\nERR();\n}\n");
+    }
+
+    #[test]
+    fn a_macro_around_a_parameters_type_is_named_with_the_type() {
+        assert_eq!(prepared("void z(STACK_OF(X) *a, const STACK_OF(Y) **b);\n"), "void z(STACK_OF<X> *a, const STACK_OF<Y> **b);\n");
+        assert_eq!(symbols("static inline void z(STACK_OF(X) *a);\nint after();\n"), ["function z", "function after"]);
+        let c = "void z(STACK_OF(X) *a);\n";
+        assert_eq!(String::from_utf8_lossy(&C.prepare(c.as_bytes())), c);
     }
 
     #[test]
