@@ -146,7 +146,13 @@ pub fn extract_with_query(rel: &str, src: &[u8], lang: &dyn Language, query: &tr
     let prepared = lang.prepare(src);
     let tree = parse(rel, &prepared, lang)?;
 
-    let (definitions, references) = captures(&tree, src, &prepared, lang, query);
+    let (mut definitions, references) = captures(&tree, src, &prepared, lang, query);
+    if let Some(aside) = lang.set_aside(src, &prepared) {
+        let (more, _) = captures(&parse(rel, &aside, lang)?, src, &aside, lang, query);
+        definitions.0.extend(more.0);
+        definitions.1.extend(more.1);
+        definitions.0.sort_by_key(source_order);
+    }
     let shares: Vec<Share> = definitions.0.iter().map(|(_, d)| Share { own: d.own.clone(), is_scope: d.is_scope }).collect();
     let marks: Vec<Marks> = definitions.0.iter().map(|(_, d)| d.marks).collect();
     let (nodes, ranges, friends) = nest(rel, definitions.0, lang.scope_separator());
@@ -160,6 +166,11 @@ pub fn extract_with_query(rel: &str, src: &[u8], lang: &dyn Language, query: &tr
 
 /// The definitions, in source order (outer before inner), with the byte ranges of their names.
 type Definitions = (Vec<(Range<usize>, Definition)>, HashSet<Range<usize>>);
+
+/// Outer before inner, and names in the order they stand in.
+fn source_order((range, definition): &(Range<usize>, Definition)) -> (usize, std::cmp::Reverse<usize>, usize) {
+    (range.start, std::cmp::Reverse(range.end), definition.name_bytes.start)
+}
 
 /// The bytes of definition node `node`, in a file parsed from `prepared`.
 ///
@@ -286,7 +297,7 @@ fn captures(tree: &tree_sitter::Tree, src: &[u8], prepared: &[u8], lang: &dyn La
             });
         }
     }
-    definitions.sort_by_key(|(range, d)| (range.start, std::cmp::Reverse(range.end), d.name_bytes.start));
+    definitions.sort_by_key(source_order);
     // A catch-all pattern (`(type_identifier) @name @reference.type`) also matches the name
     // inside a qualified one (`util.Config`): that name is the qualified reference only, not a
     // bare `Config` as well, which would resolve to some local `Config`.
