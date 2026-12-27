@@ -2259,6 +2259,57 @@ impl<'s> Code<'s> {
         lines
     }
 
+    /// `ERR(X)\nERR(Y)\n}` in a body: a call on lines of its own, where a statement starts and with
+    /// another or the end of the block after it, is a whole one, whose `;` is in the macro. After
+    /// some of them the grammar takes one for a function's head, and all that follows for its body.
+    /// Where to write each `;`: on a blank, since a newline has to stay for the lines to be right.
+    fn statement_ends(&self) -> Vec<usize> {
+        let mut found = Vec::new();
+        // The `)` of the last call found, which another may follow.
+        let mut last = None;
+        // Whether each `{` that is open holds the values of an initializer, where a call is one.
+        let mut values: Vec<bool> = Vec::new();
+        for i in 1..self.tokens.len() {
+            let word = self.text(i);
+            match word {
+                b"{" => {
+                    let inside = values.last().copied().unwrap_or(false);
+                    values.push(inside && self.text(i - 1) != b")" || matches!(self.text(i - 1), b"=" | b"," | b"(" | b"]" | b"return"));
+                }
+                b"}" => {
+                    values.pop();
+                }
+                _ => {}
+            }
+            let after = match self.text(i - 1) {
+                b";" | b"{" | b"}" | b":" | b"else" | b"do" => true,
+                // `if (a)\n  CALL(b)`, and not `s =\n  PART(a)\n  PART(b);`
+                b")" => {
+                    let head = |open: usize| open > 0 && matches!(self.text(open - 1), b"if" | b"for" | b"while" | b"switch");
+                    last == Some(i - 1) || self.partner[i - 1].is_some_and(head)
+                }
+                _ => false,
+            };
+            let starts = after && !self.scope[i].declarations && self.starts_line(i) && values.last() != Some(&true);
+            let other = is_operator_word(word) || is_statement_word(word) || is_qualifier(word) || is_builtin_type(word);
+            if !starts || other || !self.is_word(i) || self.text(i + 1) != b"(" {
+                continue;
+            }
+            let Some(close) = self.partner[i + 1].filter(|&close| close + 1 < self.tokens.len()) else { continue };
+            let next = self.tokens[close + 1];
+            // Before a `struct` the grammar reads it, and what stands above may belong to that.
+            let whole = self.text(close + 1) == b"}" || self.is_word(close + 1) && !is_tag_key(self.text(close + 1));
+            if whole && next.line != self.tokens[close].line {
+                last = Some(close);
+                let blank = |at: usize| matches!(self.src[at], b' ' | b'\t' | b'\r');
+                // What stands before the next token may be in another branch of an `#if`.
+                let before = Some(next.start - 1).filter(|_| !self.after_directive[close + 1]);
+                found.extend(Some(self.tokens[close].end).into_iter().chain(before).find(|&at| blank(at)));
+            }
+        }
+        found
+    }
+
     /// `extern template void f<int>(T &x);` names what another file instantiates and declares
     /// nothing; the C++ grammar doesn't know it, and takes its parameters for variables. The `;`
     /// that ends one which starts at `i`.
@@ -2397,7 +2448,11 @@ impl<'s> Code<'s> {
             let first = first(open - 1);
             first < open - 1 || first > 0 && self.text(first - 1) == b"typedef"
         };
-        if capitals && !wraps || !self.declares_parameters(open) {
+        // `TEST(S, Name) NO_ANALYSIS {`: a macro that starts an item and has a body defines something.
+        let starts =
+            |name: usize| self.starts_line(name) && (name == 0 || self.after_directive[name] || matches!(self.text(name - 1), b";" | b"{" | b"}"));
+        let defines = capitals && !wraps;
+        if defines && !starts(open - 1) || !self.declares_parameters(open) && !defines {
             return found;
         }
         let mut at = i + 1;
@@ -2417,13 +2472,16 @@ impl<'s> Code<'s> {
         // Only a body tells a definition from a statement; before the rest, so must the scope.
         let stands = match self.text(at) {
             b"{" | b"try" => true,
+            _ if defines => false,
             b":" => self.text(at + 1) != b":",
             b"=" => self.scope[i].declarations && self.text(at + 1) != b"=",
             b";" | b"[" | b"asm" | b"__asm__" | b"__attribute__" => self.scope[i].declarations,
             b"-" => self.text(at + 1) == b">",
             _ => false,
         };
-        if !stands {
+        // `POP_WARNINGS()\nTEST(S, Name) {`: a call on a line of its own is the one that defines.
+        let another = defines && found.iter().any(|&(first, last)| last > first && self.starts_line(first));
+        if !stands || another {
             found.clear();
         } else if wraps && !found.is_empty() {
             found.remove(0);
@@ -2950,6 +3008,7 @@ fn blank_macros(src: &[u8], cpp: bool) -> Cow<'_, [u8]> {
     for (first, last) in code.lone_macros(&claimed) {
         tokens(first, last);
     }
+    put.extend(code.statement_ends().into_iter().map(|at| (at, b';')));
     let unclosed = code.unclosed_calls(&claimed);
     blank.extend(lines);
     if blank.is_empty() && unclosed.is_empty() && put.is_empty() {
@@ -3971,7 +4030,9 @@ mod tests {
             "enum E {\n  ITEM(a)\n  ITEM(b)\n  LAST\n};\n",
             "struct S {\n  FIELD(a)\n  FIELD(b)\n  int x;\n};\n",
             "const char s[] =\n  PART(a)\n  PART(b)\n  PART(c);\n",
-            "void f(int a) {\n  CHECK(a)\n  CHECK(b)\n  g(a);\n}\n",
+            "void f(int a) {\n  T s[] = {\n    ITEM(a)\n    ITEM(b)\n  };\n}\n",
+            "void f(int a) {\n#if X\n  ADD(1)\n#endif\n#if Y\n  ADD(2)\n#endif\n  g(a);\n}\n",
+            "void f(int a) {\n  s =\n    PART(a)\n    PART(b)\n    PART(c);\n}\n",
             "REGISTER(a);\nREGISTER(b);\nint x;\n",
             "TEST(Foo, Bar)\n{ run(); }\n",
         ];
@@ -3983,6 +4044,9 @@ mod tests {
         let calls = "REGISTER(\r\n  a, b\r\n)\r\nREGISTER(b)\r\nint x;\r\n";
         assert_eq!(String::from_utf8_lossy(&C.prepare(calls.as_bytes())), "REGISTER(\r\n     )\r\n;\r\nREGISTER();\r\nint x;\r\n");
         assert_eq!(prepared("REGISTER(aa)\nREGISTER(bb)\nint x;\n"), "REGISTER(aa)\nREGISTER( );\nint x;\n");
+        // In a body each is a statement.
+        let checks = "void f(int a) {\n  CHECK(a)\n  CHECK(b)\n  g(a);\n}\n";
+        assert_eq!(prepared(checks), "void f(int a) {\n  CHECK(a)\n ;CHECK(b)\n ;g(a);\n}\n");
     }
 
     #[test]
@@ -4560,5 +4624,48 @@ mod tests {
                 assert!(many < few * 5, "{shape:?} (cpp: {cpp}): {few} for 500 and {many} for 2000");
             }
         }
+    }
+
+    #[test]
+    fn calls_without_a_semicolon_in_a_body_leave_the_functions_after_it() {
+        for n in [1, 2, 4, 8, 40] {
+            let lines = |indent: &str| (0..n).map(|k| format!("{indent}ERR(V{k})\n")).collect::<String>();
+            let calls = vec!["ERR"; n];
+            for src in [
+                format!("const char *name(int e)\n{{\n  switch (e) {{\n{}  }}\n}}\nint after(void) {{ return 0; }}\n", lines("    ")),
+                format!("static void name(S *s)\n{{\n{}}}\nint after(void) {{ if (a && *b) {{ }} return 0; }}\n", lines("  ")),
+                format!("static void name(S *s)\n{{\n  switch (e) {{\n  case 1:\n{}  }}\n}}\nint after(void) {{ return 0; }}\n", lines("\t")),
+            ] {
+                in_each(&src, &["function name", "function after"]);
+                calls_in_each(&src, &calls);
+                for file in FILES {
+                    let nodes = index(file, &src).nodes;
+                    let lines = |text: &str| u32::try_from(text.matches('\n').count()).unwrap();
+                    assert_eq!(nodes[1].span.start_line, lines(&src), "{file}: {src}");
+                }
+            }
+        }
+        // None of these ends there.
+        for src in [
+            "void ff(int a) {\n  FOREACH(a, b)\n  {\n    g();\n  }\n}\n",
+            "void ff(int a) {\n  if (a)\n    g();\n  x = MAX(a, b)\n    + 1;\n}\n",
+            "void ff(int a) {\n  while (a)\n    g();\n}\n",
+        ] {
+            assert_eq!(prepared(src), src);
+        }
+    }
+
+    #[test]
+    fn a_test_with_an_annotation_before_its_body_is_a_symbol() {
+        let src = "TEST(S, Name) NO_ANALYSIS {\n  g();\n}\nTEST_F(S, Other)\nNO_ANALYSIS ATTR(x) {\n}\nint after(int);\n";
+        assert_eq!(symbols(src), ["function TEST(S, Name)", "function TEST_F(S, Other)", "function after"]);
+        assert_eq!(symbols("POP_WARNINGS()\nTEST(S, Name) {\n}\n"), ["function TEST(S, Name)"]);
+        assert_eq!(symbols("class ALIGNED(8) FOO {\n  int f();\n};\n"), ["class FOO", "method FOO::f"]);
+    }
+
+    #[test]
+    fn a_result_type_that_is_worked_out_is_no_scope() {
+        let src = "namespace ns {\ntemplate <typename T>\nAPI constexpr decltype(std::make(std::declval<T>())) make(T&& v) {\n  return v;\n}\n}\n";
+        assert_eq!(symbols(src), ["module ns", "function ns::make"]);
     }
 }
