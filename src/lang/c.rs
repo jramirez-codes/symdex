@@ -1223,6 +1223,11 @@ impl<'s> Code<'s> {
         self.tokens.get(i).is_some_and(|t| t.what == Lexeme::Word && !self.src[t.start].is_ascii_digit())
     }
 
+    /// Whether what follows the C++ keyword at `i` shows that it is a name: C has `T new, *old;`.
+    fn is_declared(&self, i: usize) -> bool {
+        matches!(self.text(i + 1), b";" | b"," | b"=" | b"[" | b")")
+    }
+
     fn starts_line(&self, i: usize) -> bool {
         i == 0 || self.tokens[i - 1].line != self.tokens[i].line
     }
@@ -1364,7 +1369,7 @@ impl<'s> Code<'s> {
                     at += 1;
                 }
                 _ if !self.is_word(at) => break,
-                word if is_statement_word(word) => {
+                word if is_statement_word(word) && !(matches!(word, b"new" | b"delete") && self.is_declared(at)) => {
                     // `TAIL return x;`: the grammar can't read past a macro before a statement.
                     let macros = !words.is_empty() && calls.is_empty() && words.iter().all(|&w| is_macro(self.text(w)));
                     let blanked = words.iter().map(|&w| (w, w)).collect();
@@ -1883,7 +1888,7 @@ impl<'s> Code<'s> {
         }
         let opens = || self.is_word(end + 2) && matches!(self.text(end + 3), b"{" | b":");
         match self.text(end + 1) {
-            b"template" | b"namespace" | b"typedef" | b"using" => true,
+            b"template" | b"namespace" | b"typedef" | b"using" => !self.is_declared(end + 1),
             b"class" | b"struct" | b"union" | b"enum" => opens(),
             _ => false,
         }
@@ -3390,5 +3395,22 @@ mod tests {
                 assert_eq!(symbols_in(file, &src), ["macro NODE", "constant last"], "{file}: {src}");
             }
         }
+    }
+
+    #[test]
+    fn a_c_variable_named_like_a_cpp_keyword_keeps_its_type() {
+        for name in ["template", "namespace", "using", "new", "delete", "other"] {
+            for rest in [";", ", *value;", " = {0};", "[2];", "[2], *value;"] {
+                for ty in ["CONF_VALUE", "static CONF_VALUE", "conf_t"] {
+                    let src = format!("int get(int x) {{\n  {ty} {name}{rest}\n  return set(&x);\n}}\n");
+                    let found = index("a.c", &src);
+                    let types: Vec<_> = found.refs.iter().filter(|r| r.kind == EdgeKind::References).map(|r| r.name.as_str()).collect();
+                    assert_eq!(types, [ty.trim_start_matches("static ")], "{src}");
+                    assert_eq!(found.refs.iter().filter(|r| r.kind == EdgeKind::Calls).count(), 1, "{src}");
+                }
+            }
+        }
+        assert_eq!(symbols_in("a.c", "CONF_VALUE template;\nint after(void);\n"), ["variable template", "function after"]);
+        assert_eq!(symbols("API template <class T> T f(T x);\nTAIL namespace n { int g(); }\n"), ["function f", "module n", "function n::g"]);
     }
 }
