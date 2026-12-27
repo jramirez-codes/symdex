@@ -55,7 +55,7 @@ pub use c::{namespaces_changed, visibility_changed};
 /// Bump when resolution changes (which edges a reference makes, or their confidence): the
 /// snapshot records the version its edges were resolved by, and edges from another version
 /// are all resolved again, since an incremental resolve would keep the old ones it didn't touch.
-pub const RESOLVER_VERSION: u32 = 4;
+pub const RESOLVER_VERSION: u32 = 5;
 
 /// Found through one of the file's imports, or a path naming the module file.
 pub const CONFIDENCE_IMPORT: f32 = 1.0;
