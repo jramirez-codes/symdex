@@ -107,8 +107,14 @@ pub trait Store: Send {
         Ok(Marks::default())
     }
 
-    /// Nodes whose name or qualified name is exactly `name`, only in `file` if given, at most
-    /// `limit`, sorted by id. If there are none, the C and C++ nodes whose qualified name ends in
+    /// The qualified name each out-of-line C or C++ definition among `nodes` defines, by node
+    /// id, where it isn't the node's own (`index::resolve::pairings`).
+    fn pairings(&self, _nodes: &[Node]) -> Result<HashMap<String, String>> {
+        Ok(HashMap::new())
+    }
+
+    /// Nodes whose name or qualified name (or the one it is paired to) is exactly `name`, only in
+    /// `file` if given, at most `limit`, sorted by id. If there are none, the C and C++ nodes whose qualified name ends in
     /// `::` and `name`, a path that leaves out an outer namespace.
     fn nodes_named(&self, name: &str, file: Option<&str>, limit: usize) -> Result<Vec<Node>>;
 

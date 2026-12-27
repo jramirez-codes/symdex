@@ -110,13 +110,14 @@ impl FileSet {
         dirs.iter().filter(|d| matches_suffix(d, path)).cloned().collect()
     }
 
-    /// [`FileSet::dirs_with_suffix`] of the longest tail of `path` that matches any directory:
-    /// `example.com/m/util`, then `m/util`, then `util`. For an import path whose leading
-    /// segments (a Go module's) are not directories in the repository.
+    /// [`FileSet::dirs_with_suffix`] of the longest tail of `path` that matches any directory
+    /// holding a `.go` file: `example.com/m/util`, then `m/util`, then `util`. For a Go import
+    /// path whose leading segments (a module's) are not directories in the repository.
     pub fn dirs_with_longest_suffix(&self, path: &str) -> Vec<String> {
         let mut tail = path.trim_matches('/');
         loop {
-            let dirs = self.dirs_with_suffix(tail);
+            let mut dirs = self.dirs_with_suffix(tail);
+            dirs.retain(|dir| !self.in_dir(dir, &["go"]).is_empty());
             if !dirs.is_empty() {
                 return dirs;
             }

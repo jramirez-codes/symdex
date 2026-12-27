@@ -8,8 +8,9 @@
 //!    constructor (`Foo` means the class), never a `static` (or anonymous-namespace) symbol of
 //!    a file not seen, and for a call no type when something callable has the name.
 //! 2. Which of them the name means, by qualified name. A bare name is looked for in the
-//!    enclosing scopes, inside out, then in using-declarations, then at global scope and in the
-//!    used namespaces, then anywhere (a method only from inside a class). `this->f` looks in
+//!    enclosing scopes, inside out, then in using-declarations (which end the search, found or
+//!    not), then at global scope and in the used namespaces, then anywhere (a method only from
+//!    inside a class, whichever file declares it). `this->f` looks in
 //!    the enclosing scopes, then like `obj.f`, which means any method. A path `a::f` is looked
 //!    for in the enclosing scopes and the used namespaces, then as the end of a longer name; a
 //!    path nothing matches makes no edge, so `std::move` is never some unrelated `move`.
@@ -23,19 +24,40 @@
 //!
 //! A macro named like a declared function is passed over for the function.
 //!
+//! A `using` or namespace alias holds where it is written ([`pair::Place`]): a block's in the
+//! lines after it, a namespace's or class's in all that is inside it, the file's everywhere the
+//! file is seen. A `TEST_F` is inside its fixture, by whatever name it calls it.
+//!
+//! A common name is indexed once for all files ([`Pool`]), so that resolving stays linear.
+//!
+//! Before all this, an out-of-line definition takes the qualified name of what it defines
+//! ([`pairings`]).
+//!
+//! The body of a GoogleTest `TEST_F(Fixture, Name)` is in the class `Fixture`.
+//!
 //! Every lookup is by the reference's own name, which is what lets
 //! [`resolve_changed`](super::resolve_changed) redo only the references of changed names. What
 //! a file sees is the exception: see [`visibility_changed`].
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+mod pair;
+mod pool;
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
+use std::sync::PoisonError;
+
+pub use pair::{Includes, is_c_file, pairings, settle_kinds};
+use pair::{Place, class, join, placed};
+use pool::is_callable;
+pub use pool::{Pool, SharedPool};
 
 use super::{
-    CONFIDENCE_GLOB_IMPORT, CONFIDENCE_IMPORT, CONFIDENCE_MODULE, CONFIDENCE_QUALIFIED, CONFIDENCE_SAME_FILE, CONFIDENCE_UNIQUE, Key, Resolver,
-    ambiguous,
+    CONFIDENCE_GLOB_IMPORT, CONFIDENCE_IMPORT, CONFIDENCE_MODULE, CONFIDENCE_QUALIFIED, CONFIDENCE_SAME_FILE, CONFIDENCE_UNIQUE, Key, MAX_CANDIDATES,
+    Resolver, ambiguous,
 };
-use crate::lang::{Languages, modules::parent};
-use crate::model::{EdgeKind, FileIndex, NodeKind, RawRef};
+use crate::lang::modules::parent;
+use crate::model::{EdgeKind, FileIndex, Import, NodeKind, RawRef};
 
 /// The language family C and C++ are.
 pub const FAMILY: &str = "c";
@@ -45,13 +67,69 @@ pub struct View<'r, 'a> {
     resolver: &'r Resolver<'a>,
     file: &'r str,
     /// The file and everything it includes, transitively.
-    visible: HashSet<String>,
-    /// The namespaces of `using namespace`.
-    namespaces: BTreeSet<&'r str>,
-    /// Using-declarations, as (name, the scope it is from).
-    usings: BTreeSet<(&'r str, &'r str)>,
-    /// Namespace aliases, as (alias, namespace).
-    aliases: BTreeSet<(&'r str, &'r str)>,
+    visible: HashSet<&'r str>,
+    /// Its `using`s and namespace aliases and those of what it includes, but for the ones in a
+    /// block of another file.
+    usings: Vec<Using<'r>>,
+    /// Which of `usings` are in a block: they hold for some of its lines only.
+    blocks: Vec<usize>,
+    /// What references already resolved here mean, by all that decides it: many calls of a
+    /// common name cost one lookup.
+    cache: RefCell<HashMap<Lookup, Vec<(&'a Key<'a>, f32)>>>,
+}
+
+/// A `using namespace`, using-declaration or namespace alias, and where it holds.
+struct Using<'r> {
+    /// The name it declares; [`Import::GLOB`] for `using namespace`.
+    local: &'r str,
+    /// Whether it is a using-declaration, not an alias.
+    declaration: bool,
+    module: &'r str,
+    place: Place<'r>,
+    line: u32,
+}
+
+impl Using<'_> {
+    fn is_glob(&self) -> bool {
+        self.local == Import::GLOB
+    }
+}
+
+/// A reference's kind, qualifier and name, the scope it is in, whether that is in a class, and
+/// the block `using`s that hold where it is.
+type Lookup = (&'static str, Option<String>, String, String, bool, Vec<usize>);
+
+/// Where a reference is written, as far as a lookup cares.
+struct Site<'s> {
+    /// Its scopes, innermost first, ending with the global one.
+    scopes: Vec<String>,
+    /// The `using`s and aliases that hold there.
+    usings: Vec<&'s Using<'s>>,
+    in_class: bool,
+}
+
+/// The nodes a name may mean, among a [`Pool`]'s.
+enum Set<'a> {
+    These(Vec<&'a Key<'a>>),
+    /// All of them that are [`Which`].
+    All(Which),
+}
+
+#[derive(Clone, Copy)]
+enum Which {
+    Any,
+    Methods,
+    NotMethods,
+}
+
+impl Which {
+    fn has(self, kind: NodeKind) -> bool {
+        match self {
+            Which::Any => true,
+            Which::Methods => kind == NodeKind::Method,
+            Which::NotMethods => kind != NodeKind::Method,
+        }
+    }
 }
 
 /// How a set of candidates was found, which decides its confidence.
@@ -66,139 +144,235 @@ enum Found {
 }
 
 impl<'r, 'a> View<'r, 'a> {
-    pub fn new(resolver: &'r Resolver<'a>, file: &'r str) -> Self {
-        let mut view = View {
-            resolver,
-            file,
-            visible: HashSet::from([file.to_string()]),
-            namespaces: BTreeSet::new(),
-            usings: BTreeSet::new(),
-            aliases: BTreeSet::new(),
-        };
-        let mut queue = vec![file.to_string()];
-        let mut next = 0;
-        while next < queue.len() {
-            let current = queue[next].clone();
-            next += 1;
-            for included in view.read_imports(&current) {
-                if view.visible.insert(included.clone()) {
-                    queue.push(included);
+    pub fn new(resolver: &'r Resolver<'a>, includes: &'r Includes<'r>, file: &'r str) -> Self {
+        let visible = includes.closure(file);
+        let mut usings = Vec::new();
+        for &seen in &visible {
+            for import in resolver.imports.get(seen).into_iter().flatten().map(|i| &i.import) {
+                if import.module.starts_with(['"', '<']) {
+                    continue;
                 }
+                let (module, place) = placed(&import.module);
+                if seen != file && matches!(place, Place::Block(..)) {
+                    continue;
+                }
+                let declaration = !import.is_glob() && import.symbol.is_some();
+                usings.push(Using { local: &import.local, declaration, module, place, line: import.line });
             }
         }
-        view
-    }
-
-    /// Note what `file` brings into scope, and return the files it includes.
-    fn read_imports(&mut self, file: &str) -> Vec<String> {
-        let resolver = self.resolver;
-        let mut included = Vec::new();
-        for import in resolver.imports.get(file).into_iter().flatten().map(|i| &i.import) {
-            if import.module.starts_with(['"', '<']) {
-                if let Some(lang) = resolver.lang(file) {
-                    included.extend(resolver.module_files(lang, file, &import.module));
-                }
-            } else if import.is_glob() {
-                self.namespaces.insert(&import.module);
-            } else if import.symbol.is_some() {
-                self.usings.insert((&import.local, &import.module));
-            } else {
-                self.aliases.insert((&import.local, &import.module));
-            }
-        }
-        included
+        // The same whichever order the includes were walked in.
+        usings.sort_by_key(|u| (u.local, u.module, u.line));
+        let blocks = (0..usings.len()).filter(|&i| matches!(usings[i].place, Place::Block(..))).collect();
+        View { resolver, file, visible, usings, blocks, cache: RefCell::default() }
     }
 
     /// The nodes `r`, a reference in this file, most likely means, each with its confidence.
     pub fn targets(&self, r: &RawRef) -> Vec<(&'a Key<'a>, f32)> {
-        let candidates = self.candidates(r);
-        if candidates.is_empty() {
-            return Vec::new();
-        }
-        let scopes = scopes(r);
-        let (set, found) = match r.qualifier.as_deref() {
-            None => (self.bare(&candidates, &r.name, &scopes), Found::Name),
-            Some("this") => (member(&candidates, &r.name, &scopes), Found::Name),
-            Some(".") => (methods(&candidates), Found::Name),
-            Some(path) => self.path(&candidates, path, &r.name, &scopes),
+        // A call on a value means the same wherever it is made from.
+        let on_value = r.qualifier.as_deref() == Some(".");
+        let from = if on_value { "" } else { self.scope(r) };
+        let caller = if on_value { None } else { self.resolver.kinds.get(r.from.as_str()) };
+        // By its kind, or by a class around it: not by its own name, which a struct may share.
+        let member = matches!(caller, Some(NodeKind::Method | NodeKind::Struct | NodeKind::Class | NodeKind::Union));
+        let holds = |&i: &usize| {
+            let u = &self.usings[i];
+            let in_function = |name: &str| r.from.rsplit("::").next().is_some_and(|from| from.split('#').next() == Some(name));
+            let here = matches!(u.place, Place::Block(end, f) if (u.line..=end).contains(&r.line) && (f.is_empty() || in_function(f)));
+            here && !on_value
         };
-        self.pick(&set, found)
-    }
-
-    /// Step 1: the nodes of `r`'s name that it may mean at all.
-    fn candidates(&self, r: &RawRef) -> Vec<&'a Key<'a>> {
-        let mut found: Vec<&'a Key<'a>> = self
-            .resolver
-            .by_name
-            .get(Some(FAMILY), &r.name)
-            .iter()
-            .copied()
-            .filter(|n| fits(r.kind, n.kind) && !n.marks.constructor && (!n.marks.internal || self.visible.contains(n.file)))
-            .collect();
-        if r.kind == EdgeKind::Calls && found.iter().any(|n| is_callable(n.kind)) {
-            found.retain(|n| is_callable(n.kind));
+        let blocks: Vec<usize> = self.blocks.iter().copied().filter(holds).collect();
+        let lookup = (r.kind.as_str(), r.qualifier.clone(), r.name.clone(), from.to_string(), member, blocks);
+        if let Some(found) = self.cache.borrow().get(&lookup) {
+            return found.clone();
         }
+        let found = self.look_up(r, from, member, &lookup.5);
+        self.cache.borrow_mut().insert(lookup, found.clone());
         found
     }
 
-    /// Step 2 for a bare name.
-    fn bare(&self, candidates: &[&'a Key<'a>], name: &str, scopes: &[&str]) -> Vec<&'a Key<'a>> {
-        let enclosing = scopes.first().copied().unwrap_or_default();
-        let inner = in_scopes(candidates, name, scopes);
-        if !inner.is_empty() {
-            return inner;
+    fn look_up(&self, r: &RawRef, from: &str, member: bool, blocks: &[usize]) -> Vec<(&'a Key<'a>, f32)> {
+        let shared = self.pool(r);
+        let pool = shared.get().expect("built by `pool`");
+        if pool.nodes.is_empty() {
+            return Vec::new();
         }
-
-        let declared: Vec<String> = self
-            .usings
-            .iter()
-            .filter(|(local, _)| *local == name)
-            .flat_map(|(_, module)| under(scopes, &join(module.trim_start_matches("::"), name)))
+        let mut scopes: Vec<String> = scopes(from).into_iter().map(String::from).collect();
+        let usings: Vec<&Using> = (0..self.usings.len())
+            .filter(|&i| match self.usings[i].place {
+                Place::Scope(scope) => scope.is_empty() || scopes.iter().any(|s| s == scope),
+                Place::Block(..) => blocks.contains(&i),
+            })
+            .map(|i| &self.usings[i])
             .collect();
-        let used = named(candidates, &declared);
-        if !used.is_empty() {
-            return used;
+        if let Some(fixture) = fixture(from) {
+            // Between the test and the namespace it is in.
+            let outside = scopes.iter().position(|s| !s.contains('(')).unwrap_or(scopes.len());
+            let fixtures = self.fixtures(&fixture, &scopes[outside..], &usings);
+            scopes.splice(outside..outside, fixtures);
+        }
+        let in_class = member || scopes.iter().skip(1).any(|scope| !scope.is_empty() && self.is_class(scope));
+        let site = Site { scopes, usings, in_class };
+        // A call means a type only when nothing callable has the name.
+        let types = !(r.kind == EdgeKind::Calls && pool.has_types && self.has_callable(pool));
+        let (set, found) = match r.qualifier.as_deref() {
+            None => (self.bare(pool, &r.name, &site, types), Found::Name),
+            Some("this") => (self.member(pool, &r.name, &site, types), Found::Name),
+            Some(".") => (Set::All(Which::Methods), Found::Name),
+            Some(path) => self.path(pool, path, &r.name, &site, types),
+        };
+        self.pick(pool, set, found, types)
+    }
+
+    /// The qualified name of what `r` is in: for an out-of-line definition, the name it was
+    /// paired to.
+    fn scope<'s>(&'s self, r: &'s RawRef) -> &'s str {
+        if let Some(paired) = self.resolver.paired.get(&r.from) {
+            return paired;
+        }
+        let inside = r.from.strip_prefix(r.file.as_str()).and_then(|s| s.strip_prefix("::")).unwrap_or_default();
+        match inside.rsplit_once('#') {
+            Some((name, n)) if n.parse::<usize>().is_ok() => name,
+            _ => inside,
+        }
+    }
+
+    /// Step 1: the nodes of `r`'s name that it may mean at all, shared by every file.
+    fn pool(&self, r: &RawRef) -> SharedPool<'a> {
+        let key = (r.kind.as_str(), r.name.clone());
+        let slot = self.resolver.pools.read().unwrap_or_else(PoisonError::into_inner).get(&key).cloned();
+        let slot = slot.unwrap_or_else(|| self.resolver.pools.write().unwrap_or_else(PoisonError::into_inner).entry(key).or_default().clone());
+        // Built once, whichever threads ask first.
+        slot.get_or_init(|| {
+            let named = self.resolver.by_name.get(Some(FAMILY), &r.name);
+            self.resolver.count(named.len());
+            Pool::new(named.iter().copied().filter(|n| fits(r.kind, n.kind) && !n.marks.constructor).collect())
+        });
+        slot
+    }
+
+    fn has_callable(&self, pool: &Pool) -> bool {
+        let internal = &pool.internal_callables;
+        pool.callable
+            || if internal.len() < self.visible.len() {
+                internal.iter().any(|f| self.visible.contains(f))
+            } else {
+                self.visible.iter().any(|f| internal.contains(f))
+            }
+    }
+
+    /// Whether this file can name `n`: not a `static` of a file it doesn't see, nor a type when
+    /// only callables are meant.
+    fn usable(&self, n: &Key, types: bool) -> bool {
+        (!n.marks.internal || self.visible.contains(n.file)) && (types || is_callable(n.kind))
+    }
+
+    /// The candidates with one of the qualified names `names`.
+    fn named(&self, pool: &Pool<'a>, names: &[String], types: bool) -> Vec<&'a Key<'a>> {
+        let names: BTreeSet<&String> = names.iter().collect();
+        let found = names.into_iter().flat_map(|name| pool.qualified(name).iter().copied());
+        found.filter(|n| self.usable(n, types)).collect()
+    }
+
+    fn is_class(&self, qual_name: &str) -> bool {
+        let named = self.resolver.by_qual_name.get(Some(FAMILY), qual_name);
+        named.iter().any(|n| matches!(n.kind, NodeKind::Struct | NodeKind::Class | NodeKind::Union))
+    }
+
+    /// The candidates `name` means in the innermost enclosing scope that has any.
+    fn in_scopes(&self, pool: &Pool<'a>, name: &str, site: &Site, types: bool) -> Vec<&'a Key<'a>> {
+        let inside = site.scopes.iter().filter(|scope| !scope.is_empty());
+        inside.map(|scope| self.named(pool, &[join(scope, name)], types)).find(|found| !found.is_empty()).unwrap_or_default()
+    }
+
+    /// Step 2 for `this->name`.
+    fn member(&self, pool: &Pool<'a>, name: &str, site: &Site, types: bool) -> Set<'a> {
+        let inner = self.in_scopes(pool, name, site, types);
+        if inner.is_empty() { Set::All(Which::Methods) } else { Set::These(inner) }
+    }
+
+    /// The namespaces `using namespace` opens at `site`, and those named inside one of them.
+    fn namespaces(&self, site: &Site) -> BTreeSet<String> {
+        let used: Vec<&str> = site.usings.iter().filter(|u| u.is_glob()).map(|u| u.module.trim_start_matches("::")).collect();
+        let mut all: BTreeSet<String> = used.iter().map(|n| n.to_string()).collect();
+        all.extend(used.iter().flat_map(|outer| used.iter().filter(move |n| *n != outer).map(|n| join(outer, n))));
+        all
+    }
+
+    /// Step 2 for a bare name.
+    fn bare(&self, pool: &Pool<'a>, name: &str, site: &Site, types: bool) -> Set<'a> {
+        // Scope by scope, inside out. A using-declaration says what the name is from its scope
+        // on: if that isn't indexed, nothing else is meant.
+        let declared = |holds: &dyn Fn(Place) -> bool| -> Vec<String> {
+            let here = site.usings.iter().filter(|u| u.declaration && u.local == name && holds(u.place));
+            here.map(|u| join(self.unalias(u.module, site).trim_start_matches("::"), name)).collect()
+        };
+        let block = declared(&|p| matches!(p, Place::Block(..)));
+        if !block.is_empty() {
+            return Set::These(self.used(pool, &block, site, types));
+        }
+        for scope in &site.scopes {
+            if !scope.is_empty() {
+                let found = self.named(pool, &[join(scope, name)], types);
+                if !found.is_empty() {
+                    return Set::These(found);
+                }
+            }
+            let here = declared(&|p| matches!(p, Place::Scope(s) if s == scope));
+            if !here.is_empty() {
+                return Set::These(self.used(pool, &here, site, types));
+            }
         }
 
         let mut global = vec![name.to_string()];
-        for namespace in &self.namespaces {
-            global.extend(under(scopes, &join(namespace.trim_start_matches("::"), name)));
+        for namespace in self.namespaces(site) {
+            global.extend(under(&site.scopes, &join(&namespace, name)));
         }
-        let global = named(candidates, &global);
+        let global = self.named(pool, &global, types);
         if !global.is_empty() {
-            return global;
+            return Set::These(global);
         }
 
         // An inherited method is called bare only from inside a class.
-        let in_class = enclosing.contains("::");
-        candidates.iter().copied().filter(|n| in_class || n.kind != NodeKind::Method).collect()
+        Set::All(if site.in_class { Which::Any } else { Which::NotMethods })
+    }
+
+    /// What using-declarations of `declared` names mean.
+    fn used(&self, pool: &Pool<'a>, declared: &[String], site: &Site, types: bool) -> Vec<&'a Key<'a>> {
+        let mut names: Vec<String> = declared.iter().flat_map(|d| under(&site.scopes, d)).collect();
+        names.extend(self.namespaces(site).iter().flat_map(|n| declared.iter().map(|d| join(n, d))));
+        let found = self.named(pool, &names, types);
+        if !found.is_empty() {
+            return found;
+        }
+        let ends = declared.iter().flat_map(|d| pool.ending(d).iter().copied());
+        ends.filter(|n| self.usable(n, types)).collect()
     }
 
     /// Step 2 for a path `path::name`.
-    fn path(&self, candidates: &[&'a Key<'a>], path: &str, name: &str, scopes: &[&str]) -> (Vec<&'a Key<'a>>, Found) {
-        let path = self.unalias(path);
+    fn path(&self, pool: &Pool<'a>, path: &str, name: &str, site: &Site, types: bool) -> (Set<'a>, Found) {
+        let path = self.unalias(path, site);
         if let Some(absolute) = path.strip_prefix("::") {
-            return (named(candidates, &[join(absolute, name)]), Found::Path);
+            return (Set::These(self.named(pool, &[join(absolute, name)], types)), Found::Path);
         }
         let target = join(&path, name);
-        for scope in scopes.iter().filter(|s| !s.is_empty()) {
-            let found = named(candidates, &[join(scope, &target)]);
+        for scope in site.scopes.iter().filter(|s| !s.is_empty()) {
+            let found = self.named(pool, &[join(scope, &target)], types);
             if !found.is_empty() {
-                return (found, Found::Path);
+                return (Set::These(found), Found::Path);
             }
         }
-        let mut global: Vec<String> = self.namespaces.iter().map(|n| join(n.trim_start_matches("::"), &target)).collect();
+        let mut global: Vec<String> = self.namespaces(site).iter().map(|n| join(n, &target)).collect();
         global.push(target.clone());
-        let found = named(candidates, &global);
+        let found = self.named(pool, &global, types);
         if !found.is_empty() {
-            return (found, Found::Path);
+            return (Set::These(found), Found::Path);
         }
-        let suffix = format!("::{target}");
-        (candidates.iter().copied().filter(|n| n.qual_name.ends_with(&suffix)).collect(), Found::Suffix)
+        let ends = pool.ending(&target).iter().copied().filter(|n| self.usable(n, types));
+        (Set::These(ends.collect()), Found::Suffix)
     }
 
     /// `path` with a leading namespace alias replaced by its namespace.
-    fn unalias(&self, path: &str) -> String {
+    fn unalias(&self, path: &str, site: &Site) -> String {
         let (root, relative) = match path.strip_prefix("::") {
             Some(relative) => ("::", relative),
             None => ("", path),
@@ -207,26 +381,93 @@ impl<'r, 'a> View<'r, 'a> {
             Some((first, rest)) => (first, Some(rest)),
             None => (relative, None),
         };
-        let Some(&(_, namespace)) = self.aliases.iter().find(|(alias, _)| *alias == first) else {
+        let Some(alias) = site.usings.iter().find(|u| !u.declaration && !u.is_glob() && u.local == first) else {
             return path.to_string();
         };
-        let namespace = if root.is_empty() { namespace.to_string() } else { format!("::{}", namespace.trim_start_matches("::")) };
+        let namespace = if root.is_empty() { alias.module.to_string() } else { format!("::{}", alias.module.trim_start_matches("::")) };
         match rest {
             Some(rest) => join(&namespace, rest),
             None => namespace,
         }
     }
 
+    /// The classes a `TEST_F` of `fixture` is in: the fixture, or what it is another name for.
+    /// `outer` are the scopes around the test.
+    fn fixtures(&self, fixture: &str, outer: &[String], usings: &[&Using]) -> Vec<String> {
+        let opened: Vec<&str> = usings.iter().filter(|u| u.is_glob()).map(|u| u.module.trim_start_matches("::")).collect();
+        let types = |name: &str, scopes: &[String]| -> Vec<&'a Key<'a>> {
+            let names = scopes.iter().map(|s| join(s, name)).chain(opened.iter().map(|n| join(n, name)));
+            let mut found = names.map(|n| {
+                let named = self.resolver.by_qual_name.get(Some(FAMILY), &n);
+                named.iter().copied().filter(|n| n.kind.is_type()).collect::<Vec<_>>()
+            });
+            found.find(|f| !f.is_empty()).unwrap_or_default()
+        };
+        let mut queue = types(fixture, outer);
+        let mut seen = HashSet::new();
+        let mut classes = Vec::new();
+        while let Some(node) = queue.pop() {
+            if !seen.insert(node.id) {
+                continue;
+            }
+            if node.kind != NodeKind::TypeAlias {
+                classes.push(node.qual_name.to_string());
+                continue;
+            }
+            let around: Vec<String> = scopes(node.qual_name).into_iter().skip(1).map(String::from).collect();
+            for r in self.resolver.aliased.get(node.id).into_iter().flatten() {
+                let path = r.qualifier.as_deref().unwrap_or_default().trim_start_matches("::");
+                queue.extend(types(&join(path, &r.name), &around));
+            }
+        }
+        if classes.is_empty() {
+            // A fixture that isn't indexed still says whose members its tests name.
+            classes = outer.iter().map(|s| join(s, fixture)).take(1).collect();
+        }
+        classes.sort();
+        classes.dedup();
+        classes
+    }
+
     /// Steps 3 and 4: the edges to the nearest of `set`, declarations replaced by definitions.
-    fn pick(&self, set: &[&'a Key<'a>], found: Found) -> Vec<(&'a Key<'a>, f32)> {
-        let set = &without_wrappers(set);
-        let own: Vec<_> = set.iter().copied().filter(|n| n.file == self.file).collect();
+    fn pick(&self, pool: &Pool<'a>, set: Set<'a>, found: Found, types: bool) -> Vec<(&'a Key<'a>, f32)> {
+        // A macro that only wraps a function declared under the same name is not a target.
+        let wrapper = |n: &Key, among: &[&Key]| {
+            n.kind == NodeKind::Macro && among.iter().any(|f| f.kind == NodeKind::Function && f.marks.declaration && f.qual_name == n.qual_name)
+        };
+        let is_target = |n: &&'a Key<'a>| match &set {
+            Set::These(set) => !wrapper(n, set),
+            Set::All(which) => which.has(n.kind) && self.usable(n, types) && !wrapper(n, pool.qualified(n.qual_name)),
+        };
+        let pick = |wanted: &dyn Fn(&Key) -> bool| -> Vec<&'a Key<'a>> {
+            match &set {
+                Set::These(set) => {
+                    self.resolver.count(set.len());
+                    set.iter().copied().filter(|n| wanted(n) && is_target(n)).collect()
+                }
+                // From the file's side, or the name's, whichever is smaller.
+                Set::All(_) => {
+                    let files: Vec<&str> = if pool.by_file.len() < self.visible.len() {
+                        pool.by_file.keys().copied().collect()
+                    } else {
+                        self.visible.iter().copied().collect()
+                    };
+                    let nodes = files.iter().filter_map(|f| pool.by_file.get(f)).flatten().copied().inspect(|_| self.resolver.count(1));
+                    nodes.filter(|n| wanted(n) && is_target(n)).collect()
+                }
+            }
+        };
+        let own: Vec<_> = match &set {
+            Set::These(_) => pick(&|n| n.file == self.file),
+            Set::All(_) => pool.by_file.get(self.file).into_iter().flatten().copied().filter(is_target).collect(),
+        };
         let (taken, near, bare_confidence) = if !own.is_empty() {
             (own, true, CONFIDENCE_SAME_FILE)
         } else {
-            let seen: Vec<_> = set.iter().copied().filter(|n| self.visible.contains(n.file)).collect();
-            if seen.is_empty() { (set.to_vec(), false, CONFIDENCE_UNIQUE) } else { (seen, true, CONFIDENCE_GLOB_IMPORT) }
+            let seen = pick(&|n| self.visible.contains(n.file));
+            if seen.is_empty() { (Vec::new(), false, CONFIDENCE_UNIQUE) } else { (seen, true, CONFIDENCE_GLOB_IMPORT) }
         };
+        self.resolver.count(taken.len());
         let confidence = match found {
             Found::Name => bare_confidence,
             Found::Path if near => CONFIDENCE_IMPORT,
@@ -234,11 +475,36 @@ impl<'r, 'a> View<'r, 'a> {
             Found::Suffix => CONFIDENCE_MODULE,
         };
 
-        let mut entities: BTreeMap<(&str, u8), Vec<&'a Key<'a>>> = BTreeMap::new();
-        for node in taken {
-            entities.entry(entity(node)).or_default().push(node);
-        }
-        let targets: Vec<_> = entities.into_iter().flat_map(|(of, taken)| self.definitions(of, &taken, set)).collect();
+        let group = |qual_name: &str| -> Vec<&'a Key<'a>> {
+            let among = match &set {
+                Set::These(set) => set.iter().copied().filter(|n| n.qual_name == qual_name).collect::<Vec<_>>(),
+                Set::All(_) => pool.qualified(qual_name).to_vec(),
+            };
+            self.resolver.count(among.len());
+            among.into_iter().filter(is_target).collect()
+        };
+        let targets = if !taken.is_empty() {
+            self.stand_for(&taken, &group)
+        } else {
+            match &set {
+                Set::These(set) => self.stand_for(&set.iter().copied().filter(is_target).collect::<Vec<_>>(), &group),
+                // Worked out once for all the files that see none of them.
+                Set::All(which) => {
+                    let far = &pool.far[*which as usize * 2 + usize::from(types)];
+                    // Built once, whichever threads ask first.
+                    let targets = far.get_or_init(|| {
+                        self.resolver.count(pool.nodes.len());
+                        let all: Vec<_> = pool.nodes.iter().copied().filter(is_target).collect();
+                        let mut targets = self.stand_for(&all, &group);
+                        targets.sort_by(|a, b| a.id.cmp(b.id));
+                        // Unless there is one, how many there are beyond the cap doesn't matter.
+                        targets.truncate(MAX_CANDIDATES);
+                        targets
+                    });
+                    targets.clone()
+                }
+            }
+        };
         match targets.as_slice() {
             [] => Vec::new(),
             [only] => vec![(only, confidence)],
@@ -246,20 +512,32 @@ impl<'r, 'a> View<'r, 'a> {
         }
     }
 
-    /// What the `taken` nodes of entity `of` stand for: its definitions among them, else
-    /// anywhere in `set`; one declaration if it has none.
-    fn definitions(&self, of: (&str, u8), taken: &[&'a Key<'a>], set: &[&'a Key<'a>]) -> Vec<&'a Key<'a>> {
+    /// What the `taken` nodes stand for, an entity at a time; `group` gives all of an entity's.
+    fn stand_for(&self, taken: &[&'a Key<'a>], group: &dyn Fn(&str) -> Vec<&'a Key<'a>>) -> Vec<&'a Key<'a>> {
+        by_entity(taken)
+            .into_iter()
+            .flat_map(|((qual_name, of), taken)| {
+                let entity: Vec<_> = group(qual_name).into_iter().filter(|n| class(n.kind) == of).collect();
+                self.definitions(&taken, &entity)
+            })
+            .collect()
+    }
+
+    /// What the `taken` nodes of an entity stand for: its definitions among them, else any of
+    /// all its nodes, `entity`; one declaration if it has none.
+    fn definitions(&self, taken: &[&'a Key<'a>], entity: &[&'a Key<'a>]) -> Vec<&'a Key<'a>> {
         let mut found: Vec<_> = taken.iter().copied().filter(|n| !n.marks.declaration).collect();
         if found.is_empty() {
             // A `static` prototype is defined in its own file or nowhere.
-            let defines = |n: &Key| taken.iter().any(|d| !d.marks.internal || d.file == n.file);
-            found = set.iter().copied().filter(|n| !n.marks.declaration && entity(n) == of && defines(n)).collect();
+            let anywhere = taken.iter().any(|d| !d.marks.internal);
+            let files: HashSet<&str> = taken.iter().map(|d| d.file).collect();
+            found = entity.iter().copied().filter(|n| !n.marks.declaration && (anywhere || files.contains(n.file))).collect();
         }
         if found.is_empty() {
             return taken.iter().copied().min_by_key(|n| n.id).into_iter().collect();
         }
         if found.len() > 1 {
-            let declared: Vec<&str> = set.iter().filter(|n| n.marks.declaration && entity(n) == of).map(|n| n.file).collect();
+            let declared: Vec<&str> = entity.iter().filter(|n| n.marks.declaration).map(|n| n.file).collect();
             found = beside(found, &declared);
             found = self.first_of_each_file(found);
         }
@@ -288,30 +566,29 @@ fn fits(reference: EdgeKind, target: NodeKind) -> bool {
     }
 }
 
-fn is_callable(kind: NodeKind) -> bool {
-    matches!(kind, NodeKind::Function | NodeKind::Method | NodeKind::Macro)
-}
-
-/// The entity a node declares or defines: its qualified name, and whether it is callable, a
+/// The nodes of each entity among `nodes`: a qualified name, and whether it is callable, a
 /// type or a value.
-fn entity<'a>(node: &Key<'a>) -> (&'a str, u8) {
-    let class = if is_callable(node.kind) {
-        0
-    } else if node.kind.is_type() {
-        1
-    } else {
-        2
-    };
-    (node.qual_name, class)
+fn by_entity<'a>(nodes: &[&'a Key<'a>]) -> BTreeMap<(&'a str, u8), Vec<&'a Key<'a>>> {
+    let mut entities: BTreeMap<(&str, u8), Vec<&Key>> = BTreeMap::new();
+    for &node in nodes {
+        entities.entry((node.qual_name, class(node.kind))).or_default().push(node);
+    }
+    entities
 }
 
-/// The qualified names of the scopes `r` is in, innermost first, ending with the global one.
-fn scopes(r: &RawRef) -> Vec<&str> {
-    let inside = r.from.strip_prefix(r.file.as_str()).and_then(|s| s.strip_prefix("::")).unwrap_or_default();
-    let mut scope = match inside.rsplit_once('#') {
-        Some((name, n)) if n.parse::<usize>().is_ok() => name,
-        _ => inside,
-    };
+/// `ns::Fixture` for something in GoogleTest's `ns::TEST_F(Fixture, Name)`, whose body is that of a
+/// method of a class derived from the fixture. A plain `TEST` has none.
+fn fixture(name: &str) -> Option<String> {
+    let (before, arguments) = name.split_once('(')?;
+    let (scope, test) = before.rsplit_once("::").unwrap_or(("", before));
+    if !test.ends_with("TEST_F") && !test.ends_with("TEST_P") && test != "TYPED_TEST" {
+        return None;
+    }
+    Some(join(scope, arguments.split([',', ')']).next()?.trim()))
+}
+
+/// A qualified name and those of the scopes around it, innermost first, ending with the global one.
+fn scopes(mut scope: &str) -> Vec<&str> {
     let mut scopes = Vec::new();
     while !scope.is_empty() {
         scopes.push(scope);
@@ -321,39 +598,9 @@ fn scopes(r: &RawRef) -> Vec<&str> {
     scopes
 }
 
-/// `name` inside `scope`.
-fn join(scope: &str, name: &str) -> String {
-    if scope.is_empty() { name.to_string() } else { format!("{scope}::{name}") }
-}
-
 /// `name` as written and under each scope.
-fn under(scopes: &[&str], name: &str) -> Vec<String> {
-    scopes.iter().map(|scope| join(scope, name)).collect()
-}
-
-/// The candidates with one of the qualified names `names`.
-fn named<'a>(candidates: &[&'a Key<'a>], names: &[String]) -> Vec<&'a Key<'a>> {
-    candidates.iter().copied().filter(|n| names.iter().any(|name| name == n.qual_name)).collect()
-}
-
-/// The candidates `name` means in the innermost enclosing scope that has any.
-fn in_scopes<'a>(candidates: &[&'a Key<'a>], name: &str, scopes: &[&str]) -> Vec<&'a Key<'a>> {
-    scopes
-        .iter()
-        .filter(|scope| !scope.is_empty())
-        .map(|scope| named(candidates, &[join(scope, name)]))
-        .find(|found| !found.is_empty())
-        .unwrap_or_default()
-}
-
-fn methods<'a>(candidates: &[&'a Key<'a>]) -> Vec<&'a Key<'a>> {
-    candidates.iter().copied().filter(|n| n.kind == NodeKind::Method).collect()
-}
-
-/// Step 2 for `this->name`.
-fn member<'a>(candidates: &[&'a Key<'a>], name: &str, scopes: &[&str]) -> Vec<&'a Key<'a>> {
-    let inner = in_scopes(candidates, name, scopes);
-    if inner.is_empty() { methods(candidates) } else { inner }
+fn under<S: AsRef<str>>(scopes: &[S], name: &str) -> Vec<String> {
+    scopes.iter().map(|scope| join(scope.as_ref(), name)).collect()
 }
 
 /// A file's directory and stem.
@@ -364,21 +611,13 @@ fn dir_stem(file: &str) -> (&str, Option<&std::ffi::OsStr>) {
 /// Of `found`, those beside one of the `declared` files (same directory and stem), else those
 /// with the stem of one, else all.
 fn beside<'a>(found: Vec<&'a Key<'a>>, declared: &[&str]) -> Vec<&'a Key<'a>> {
-    let matching =
-        |same: fn(&str, &str) -> bool| -> Vec<&'a Key<'a>> { found.iter().copied().filter(|n| declared.iter().any(|d| same(d, n.file))).collect() };
-    let mut kept = matching(|a, b| dir_stem(a) == dir_stem(b));
+    let places: HashSet<_> = declared.iter().map(|d| dir_stem(d)).collect();
+    let mut kept: Vec<_> = found.iter().copied().filter(|n| places.contains(&dir_stem(n.file))).collect();
     if kept.is_empty() {
-        kept = matching(|a, b| dir_stem(a).1 == dir_stem(b).1);
+        let stems: HashSet<_> = places.iter().map(|(_, stem)| *stem).collect();
+        kept = found.iter().copied().filter(|n| stems.contains(&dir_stem(n.file).1)).collect();
     }
     if kept.is_empty() { found } else { kept }
-}
-
-/// `set` without the macros named like a function it has a declaration of. Such a macro wraps the
-/// function (`#define setopt(h, o, v) setopt(h, o, v)`) or stands in for it in some builds.
-fn without_wrappers<'a>(set: &[&'a Key<'a>]) -> Vec<&'a Key<'a>> {
-    let is_wrapper =
-        |n: &Key| n.kind == NodeKind::Macro && set.iter().any(|f| f.kind == NodeKind::Function && f.marks.declaration && f.qual_name == n.qual_name);
-    set.iter().copied().filter(|n| !is_wrapper(n)).collect()
 }
 
 /// Where a node is among those of its name in its file: the id's `#n`.
@@ -389,9 +628,8 @@ fn position(id: &str) -> usize {
 /// Whether replacing the references of `files` (now `before`) with those of `upserts` changes what
 /// any C or C++ file includes or brings into scope with `using`. Files that include it, however
 /// indirectly, may then resolve differently though nothing they name changed.
-pub fn visibility_changed(before: &[RawRef], upserts: &[FileIndex], files: &HashSet<String>, langs: &Languages) -> bool {
-    let ours: HashSet<&str> =
-        files.iter().map(String::as_str).filter(|f| langs.for_path(Path::new(f)).is_some_and(|l| matches!(l.id(), "c" | "cpp"))).collect();
+pub fn visibility_changed(before: &[RawRef], upserts: &[FileIndex], files: &HashSet<String>) -> bool {
+    let ours: HashSet<&str> = files.iter().map(String::as_str).filter(|f| is_c_file(f)).collect();
     if ours.is_empty() {
         return false;
     }
@@ -400,7 +638,7 @@ pub fn visibility_changed(before: &[RawRef], upserts: &[FileIndex], files: &Hash
 
 /// What `refs` say `files` import, as (file, name, qualifier).
 fn imports_of<'r>(refs: impl Iterator<Item = &'r RawRef>, files: &HashSet<&str>) -> HashSet<(&'r str, &'r str, Option<&'r str>)> {
-    refs.filter(|r| r.kind == EdgeKind::Imports && files.contains(r.file.as_str()))
+    refs.filter(|r| r.kind == EdgeKind::Imports && files.contains(r.file.as_str()) && !pair::in_block(r))
         .map(|r| (r.file.as_str(), r.name.as_str(), r.qualifier.as_deref()))
         .collect()
 }
@@ -409,7 +647,8 @@ fn imports_of<'r>(refs: impl Iterator<Item = &'r RawRef>, files: &HashSet<&str>)
 mod tests {
     use super::super::{CONFIDENCE_AMBIGUOUS, Changes, resolve, resolve_changed};
     use super::*;
-    use crate::model::{Edge, Import, Marks, Node, NodeKey, Span, node_id};
+    use crate::lang::Languages;
+    use crate::model::{Edge, Marks, Node, NodeKey, Span, node_id};
     use NodeKind::{Class, Function, Method, Struct};
 
     const HALF: f32 = CONFIDENCE_AMBIGUOUS / 2.0;
@@ -649,7 +888,7 @@ mod tests {
             refs: after.refs.iter().filter(|r| r.file == file).cloned().collect(),
         };
         let names = before.nodes.iter().chain(&after.nodes).filter(|n| n.file == file).map(|n| n.name.clone()).collect();
-        let full = visibility_changed(&before.refs, &[upsert], &files, &langs);
+        let full = visibility_changed(&before.refs, &[upsert], &files);
         let changes = Changes { full, files, names, ..Changes::default() };
         let got = resolve_changed(&after.nodes, &after.refs, before.full(), &changes, &langs);
         assert_eq!(got, after.full());
@@ -682,10 +921,9 @@ mod tests {
 
     #[test]
     fn visibility_changes_with_what_a_c_file_imports() {
-        let langs = Languages::all();
         let changed = |before: &Repo, after: &Repo, file: &str| {
             let upsert = FileIndex { file: None, nodes: Vec::new(), refs: after.refs.clone() };
-            visibility_changed(&before.refs, &[upsert], &HashSet::from([file.to_string()]), &langs)
+            visibility_changed(&before.refs, &[upsert], &HashSet::from([file.to_string()]))
         };
         let one = repo().include("a.c", "a.h").call("a.c", "main", "f", None);
         let mut moved = one.clone();
@@ -695,5 +933,54 @@ mod tests {
         assert!(changed(&one, &repo(), "a.c"), "a removed file");
         let python = repo().import("a.py", "os", "os", None);
         assert!(!changed(&python, &repo(), "a.py"));
+    }
+
+    /// How many candidates resolving `repo` looks through.
+    fn work(repo: &Repo) -> usize {
+        let langs = Languages::all();
+        let marks = super::super::marks_of(&repo.refs);
+        let keys: Vec<Key> = repo
+            .nodes
+            .iter()
+            .map(|n| {
+                let marks = marks.get(n.id.as_str()).copied().unwrap_or_default();
+                Key { id: &n.id, kind: n.kind, name: &n.name, qual_name: &n.qual_name, file: &n.file, marks }
+            })
+            .collect();
+        let selected: Vec<&RawRef> = repo.refs.iter().filter(|r| r.kind.is_reference()).collect();
+        let paired = HashMap::new();
+        let resolver = Resolver::new(&keys, &repo.refs, &langs, &[], &[], &paired);
+        assert!(!resolver.edges(&selected).is_empty());
+        resolver.work.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Twice the repository must be about twice the work, not four times.
+    fn assert_linear(shape: fn(usize) -> Repo) {
+        let (small, large) = (work(&shape(200)), work(&shape(400)));
+        assert!(large < small * 5 / 2, "{small} then {large}");
+    }
+
+    /// `classes` classes, each declared in its header and defined in its source file.
+    fn classes(n: usize) -> Repo {
+        (0..n).fold(repo(), |repo, i| {
+            let (header, class) = (format!("c{i}.h"), format!("C{i}::get"));
+            repo.decl(&header, &class, Method).def(&format!("c{i}.cpp"), &class, Method)
+        })
+    }
+
+    #[test]
+    fn a_common_method_name_is_not_looked_through_for_every_call() {
+        // One file that sees every class and calls from everywhere in it.
+        assert_linear(|n| {
+            (0..n).fold(classes(n), |repo, i| repo.include("main.cpp", &format!("c{i}.h")).call("main.cpp", &format!("f{i}"), "get", Some(".")))
+        });
+        // Files that each see one class, or none.
+        assert_linear(|n| {
+            (0..n).fold(classes(n), |repo, i| {
+                let source = format!("c{i}.cpp");
+                repo.include(&source, &format!("c{i}.h")).call(&source, &format!("C{i}::run"), "get", Some("."))
+            })
+        });
+        assert_linear(|n| (0..n).fold(classes(n), |repo, i| repo.call(&format!("m{i}.cpp"), "main", "get", Some("."))));
     }
 }

@@ -11,7 +11,7 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 use tree_sitter::StreamingIterator;
 
 use crate::lang::common::cap_signature;
-use crate::lang::{Declared, Language};
+use crate::lang::{Ancestry, Declared, Language, Place};
 use crate::model::{EdgeKind, FileIndex, FileRecord, Marks, Node, NodeKind, RawRef, Span, node_id};
 use crate::savings::Tokenizer;
 use crate::savings::tokenizer::Cl100k;
@@ -20,7 +20,7 @@ use crate::{Error, Result};
 /// Bump when extraction changes (this file, the shared hooks in `lang/common.rs`, a language's
 /// `signature`, `doc`, `imports`, `prepare`, `definitions` or `reference` hook): every file is then extracted again, even unchanged
 /// ones.
-pub const EXTRACTOR_VERSION: u32 = 4;
+pub const EXTRACTOR_VERSION: u32 = 6;
 
 /// What extracts a file of `lang`: [`EXTRACTOR_VERSION`] and the language's tags query, hashed.
 /// Stored with each file, so a file is extracted again when its language's query changes.
@@ -123,6 +123,10 @@ struct Definition {
     marks: Marks,
     /// Whether the definitions inside it are named under it.
     is_scope: bool,
+    place: Place,
+    on_namespace: bool,
+    /// See [`Declared::own`].
+    own: Option<Range<usize>>,
 }
 
 /// A reference capture, before it is attributed to the definition around it.
@@ -143,9 +147,10 @@ pub fn extract_with_query(rel: &str, src: &[u8], lang: &dyn Language, query: &tr
     let tree = parse(rel, &prepared, lang)?;
 
     let (definitions, references) = captures(&tree, src, &prepared, lang, query);
+    let shares: Vec<Share> = definitions.0.iter().map(|(_, d)| Share { own: d.own.clone(), is_scope: d.is_scope }).collect();
     let marks: Vec<Marks> = definitions.0.iter().map(|(_, d)| d.marks).collect();
     let (nodes, ranges) = nest(rel, definitions.0, lang.scope_separator());
-    let mut refs = attribute(rel, references, &definitions.1, &nodes, &ranges);
+    let mut refs = attribute(rel, references, &definitions.1, &nodes, &ranges, &shares);
     refs.extend(marks.iter().zip(&nodes).filter_map(|(marks, node)| marks.to_raw_ref(node)));
     refs.extend(lang.imports(tree.root_node(), src).iter().map(|import| import.to_raw_ref(rel)));
     refs.sort_by_key(|r| r.line);
@@ -179,6 +184,27 @@ fn definition_range(node: tree_sitter::Node<'_>, src: &[u8], prepared: &[u8]) ->
     range
 }
 
+/// How a definition shares its bytes with others of the same range.
+struct Share {
+    /// See [`Declared::own`].
+    own: Option<Range<usize>>,
+    is_scope: bool,
+}
+
+/// Which of `group`, the definitions with one and the same range, a reference at `bytes` in it
+/// comes from.
+fn users<'g>(group: &'g [usize], shares: &[Share], bytes: &Range<usize>) -> &'g [usize] {
+    let one = |found: Option<usize>| found.map(|i| &group[i..=i]);
+    let holds = |own: &Range<usize>| own.start <= bytes.start && bytes.end <= own.end;
+    if group.iter().all(|&i| shares[i].own.is_none()) {
+        return &group[group.len() - 1..];
+    }
+    one(group.iter().position(|&i| shares[i].own.as_ref().is_some_and(holds)))
+        // The members of `typedef struct { … } Name, *NamePtr;` are `Name`'s.
+        .or_else(|| one(group.iter().position(|&i| shares[i].is_scope)))
+        .unwrap_or(group)
+}
+
 /// The signature of `node`, whose definition is `range`: the hook's, after whatever of the
 /// definition comes before the node.
 fn whole_signature(range: &Range<usize>, node: tree_sitter::Node<'_>, src: &[u8], lang: &dyn Language) -> String {
@@ -199,6 +225,7 @@ fn captures(tree: &tree_sitter::Tree, src: &[u8], prepared: &[u8], lang: &dyn La
     let mut name_ranges = HashSet::new();
     let mut seen = HashSet::new();
     let mut references = Vec::new();
+    let ancestry = Ancestry::new(tree.root_node(), src);
 
     let mut cursor = tree_sitter::QueryCursor::new();
     let mut matches = cursor.matches(query, tree.root_node(), src);
@@ -219,7 +246,9 @@ fn captures(tree: &tree_sitter::Tree, src: &[u8], prepared: &[u8], lang: &dyn La
             if !seen.insert((node.byte_range(), kind)) {
                 continue;
             }
-            for Declared { kind, name, name_bytes, node, receiver, marks, is_scope } in lang.definitions(node, name, kind, src) {
+            for Declared { kind, name, name_bytes, node, receiver, marks, is_scope, place, on_namespace, own } in
+                lang.definitions(node, name, kind, src, &ancestry)
+            {
                 name_ranges.insert(name_bytes.clone());
                 let range = definition_range(node, src, prepared);
                 let definition = Definition {
@@ -237,11 +266,14 @@ fn captures(tree: &tree_sitter::Tree, src: &[u8], prepared: &[u8], lang: &dyn La
                     receiver,
                     marks,
                     is_scope,
+                    place,
+                    on_namespace,
+                    own,
                 };
                 definitions.push((range, definition));
             }
         } else if let Some(kind) = EdgeKind::from_capture(tag)
-            && let Some(named) = lang.reference(name, qualifier, src)
+            && let Some(named) = lang.reference(name, qualifier, src, &ancestry)
         {
             references.push(Reference {
                 kind,
@@ -280,7 +312,15 @@ fn nest(rel: &str, definitions: Vec<(Range<usize>, Definition)>, separator: &str
             }
             stack.pop();
         }
-        let parent = stack.iter().rev().find(|&&i| ranges[i] != range).map(|&i| &nodes[i]);
+        let parent = stack
+            .iter()
+            .rev()
+            .find(|&&i| match d.place {
+                Place::Nested => ranges[i] != range,
+                Place::Module => nodes[i].kind == NodeKind::Module,
+                Place::File => false,
+            })
+            .map(|&i| &nodes[i]);
         let qual_name = match (parent, &d.receiver) {
             (Some(p), Some(receiver)) => format!("{}{separator}{receiver}{separator}{}", p.qual_name, d.name),
             (Some(p), None) => format!("{}{separator}{}", p.qual_name, d.name),
@@ -289,7 +329,7 @@ fn nest(rel: &str, definitions: Vec<(Range<usize>, Definition)>, separator: &str
         };
         let kind = match parent {
             Some(p) if d.kind == NodeKind::Function && p.kind.is_container() && p.kind != NodeKind::Module => NodeKind::Method,
-            _ if d.kind == NodeKind::Function && d.receiver.is_some() => NodeKind::Method,
+            _ if d.kind == NodeKind::Function && d.receiver.is_some() && !d.on_namespace => NodeKind::Method,
             _ => d.kind,
         };
         let n = seen.entry(qual_name.clone()).or_insert(0);
@@ -312,6 +352,7 @@ fn attribute(
     definition_names: &HashSet<Range<usize>>,
     nodes: &[Node],
     ranges: &[Range<usize>],
+    shares: &[Share],
 ) -> Vec<RawRef> {
     references.sort_by_key(|r| (r.bytes.start, r.name_bytes.start));
     // The definitions that start at or before the current reference and may still hold it,
@@ -331,15 +372,25 @@ fn attribute(
         if definition_names.contains(&r.name_bytes) {
             continue;
         }
-        let Some(&from) = open.iter().rev().find(|&&i| ranges[i].end >= r.bytes.end) else {
+        let Some(at) = open.iter().rposition(|&i| ranges[i].end >= r.bytes.end) else {
             continue;
         };
-        let from = &nodes[from].id;
-        if seen.insert((r.kind, from.clone(), r.name.clone(), r.qualifier.clone(), r.line)) {
-            refs.push((
-                r.name_bytes.start,
-                RawRef { kind: r.kind, from: from.clone(), name: r.name, qualifier: r.qualifier, file: rel.to_string(), line: r.line },
-            ));
+        let first = open[..at].iter().rposition(|&i| ranges[i] != ranges[open[at]]).map_or(0, |i| i + 1);
+        for &from in users(&open[first..=at], shares, &r.bytes) {
+            let from = &nodes[from].id;
+            if seen.insert((r.kind, from.clone(), r.name.clone(), r.qualifier.clone(), r.line)) {
+                refs.push((
+                    r.name_bytes.start,
+                    RawRef {
+                        kind: r.kind,
+                        from: from.clone(),
+                        name: r.name.clone(),
+                        qualifier: r.qualifier.clone(),
+                        file: rel.to_string(),
+                        line: r.line,
+                    },
+                ));
+            }
         }
     }
     refs.sort_by_key(|&(at, _)| at);

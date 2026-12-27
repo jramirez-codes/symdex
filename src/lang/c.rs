@@ -16,12 +16,13 @@
 
 use std::borrow::Cow;
 use std::ops::Range;
+use std::rc::Rc;
 
 use tree_sitter::Node;
 
 use super::common::{cap_signature, line, named_children, node_text, strip_comment_markers};
 use super::modules::{join, parent};
-use super::{Declared, FileSet, Language, Named};
+use super::{Ancestry, Declared, FileSet, Language, Named, Place};
 use crate::model::{Import, Marks, NodeKind};
 
 /// One of the two languages.
@@ -49,6 +50,10 @@ pub fn languages() -> Vec<Box<dyn Language>> {
     vec![Box::new(C), Box::new(CPP)]
 }
 
+/// A node, the namespaces and classes around it, the last line of the block it is in, and the
+/// function around it if that is all on one line, which others may share.
+type Around<'t> = (Node<'t>, Rc<str>, Option<u32>, Option<Rc<str>>);
+
 impl Language for CFamily {
     fn id(&self) -> &'static str {
         self.id
@@ -67,25 +72,28 @@ impl Language for CFamily {
     }
 
     fn prepare<'s>(&self, src: &'s [u8]) -> Cow<'s, [u8]> {
-        blank_macros(src)
+        blank_macros(src, self.id == "cpp")
     }
 
-    fn definitions<'t>(&self, def: Node<'t>, name: Node<'t>, kind: NodeKind, src: &[u8]) -> Vec<Declared<'t>> {
-        match def.kind() {
+    fn definitions<'t>(&self, def: Node<'t>, name: Node<'t>, kind: NodeKind, src: &[u8], ancestry: &Ancestry<'t>) -> Vec<Declared<'t>> {
+        let mut found = match def.kind() {
             "preproc_def" | "preproc_function_def" => {
-                if in_function(def) || is_include_guard(def, src) {
+                if is_include_guard(def, src) {
                     return Vec::new();
                 }
-                vec![declared(NodeKind::Macro, node_text(name, src), name.byte_range(), def)]
+                vec![Declared { place: Place::File, ..declared(NodeKind::Macro, node_text(name, src), name.byte_range(), def) }]
             }
-            "function_definition" | "declaration" | "field_declaration" => declarators(def, src),
-            "type_definition" => typedef(def, src),
-            "struct_specifier" | "union_specifier" | "enum_specifier" | "class_specifier" => tag(def, name, kind, src),
-            _ => named(def, name, kind, src),
-        }
+            "function_definition" | "declaration" | "field_declaration" => declarators(def, src, ancestry),
+            "type_definition" => typedef(def, src, ancestry),
+            "struct_specifier" | "union_specifier" | "enum_specifier" | "class_specifier" => tag(def, name, kind, src, ancestry),
+            _ => named(def, name, kind, src, ancestry),
+        };
+        // Where the source has an error, the parser may make up a name of no characters.
+        found.retain(|d| !d.name.is_empty());
+        found
     }
 
-    fn reference(&self, name: Node<'_>, _qualifier: Option<Node<'_>>, src: &[u8]) -> Option<Named> {
+    fn reference<'t>(&self, name: Node<'t>, _qualifier: Option<Node<'t>>, src: &[u8], ancestry: &Ancestry<'t>) -> Option<Named> {
         let mut node = name;
         let mut object = None;
         loop {
@@ -103,9 +111,9 @@ impl Language for CFamily {
         let text = squash(&node_text(node, src));
         let qualifier = match object {
             Some(object) => Some(if object.kind() == "this" { "this" } else { "." }.to_string()),
-            None => scopes_around(node, src),
+            None => scopes_around(node, src, ancestry),
         };
-        if qualifier.is_none() && is_template_parameter(node, &text, src) {
+        if qualifier.is_none() && is_template_parameter(node, &text, src, ancestry) {
             return None;
         }
         Some(Named { name: text, name_bytes: node.byte_range(), qualifier })
@@ -121,12 +129,30 @@ impl Language for CFamily {
 
     fn imports(&self, root: Node<'_>, src: &[u8]) -> Vec<Import> {
         let mut imports = Vec::new();
-        let mut stack = vec![root];
-        while let Some(node) = stack.pop() {
+        let mut stack: Vec<Around> = vec![(root, Rc::from(""), None, None)];
+        while let Some((node, mut scope, mut block, mut function)) = stack.pop() {
             match node.kind() {
-                "preproc_include" | "using_declaration" | "namespace_alias_definition" => imports.extend(import(node, src)),
-                _ => stack.extend(named_children(node).into_iter().rev()),
+                "preproc_include" | "using_declaration" | "namespace_alias_definition" => {
+                    imports.extend(import(node, src, &scope, block.map(|end| (function.as_deref().unwrap_or_default(), end))));
+                    continue;
+                }
+                "namespace_definition" | "class_specifier" | "struct_specifier" | "union_specifier" => {
+                    // An anonymous one is no scope of its own.
+                    if let Some(name) = node.child_by_field_name("name") {
+                        let name = squash(&node_text(name, src));
+                        let name = name.split('<').next().unwrap_or_default();
+                        scope = if scope.is_empty() { Rc::from(name) } else { Rc::from(format!("{scope}::{name}")) };
+                    }
+                }
+                "function_definition" if node.start_position().row == node.end_position().row => {
+                    let name = node.child_by_field_name("declarator").and_then(unwrap_declarator);
+                    function = name.map(|d| Rc::from(split_name(d.name, src).name));
+                }
+                "function_definition" => function = None,
+                "compound_statement" => block = Some(node.end_position().row as u32 + 1),
+                _ => {}
             }
+            stack.extend(named_children(node).into_iter().rev().map(|child| (child, scope.clone(), block, function.clone())));
         }
         imports
     }
@@ -156,23 +182,25 @@ impl Language for CFamily {
     }
 }
 
+/// How many scopes a name is written with (see [`Marks::written`]).
+fn written_scopes(receiver: Option<&str>) -> u8 {
+    receiver.map_or(0, |r| r.split("::").count().try_into().unwrap_or(u8::MAX))
+}
+
 /// A symbol with no receiver or marks of its own, which nothing is named under.
 fn declared<'t>(kind: NodeKind, name: String, name_bytes: Range<usize>, node: Node<'t>) -> Declared<'t> {
-    Declared { kind, name, name_bytes, node, receiver: None, marks: Marks::default(), is_scope: false }
-}
-
-/// The node's ancestors, nearest first.
-fn ancestors(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
-    std::iter::successors(node.parent(), |n| n.parent())
-}
-
-/// Locals are nobody else's to name.
-fn in_function(node: Node<'_>) -> bool {
-    ancestors(node).any(|a| matches!(a.kind(), "compound_statement" | "function_definition"))
-}
-
-fn in_anonymous_namespace(node: Node<'_>) -> bool {
-    ancestors(node).any(|a| a.kind() == "namespace_definition" && a.child_by_field_name("name").is_none())
+    Declared {
+        kind,
+        name,
+        name_bytes,
+        node,
+        receiver: None,
+        marks: Marks::default(),
+        is_scope: false,
+        place: Place::Nested,
+        on_namespace: false,
+        own: None,
+    }
 }
 
 /// `extern "C" int f(void);`, as opposed to a block of declarations.
@@ -180,18 +208,21 @@ fn is_braceless_linkage(node: Node<'_>) -> bool {
     node.kind() == "linkage_specification" && node.child_by_field_name("body").is_some_and(|b| b.kind() != "declaration_list")
 }
 
-/// The whole definition: `template <...>` lines and a braceless `extern "C"` are part of it.
-fn outermost(mut node: Node<'_>) -> Node<'_> {
-    while let Some(p) = node.parent().filter(|&p| p.kind() == "template_declaration" || is_braceless_linkage(p)) {
+/// The whole definition: `template <...>` lines, `friend` and a braceless `extern "C"` are part
+/// of it.
+fn outermost<'t>(mut node: Node<'t>, ancestry: &Ancestry<'t>) -> Node<'t> {
+    while let Some(p) =
+        ancestry.parent(node).filter(|&p| matches!(p.kind(), "template_declaration" | "friend_declaration") || is_braceless_linkage(p))
+    {
         node = p;
     }
     node
 }
 
-/// The class, struct or union whose member list `node` is directly in.
-fn enclosing_class(node: Node<'_>) -> Option<Node<'_>> {
-    let outer = ancestors(node).find(|a| !matches!(a.kind(), "template_declaration" | "friend_declaration") && !a.kind().starts_with("preproc_"))?;
-    (outer.kind() == "field_declaration_list").then(|| outer.parent())?
+/// The class, struct or union `node` is directly a member of.
+fn enclosing_class<'t>(node: Node<'t>, ancestry: &Ancestry<'t>) -> Option<Node<'t>> {
+    let outer = ancestry.ancestors(node).find(|a| a.kind() != "template_declaration" && !a.kind().starts_with("preproc_"))?;
+    (outer.kind() == "field_declaration_list").then(|| ancestry.parent(outer))?
 }
 
 /// Whitespace collapsed, and removed where no two words need it: `operator <` is `operator<`.
@@ -320,21 +351,27 @@ fn has_word(node: Node<'_>, src: &[u8], words: &[&str]) -> bool {
 }
 
 /// The symbols of a function definition or a (field) declaration.
-fn declarators<'t>(def: Node<'t>, src: &[u8]) -> Vec<Declared<'t>> {
-    if in_function(def) {
+fn declarators<'t>(def: Node<'t>, src: &[u8], ancestry: &Ancestry<'t>) -> Vec<Declared<'t>> {
+    if ancestry.in_function(def) {
         return Vec::new();
     }
     let definition = def.kind() == "function_definition";
     let untyped = def.child_by_field_name("type").is_none();
     // An unnamed struct has members all the same.
-    let member_of = enclosing_class(def);
+    let member_of = enclosing_class(def, ancestry);
+    let is_friend = ancestry.parent(def).is_some_and(|p| p.kind() == "friend_declaration");
     let class = member_of.and_then(|c| c.child_by_field_name("name")).map(|n| split_name(n, src).name);
-    let node = outermost(def);
+    let node = outermost(def, ancestry);
     let is_static = has_word(def, src, &["static"]);
-    let anonymous = in_anonymous_namespace(def);
+    let anonymous = ancestry.in_anonymous_namespace(def);
     let mut found = Vec::new();
     for child in declarators_of(def) {
         let Some(d) = unwrap_declarator(child) else { continue };
+        if is_friend && matches!(d.name.kind(), "qualified_identifier" | "destructor_name") {
+            // `friend void a::f();` can only name what is declared elsewhere, and so can
+            // `friend a::A::~A();`, whose scopes the grammar takes for a type.
+            continue;
+        }
         let Name { mut receiver, mut name, bytes } = split_name(d.name, src);
         let owner = class.as_deref().or_else(|| receiver.as_deref()?.rsplit("::").next());
         let constructor = d.function && owner == Some(name.as_str());
@@ -359,20 +396,33 @@ fn declarators<'t>(def: Node<'t>, src: &[u8]) -> Vec<Declared<'t>> {
                 };
             if constant { NodeKind::Constant } else { NodeKind::Variable }
         };
-        let external = has_word(def, src, &["extern"]) || def.parent().is_some_and(is_braceless_linkage);
+        let external = has_word(def, src, &["extern"]) || ancestry.parent(def).is_some_and(is_braceless_linkage);
         let marks = Marks {
             // `Foo::~Foo() = default;` is a definition too.
             declaration: if d.function { !definition && child.kind() != "init_declarator" } else { external && child.kind() != "init_declarator" },
             internal: anonymous || is_static && member_of.is_none(),
             constructor,
+            written: written_scopes(receiver.as_deref()),
         };
-        found.push(Declared { kind, name, name_bytes: bytes, node, receiver, marks, is_scope: d.function && definition });
+        let on_namespace = receiver.as_deref().and_then(|r| r.rsplit("::").next()).is_some_and(|r| ancestry.is_namespace(r));
+        found.push(Declared {
+            kind,
+            name,
+            name_bytes: bytes,
+            node,
+            receiver,
+            marks,
+            is_scope: d.function && definition,
+            place: if is_friend { Place::Module } else { Place::Nested },
+            on_namespace,
+            own: Some(child.byte_range()),
+        });
     }
     found
 }
 
 /// The symbols of a `typedef`. A body without a name of its own takes the typedef's.
-fn typedef<'t>(def: Node<'t>, src: &[u8]) -> Vec<Declared<'t>> {
+fn typedef<'t>(def: Node<'t>, src: &[u8], ancestry: &Ancestry<'t>) -> Vec<Declared<'t>> {
     let Some(ty) = def.child_by_field_name("type") else { return Vec::new() };
     let tag_kind = match ty.kind() {
         "struct_specifier" => Some(NodeKind::Struct),
@@ -383,9 +433,9 @@ fn typedef<'t>(def: Node<'t>, src: &[u8]) -> Vec<Declared<'t>> {
     };
     let body = ty.child_by_field_name("body").is_some();
     let tag_name = ty.child_by_field_name("name").map(|n| split_name(n, src).name);
-    let local = in_function(def);
-    let marks = Marks { internal: in_anonymous_namespace(def), ..Marks::default() };
-    let node = outermost(def);
+    let local = ancestry.in_function(def);
+    let marks = Marks { internal: ancestry.in_anonymous_namespace(def), ..Marks::default() };
+    let node = outermost(def, ancestry);
     let mut unnamed = body && tag_name.is_none();
     let mut found = Vec::new();
     for child in declarators_of(def) {
@@ -394,6 +444,7 @@ fn typedef<'t>(def: Node<'t>, src: &[u8]) -> Vec<Declared<'t>> {
         let plain = child == d.name;
         let mut symbol = declared(NodeKind::TypeAlias, name, bytes, node);
         symbol.marks = marks;
+        symbol.own = Some(child.byte_range());
         match tag_kind {
             Some(kind) if unnamed && plain => {
                 unnamed = false;
@@ -418,29 +469,33 @@ fn typedef<'t>(def: Node<'t>, src: &[u8]) -> Vec<Declared<'t>> {
 
 /// A struct, union, enum or class: a symbol where it has a body or is declared on its own,
 /// not where the type is merely used.
-fn tag<'t>(def: Node<'t>, name: Node<'t>, kind: NodeKind, src: &[u8]) -> Vec<Declared<'t>> {
+fn tag<'t>(def: Node<'t>, name: Node<'t>, kind: NodeKind, src: &[u8], ancestry: &Ancestry<'t>) -> Vec<Declared<'t>> {
     let body = def.child_by_field_name("body").is_some();
     if !body {
-        let alone = ancestors(def).find(|a| a.kind() != "template_declaration").is_some_and(|p| match p.kind() {
+        let alone = ancestry.ancestors(def).find(|a| a.kind() != "template_declaration").is_some_and(|p| match p.kind() {
             "translation_unit" | "declaration_list" | "field_declaration_list" | "linkage_specification" => true,
             "declaration" | "field_declaration" => p.child_by_field_name("declarator").is_none(),
+            // One unreadable line can turn a whole header into an error; `class Foo;` in it
+            // still shows by its semicolon.
+            "ERROR" => [Some(def), def.parent()].into_iter().flatten().any(|n| n.next_sibling().is_some_and(|s| s.kind() == ";")),
             kind => kind.starts_with("preproc_"),
         });
-        if !alone || in_function(def) {
+        if !alone || ancestry.in_function(def) {
             return Vec::new();
         }
     }
     let Name { receiver, name, bytes } = split_name(name, src);
-    let mut symbol = declared(kind, name, bytes, outermost(def));
+    let mut symbol = declared(kind, name, bytes, outermost(def, ancestry));
+    let written = written_scopes(receiver.as_deref());
     symbol.receiver = receiver;
-    symbol.marks = Marks { declaration: !body, internal: in_anonymous_namespace(def), constructor: false };
+    symbol.marks = Marks { declaration: !body, internal: ancestry.in_anonymous_namespace(def), constructor: false, written };
     symbol.is_scope = true;
     vec![symbol]
 }
 
 /// A namespace, alias or concept.
-fn named<'t>(def: Node<'t>, name: Node<'t>, kind: NodeKind, src: &[u8]) -> Vec<Declared<'t>> {
-    if in_function(def) {
+fn named<'t>(def: Node<'t>, name: Node<'t>, kind: NodeKind, src: &[u8], ancestry: &Ancestry<'t>) -> Vec<Declared<'t>> {
+    if ancestry.in_function(def) {
         return Vec::new();
     }
     let mut symbol = if name.kind() == "nested_namespace_specifier" {
@@ -448,13 +503,13 @@ fn named<'t>(def: Node<'t>, name: Node<'t>, kind: NodeKind, src: &[u8]) -> Vec<D
         let mut parts = named_children(name);
         parts.retain(|p| p.kind() != "comment");
         let Some(last) = parts.pop() else { return Vec::new() };
-        let mut symbol = declared(kind, node_text(last, src), last.byte_range(), outermost(def));
+        let mut symbol = declared(kind, node_text(last, src), last.byte_range(), outermost(def, ancestry));
         symbol.receiver = (!parts.is_empty()).then(|| parts.iter().map(|&p| segment(p, src)).collect::<Vec<_>>().join("::"));
         symbol
     } else {
-        declared(kind, node_text(name, src), name.byte_range(), outermost(def))
+        declared(kind, node_text(name, src), name.byte_range(), outermost(def, ancestry))
     };
-    symbol.marks.internal = in_anonymous_namespace(def);
+    symbol.marks.internal = ancestry.in_anonymous_namespace(def);
     symbol.is_scope = kind == NodeKind::Module;
     vec![symbol]
 }
@@ -491,10 +546,10 @@ fn is_include_guard(def: Node<'_>, src: &[u8]) -> bool {
 }
 
 /// The scopes written before a name: `a::b` of `a::b::g<T>`, `::` of `::f`.
-fn scopes_around(mut node: Node<'_>, src: &[u8]) -> Option<String> {
+fn scopes_around<'t>(mut node: Node<'t>, src: &[u8], ancestry: &Ancestry<'t>) -> Option<String> {
     let mut scopes = Vec::new();
     let mut global = false;
-    while let Some(p) = node.parent().filter(|p| p.child_by_field_name("name") == Some(node)) {
+    while let Some(p) = ancestry.parent(node).filter(|p| p.child_by_field_name("name") == Some(node)) {
         match p.kind() {
             "template_function" | "template_type" | "template_method" => {}
             "qualified_identifier" => match p.child_by_field_name("scope") {
@@ -515,9 +570,9 @@ fn scopes_around(mut node: Node<'_>, src: &[u8]) -> Option<String> {
 }
 
 /// Whether an enclosing `template <...>` takes a parameter called `name`.
-fn is_template_parameter(node: Node<'_>, name: &str, src: &[u8]) -> bool {
-    ancestors(node)
-        .filter(|a| a.kind() == "template_declaration")
+fn is_template_parameter<'t>(node: Node<'t>, name: &str, src: &[u8], ancestry: &Ancestry<'t>) -> bool {
+    ancestry
+        .templates(node)
         .filter_map(|a| a.child_by_field_name("parameters"))
         .any(|list| named_children(list).into_iter().any(|p| parameter_is(p, name, src)))
 }
@@ -540,11 +595,11 @@ fn parameter_is(parameter: Node<'_>, name: &str, src: &[u8]) -> bool {
     }
 }
 
-/// The definition inside any `template <...>` or braceless `extern "C"` around it.
+/// The definition inside any `template <...>`, `friend` or braceless `extern "C"` around it.
 fn unwrapped(mut node: Node<'_>) -> Node<'_> {
     loop {
         let inner = match node.kind() {
-            "template_declaration" => named_children(node).into_iter().rfind(|c| c.kind() != "comment"),
+            "template_declaration" | "friend_declaration" => named_children(node).into_iter().rfind(|c| c.kind() != "comment"),
             "linkage_specification" if is_braceless_linkage(node) => node.child_by_field_name("body"),
             _ => None,
         };
@@ -553,6 +608,18 @@ fn unwrapped(mut node: Node<'_>) -> Node<'_> {
             None => return node,
         }
     }
+}
+
+/// Where the first `{ ... }` in the value `node` opens: a lambda's body, or a list.
+fn first_braces(node: Node<'_>) -> Option<usize> {
+    let mut stack = vec![node];
+    while let Some(node) = stack.pop() {
+        if matches!(node.kind(), "compound_statement" | "initializer_list" | "field_declaration_list") {
+            return Some(node.start_byte());
+        }
+        stack.extend(named_children(node).into_iter().rev());
+    }
+    None
 }
 
 fn signature(def: Node<'_>, src: &[u8]) -> String {
@@ -573,7 +640,10 @@ fn signature(def: Node<'_>, src: &[u8]) -> String {
             cut = inner.child_by_field_name("type").and_then(|t| t.child_by_field_name("body")).map(|b| b.byte_range());
             // A table's contents are its body.
             let list = declarators_of(inner).into_iter().find_map(|d| {
-                let value = d.child_by_field_name("value").filter(|v| v.kind() == "initializer_list")?;
+                let value = d.child_by_field_name("value")?;
+                if value.kind() != "initializer_list" {
+                    return first_braces(value);
+                }
                 let mut cursor = d.walk();
                 let equals = d.children(&mut cursor).find(|c| c.kind() == "=");
                 Some(equals.unwrap_or(value).start_byte())
@@ -581,7 +651,9 @@ fn signature(def: Node<'_>, src: &[u8]) -> String {
             end = list.unwrap_or(end);
         }
         _ => {
-            if let Some(body) = inner.child_by_field_name("body") {
+            // `Foo() try : a(1) { ... } catch ...` has no body field.
+            let body = inner.child_by_field_name("body").or_else(|| named_children(inner).into_iter().find(|c| c.kind() == "try_statement"));
+            if let Some(body) = body {
                 let initializers = named_children(inner).into_iter().find(|c| c.kind() == "field_initializer_list");
                 end = initializers.unwrap_or(body).start_byte();
             }
@@ -606,12 +678,16 @@ fn comments_of(def: Node<'_>, src: &[u8]) -> Option<String> {
         if end.column == 0 && end.row > start.row { end.row - 1 } else { end.row }
     };
     let mut parts = Vec::new();
-    let mut next_row = def.start_position().row;
+    let mut next_start = def.start_byte();
     let mut sibling = def.prev_sibling();
     while let Some(node) = sibling {
         if node.kind() == "comment" {
             let trailing = node.prev_sibling().is_some_and(|p| p.kind() != "comment" && last_row(p) == node.start_position().row);
-            if trailing || last_row(node) + 1 < next_row {
+            // Asked of the source, where a macro `prepare` blanked still fills its line.
+            let between = src.get(node.end_byte()..next_start).unwrap_or_default();
+            let mut lines = between.split(|&b| b == b'\n').skip(1).collect::<Vec<_>>();
+            lines.pop();
+            if trailing || lines.iter().any(|l| l.trim_ascii().is_empty()) {
                 break;
             }
             let text = node_text(node, src);
@@ -625,7 +701,7 @@ fn comments_of(def: Node<'_>, src: &[u8]) -> Option<String> {
         } else if !node.kind().contains("attribute") {
             break;
         }
-        next_row = node.start_position().row;
+        next_start = node.start_byte();
         sibling = node.prev_sibling();
     }
     parts.reverse();
@@ -642,28 +718,34 @@ fn doc(def: Node<'_>, src: &[u8]) -> Option<String> {
 }
 
 /// The import an `#include` or `using` line makes, as the table at the top of this file says.
-fn import(node: Node<'_>, src: &[u8]) -> Option<Import> {
+fn import(node: Node<'_>, src: &[u8], scope: &str, block: Option<(&str, u32)>) -> Option<Import> {
+    // Where a `using` or alias holds, written after its module (see `resolve::c`).
+    let placed = |module: String| match block {
+        Some((function, end)) => format!("{module}@{function}#{end}"),
+        None if scope.is_empty() => module,
+        None => format!("{module}@{scope}"),
+    };
     let glob = |module: String| Import { local: Import::GLOB.to_string(), module, symbol: None, line: line(node) };
     let mut cursor = node.walk();
     let words: Vec<&str> = node.children(&mut cursor).map(|c| c.kind()).collect();
     match node.kind() {
         "preproc_include" => {
             let path = node.child_by_field_name("path")?;
-            matches!(path.kind(), "string_literal" | "system_lib_string").then(|| glob(node_text(path, src)))
+            matches!(path.kind(), "string_literal" | "system_lib_string").then(|| glob(node_text(path, src).replace('\\', "/")))
         }
         "namespace_alias_definition" => {
             let name = node.child_by_field_name("name")?;
             let target = named_children(node).into_iter().rfind(|&c| c != name && c.kind() != "comment")?;
-            Some(Import { local: node_text(name, src), module: squash(&node_text(target, src)), symbol: None, line: line(node) })
+            Some(Import { local: node_text(name, src), module: placed(squash(&node_text(target, src))), symbol: None, line: line(node) })
         }
         _ if words.contains(&"enum") => None,
         _ => {
             let target = named_children(node).into_iter().find(|c| matches!(c.kind(), "identifier" | "qualified_identifier"))?;
             if words.contains(&"namespace") {
-                return Some(glob(squash(&node_text(target, src))));
+                return Some(glob(placed(squash(&node_text(target, src)))));
             }
             let Name { receiver, name, .. } = split_name(target, src);
-            Some(Import { local: name.clone(), module: receiver?, symbol: Some(name), line: line(node) })
+            Some(Import { local: name.clone(), module: placed(receiver?), symbol: Some(name), line: line(node) })
         }
     }
 }
@@ -710,15 +792,15 @@ fn comment_end(src: &[u8], at: usize) -> Option<(usize, Lexeme)> {
     }
 }
 
+/// Whether the newline at `at` has a `\` before it.
+fn is_continued(src: &[u8], at: usize) -> bool {
+    let before = &src[..at];
+    before.strip_suffix(b"\r").unwrap_or(before).ends_with(b"\\")
+}
+
 /// Where the logical line ends: the first newline without a `\` before it.
 fn line_end(src: &[u8], mut at: usize) -> usize {
-    while at < src.len() {
-        if src[at] == b'\n' {
-            let before = &src[..at];
-            if !before.strip_suffix(b"\r").unwrap_or(before).ends_with(b"\\") {
-                break;
-            }
-        }
+    while at < src.len() && (src[at] != b'\n' || is_continued(src, at)) {
         at += 1;
     }
     at
@@ -754,7 +836,7 @@ fn directive_end(src: &[u8], mut at: usize) -> usize {
         }
         match src[at] {
             b'"' | b'\'' => at = literal_end(src, at),
-            b'\n' if line_end(src, at) == at => break,
+            b'\n' if !is_continued(src, at) => break,
             _ => at += 1,
         }
     }
@@ -809,28 +891,182 @@ fn lex(src: &[u8]) -> Vec<Token> {
 /// The code of a file: its tokens without comments and preprocessor lines.
 struct Code<'s> {
     src: &'s [u8],
+    cpp: bool,
     tokens: Vec<Token>,
-    /// For each `(`, the index of its `)`.
-    closing: Vec<Option<usize>>,
+    /// For each `(`, the index of its `)`, and for each `)` of its `(`.
+    partner: Vec<Option<usize>>,
+    /// What each token is directly inside.
+    scope: Vec<Scope>,
+    /// Whether a preprocessor line comes between each token and the one before.
+    after_directive: Vec<bool>,
+}
+
+/// What the braces around a token make of it, as far as their heads tell.
+#[derive(Clone, Copy)]
+struct Scope {
+    /// The file, a namespace or a type, where no statement can stand.
+    declarations: bool,
+    /// The token naming the class, struct or union around.
+    class: Option<usize>,
+}
+
+/// Words that say something about a declaration without being its type.
+fn is_qualifier(word: &[u8]) -> bool {
+    matches!(
+        word,
+        b"const"
+            | b"volatile"
+            | b"static"
+            | b"extern"
+            | b"inline"
+            | b"virtual"
+            | b"constexpr"
+            | b"explicit"
+            | b"friend"
+            | b"mutable"
+            | b"register"
+            | b"restrict"
+            | b"typedef"
+            | b"__inline"
+            | b"__inline__"
+            | b"__restrict"
+    )
+}
+
+/// Words a `(` may follow that do not name a function.
+fn is_operator_word(word: &[u8]) -> bool {
+    matches!(
+        word,
+        b"if"
+            | b"for"
+            | b"while"
+            | b"switch"
+            | b"return"
+            | b"sizeof"
+            | b"catch"
+            | b"decltype"
+            | b"noexcept"
+            | b"throw"
+            | b"alignas"
+            | b"alignof"
+            | b"asm"
+            | b"__asm__"
+            | b"__attribute__"
+            | b"__declspec"
+            | b"static_assert"
+            | b"defined"
+    )
+}
+
+fn is_builtin_type(word: &[u8]) -> bool {
+    matches!(word, b"void" | b"char" | b"short" | b"int" | b"long" | b"float" | b"double" | b"bool" | b"unsigned" | b"signed" | b"size_t")
+}
+
+const MAX_HEAD_TOKENS: usize = 64;
+
+/// The words between some token and the first one that can't be part of a declaration's head.
+struct Head {
+    /// The words that are not qualifiers; a `a::b` chain is one, by its last.
+    words: Vec<usize>,
+    /// The token the head stops at.
+    end: usize,
 }
 
 impl<'s> Code<'s> {
-    fn new(src: &'s [u8], all: &[Token]) -> Self {
-        let tokens: Vec<Token> = all.iter().copied().filter(|t| matches!(t.what, Lexeme::Word | Lexeme::Punct | Lexeme::Literal)).collect();
-        let mut closing = vec![None; tokens.len()];
+    fn new(src: &'s [u8], all: &[Token], cpp: bool) -> Self {
+        let mut tokens = Vec::new();
+        let mut after_directive = Vec::new();
+        let mut directive = false;
+        // The `#if`, `#else`, `#elif` and `#endif` lines, by the token each comes before.
+        let mut branches = Vec::new();
+        for &t in all {
+            match t.what {
+                Lexeme::Word | Lexeme::Punct | Lexeme::Literal => {
+                    tokens.push(t);
+                    after_directive.push(directive);
+                    directive = false;
+                }
+                Lexeme::Directive => {
+                    directive = true;
+                    let line = src[t.start + 1..t.end].trim_ascii_start();
+                    let word = &line[..line.iter().position(|&b| !is_word_byte(b)).unwrap_or(line.len())];
+                    if matches!(word, b"if" | b"ifdef" | b"ifndef" | b"else" | b"elif" | b"elifdef" | b"elifndef" | b"endif") {
+                        branches.push((tokens.len(), word[0] == b'i', word == b"endif"));
+                    }
+                }
+                Lexeme::LineComment | Lexeme::BlockComment => {}
+            }
+        }
+        let mut code = Code { src, cpp, partner: vec![None; tokens.len()], scope: Vec::new(), after_directive, tokens };
         let mut open = Vec::new();
-        for (i, t) in tokens.iter().enumerate() {
-            match &src[t.start..t.end] {
+        for i in 0..code.tokens.len() {
+            match code.text(i) {
                 b"(" => open.push(i),
                 b")" => {
                     if let Some(o) = open.pop() {
-                        closing[o] = Some(i);
+                        (code.partner[o], code.partner[i]) = (Some(i), Some(o));
                     }
                 }
                 _ => {}
             }
         }
-        Code { src, tokens, closing }
+        let file = Scope { declarations: true, class: None };
+        let mut around = vec![file];
+        // Where the head of the next `{` starts.
+        let mut head = 0;
+        // What was open at each `#if` not yet closed.
+        let mut saved: Vec<Vec<Scope>> = Vec::new();
+        let mut branches = branches.into_iter().peekable();
+        for i in 0..code.tokens.len() {
+            while let Some((_, opens, closes)) = branches.next_if(|b| b.0 <= i) {
+                if opens {
+                    saved.push(around.clone());
+                } else if closes {
+                    saved.pop();
+                } else if let Some(before) = saved.last() {
+                    around.clone_from(before);
+                }
+                head = i;
+            }
+            let here = around.last().copied().unwrap_or(file);
+            code.scope.push(here);
+            match code.text(i) {
+                b"{" => around.push(code.opened(head, i)),
+                b"}" if around.len() > 1 => {
+                    around.pop();
+                }
+                b";" => {}
+                _ => continue,
+            }
+            head = i + 1;
+        }
+        code
+    }
+
+    /// The scope a `{` at `brace` opens, given the tokens from `head` on before it.
+    fn opened(&self, head: usize, brace: usize) -> Scope {
+        let mut scope = Scope { declarations: false, class: None };
+        let mut keyed = false;
+        let mut i = head;
+        while i < brace {
+            match self.text(i) {
+                b"namespace" | b"extern" | b"enum" => scope.declarations = true,
+                b"class" | b"struct" | b"union" => (keyed, scope.declarations) = (true, true),
+                b":" if keyed && self.text(i + 1) != b":" && self.text(i - 1) != b":" => keyed = false,
+                b"final" => keyed = false,
+                // A macro's arguments are not a parameter list.
+                word if (is_macro(word) || matches!(word, b"alignas" | b"__attribute__" | b"__declspec" | b"decltype"))
+                    && self.text(i + 1) == b"(" =>
+                {
+                    i = self.partner[i + 1].unwrap_or(i);
+                }
+                b"(" => return Scope { declarations: false, class: None },
+                _ if keyed && self.is_word(i) => scope.class = Some(i),
+                _ => {}
+            }
+            i += 1;
+        }
+        scope
     }
 
     /// The text of token `i`, empty past the end.
@@ -851,134 +1087,609 @@ impl<'s> Code<'s> {
         if !is_macro(self.text(i)) {
             None
         } else if self.text(i + 1) == b"(" {
-            self.closing[i + 1]
+            self.partner[i + 1]
         } else {
             Some(i)
         }
     }
 
+    /// Whether token `i` names the class around it, as a constructor does.
+    fn names_class(&self, i: usize) -> bool {
+        self.scope.get(i).and_then(|s| s.class).is_some_and(|c| self.text(c) == self.text(i))
+    }
+
+    /// Whether the name at `i`, written `X::X` or like the class around, is a constructor's.
+    fn is_constructor(&self, i: usize) -> bool {
+        self.names_class(i) || i >= 3 && self.text(i - 1) == b":" && self.text(i - 2) == b":" && self.text(i - 3) == self.text(i)
+    }
+
+    /// The head of a declaration that starts at `from`. No real one is long; a cap keeps a
+    /// file of nothing but words from being read once for each of them.
+    fn head(&self, from: usize) -> Head {
+        let (mut words, mut i, mut angles) = (Vec::new(), from, 0u32);
+        while i < from + MAX_HEAD_TOKENS {
+            match self.text(i) {
+                b"<" => angles += 1,
+                b">" => angles = angles.saturating_sub(1),
+                b"*" | b"&" => {}
+                b"," if angles > 0 => {}
+                b":" if self.text(i + 1) == b":" => {
+                    // The chain so far was only a scope.
+                    words.pop_if(|&mut w| w + 1 == i);
+                    i += 1;
+                }
+                word if self.is_word(i) => {
+                    if angles == 0 && !is_qualifier(word) {
+                        words.push(i);
+                    }
+                }
+                _ => break,
+            }
+            i += 1;
+        }
+        Head { words, end: i }
+    }
+
     /// R1: `class EXPORT Foo {`. The range of tokens to blank.
     fn after_class_key(&self, i: usize) -> Option<(usize, usize)> {
-        if !matches!(self.text(i), b"class" | b"struct" | b"union" | b"enum") {
+        let key = self.text(i);
+        if !matches!(key, b"class" | b"struct" | b"union" | b"enum") {
             return None;
         }
         let end = self.macro_end(i + 1)?;
-        let name = end + 1;
+        let mut name = end + 1;
+        // `class API [[nodiscard]] Foo {`
+        while self.text(name) == b"[" && self.text(name + 1) == b"[" && name < end + MAX_HEAD_TOKENS {
+            name += 2;
+            while !matches!(self.text(name), b"]" | b"") && name < end + MAX_HEAD_TOKENS {
+                name += 1;
+            }
+            name += 2;
+        }
         let next = self.text(name + 1);
         let opens = next == b"{" || next == b"final" || next == b":" && self.text(name + 2) != b":";
-        (self.is_word(name) && self.text(name) != b"final" && opens).then_some((i + 1, end))
+        // `struct STAT st;` declares a variable, so a forward declaration must show itself:
+        // by `class`, or by a macro that says it exports.
+        let forward = next == b";" && (key == b"class" || is_export(self.text(i + 1)));
+        (self.is_word(name) && self.text(name) != b"final" && (opens || forward)).then_some((i + 1, end))
     }
 
-    /// R3: `EXPORT int foo(` or `EXPORT int (foo)(`, at the start of a line. The macro's token,
-    /// and those of any parentheses around the name: without them the C++ grammar takes the
-    /// line for an expression. (`int (foo)(T *x);` with no macro stays one, and gives no symbol:
-    /// here it can't be told from a call.)
-    fn before_type(&self, i: usize) -> Option<(usize, Option<(usize, usize)>)> {
-        if !self.starts_line(i) {
-            return None;
-        }
-        let mut at = i;
-        while matches!(self.text(at), b"static" | b"extern" | b"inline" | b"virtual") {
+    /// R3: the head of a declaration, read once and across lines: `MACRO\nU32 f(`,
+    /// `EXPORT size_t ATTR(pure)\nname(`, `int WINAPI Foo::bar(`. Which of its words are macros
+    /// is decided with all of them in view, so that exactly the type is left: beside a word
+    /// that isn't spelled like a macro every macro goes; of macros only, one stays (the one
+    /// before a `*`, else the last that doesn't read as a calling convention or an export).
+    /// None if what starts at `i` is no such head.
+    fn declaration(&self, i: usize) -> Option<Declaration> {
+        let (mut words, mut calls) = (Vec::new(), Vec::new());
+        let (mut at, mut angles, mut stars, mut typed) = (i, 0u32, None, false);
+        let mut steps = 0;
+        while steps < MAX_HEAD_TOKENS && (at == i || !self.after_directive.get(at).copied().unwrap_or(true)) {
+            steps += 1;
+            match self.text(at) {
+                b"<" => angles += 1,
+                b">" => angles = angles.saturating_sub(1),
+                b"*" | b"&" if angles == 0 => stars = stars.or(Some(words.len())),
+                b"*" | b"&" => {}
+                b"," if angles > 0 => {}
+                b":" if self.text(at + 1) == b":" => {
+                    // The chain so far was only a scope.
+                    words.pop_if(|&mut w| w + 1 == at);
+                    at += 1;
+                }
+                _ if !self.is_word(at) => break,
+                _ if angles > 0 => {}
+                word if is_statement_word(word) => {
+                    // `TAIL return x;`: the grammar can't read past a macro before a statement.
+                    let macros = !words.is_empty() && calls.is_empty() && words.iter().all(|&w| is_macro(self.text(w)));
+                    let blanked = words.iter().map(|&w| (w, w)).collect();
+                    return macros.then_some(Declaration { blanked, words, end: at });
+                }
+                // zlib's `static`.
+                b"template" | b"local" => {}
+                b"__attribute__" | b"__declspec" | b"alignas" if self.text(at + 1) == b"(" => at = self.partner[at + 1]?,
+                b"struct" | b"union" | b"enum" | b"class" => {
+                    typed = true;
+                    // The tag is the type, however it is spelled.
+                    if self.is_word(at + 1) {
+                        at += 1;
+                        words.push(at);
+                    }
+                }
+                word if is_qualifier(word) => {}
+                word => {
+                    // `ATTR(pure) name(`: a macro's call with more of the head after it.
+                    let close = (is_macro(word) && self.text(at + 1) == b"(").then(|| self.partner[at + 1]).flatten();
+                    match close {
+                        Some(close) if self.scope[at].declarations && self.is_word(close + 1) => {
+                            calls.push((at, close));
+                            at = close;
+                        }
+                        _ => words.push(at),
+                    }
+                }
+            }
             at += 1;
         }
-        if !is_macro(self.text(at)) || !self.is_word(at + 1) {
+        let end = at;
+        let operator = words.iter().position(|&w| self.text(w) == b"operator");
+        let parenthesized = self.text(end) == b"(" && self.is_word(end + 1) && self.text(end + 2) == b")" && self.text(end + 3) == b"(";
+        // `void (*hook)(int)`: the name is inside, so every word here is of the type.
+        let pointer = self.text(end) == b"(" && matches!(self.text(end + 1), b"*" | b"^");
+        // `int deflate OF((z_streamp s));`, a prototype for old compilers too: the macro around the
+        // parameters goes, and the word before it is the name.
+        let wrapped = self.text(end) == b"(" && self.text(end + 1) == b"(" && self.partner[end].is_some_and(|c| self.partner[end + 1] == Some(c - 1));
+        if let [.., before, last] = words[..]
+            && wrapped
+            && is_macro(self.text(last))
+            && !is_macro(self.text(before))
+        {
+            words.pop();
+            let close = self.partner[end]?;
+            let blanked = vec![(last, end), (close, close)];
+            return Some(Declaration { blanked, words, end });
+        }
+        let name = if let Some(k) = operator {
+            words.truncate(k);
+            None
+        } else if parenthesized || pointer {
+            None
+        } else {
+            let name = words.pop()?;
+            let ends = match self.text(end) {
+                b";" | b"=" | b"[" | b"," | b")" | b"{" => true,
+                b"(" => self.declarator_at(name, end),
+                _ => false,
+            };
+            if !ends || is_builtin_type(self.text(name)) {
+                return None;
+            }
+            Some(name)
+        };
+        if words.is_empty() {
             return None;
         }
-        let mut name = at + 2;
-        while matches!(self.text(name), b"*" | b"&") {
-            name += 1;
+        let plain = typed || words.iter().any(|&w| !is_macro(self.text(w)));
+        let kept = (!plain).then(|| {
+            let before_star = stars.filter(|&n| n > 0 && n <= words.len()).map(|n| n - 1);
+            before_star.or_else(|| words.iter().rposition(|&w| !is_modifier(self.text(w)))).unwrap_or(0)
+        });
+        let calls_stand = calls.is_empty() || name.is_none_or(|n| !is_macro(self.text(n)) || self.is_constructor(n));
+        let mut blanked: Vec<(usize, usize)> = words
+            .iter()
+            .enumerate()
+            .filter(|&(k, &w)| {
+                Some(k) != kept && is_macro(self.text(w)) && !matches!(self.text(w.wrapping_sub(1)), b"struct" | b"union" | b"enum" | b"class")
+            })
+            .map(|(_, &w)| (w, w))
+            .collect();
+        // Without the parentheses of `EXPORT int (foo)(` the C++ grammar takes the line for an
+        // expression. (`int (foo)(T *x);` with no macro stays one: it can't be told from a call.)
+        if parenthesized && !blanked.is_empty() {
+            blanked.extend([(end, end), (end + 2, end + 2)]);
         }
-        let parenthesized = self.text(name) == b"(" && self.is_word(name + 1) && self.text(name + 2) == b")" && self.text(name + 3) == b"(";
-        if parenthesized { Some((at, Some((name, name + 2)))) } else { self.is_word(name).then_some((at, None)) }
+        // A call among the head's words is part of it. One that only leads them may be its own
+        // item, as `REGISTER(a, b)` above a definition is: in a class, above a method, it can't.
+        let first_word = words.iter().copied().chain(name).find(|&w| !self.is_alone(w)).unwrap_or(end);
+        let method = self.text(end) == b"(" && self.scope[i].class.is_some();
+        blanked.extend(calls.into_iter().filter(|&(first, _)| method || first > first_word));
+        // `int RUN_ALL_TESTS() MUST_USE;`: what looked like a call before the name is the name.
+        // And of `json MACRO(name)(`, the macro holds the name: that one is not this rule's.
+        let holds_name = parenthesized && plain && words.last().is_some_and(|&w| is_macro(self.text(w)));
+        if holds_name || !calls_stand {
+            return None;
+        }
+        words.extend(name);
+        Some(Declaration { blanked, words, end })
+    }
+
+    /// Whether the `(` at `open`, after the name at `name`, can be a parameter list being
+    /// declared: not `DEFINE_int32(x, 1, "h")`, and, if the name is spelled like a macro,
+    /// written like parameters, as `GET_ID(void)` is and `TEST(Foo, Bar)` is not.
+    fn declarator_at(&self, name: usize, open: usize) -> bool {
+        let Some(close) = self.partner[open] else { return false };
+        if !self.scope[name].declarations {
+            return !is_macro(self.text(name));
+        }
+        if !self.takes_parameters(name, open) {
+            return false;
+        }
+        let mut at = close + 1;
+        while let Some(end) = self.macro_end(at).filter(|_| at < close + MAX_HEAD_TOKENS) {
+            at = end + 1;
+        }
+        // A signature in each branch of an `#if`, and one body after them.
+        self.after_directive.get(at) == Some(&true)
+            || matches!(
+                self.text(at),
+                b"{" | b";"
+                    | b":"
+                    | b"="
+                    | b"["
+                    | b"-"
+                    | b","
+                    | b")"
+                    | b"try"
+                    | b"const"
+                    | b"noexcept"
+                    | b"override"
+                    | b"final"
+                    | b"volatile"
+                    | b"&"
+                    | b"throw"
+                    | b"__attribute__"
+                    | b"asm"
+                    | b"__asm__"
+            )
+    }
+
+    /// Whether what is between the `(` at `open` and its `)` can be the parameters of `name`:
+    /// no literal or number is one, and a name spelled like a macro has to show parameters.
+    fn takes_parameters(&self, name: usize, open: usize) -> bool {
+        let Some(close) = self.partner[open] else { return false };
+        let inside = open + 1..close.min(open + MAX_HEAD_TOKENS);
+        let value = |j: usize| {
+            matches!(self.text(j - 1), b"(" | b",")
+                && (self.tokens[j].what == Lexeme::Literal || self.text(j).first().is_some_and(u8::is_ascii_digit))
+        };
+        let typed = |j: usize| self.is_word(j) && (self.is_word(j - 1) || matches!(self.text(j - 1), b"*" | b"&"));
+        !inside.clone().any(value)
+            && (!is_macro(self.text(name)) || self.is_constructor(name) || self.text(open + 1) == b"void" || inside.clone().any(typed))
+    }
+
+    /// R3 for constructors, destructors and conversions, which have no type to leave:
+    /// `CONSTEXPR Foo(` in `Foo` or before `Foo::Foo(`, `API ~Foo(`, `API operator bool(`. The
+    /// macros to blank.
+    fn before_constructor(&self, i: usize) -> Vec<usize> {
+        if !is_macro(self.text(i)) || !(self.starts_line(i) || matches!(self.text(i.wrapping_sub(1)), b"{" | b"}" | b";" | b":")) {
+            return Vec::new();
+        }
+        let Head { mut words, end } = self.head(i);
+        let conversion = words.iter().position(|&w| self.text(w) == b"operator").filter(|&k| self.is_word(words[k] + 1));
+        let special = if let Some(k) = conversion {
+            words.truncate(k);
+            true
+        } else if self.text(end) == b"~" {
+            self.names_class(end + 1)
+        } else {
+            self.text(end) == b"(" && words.pop().is_some_and(|name| self.is_constructor(name))
+        };
+        if !special || !words.iter().all(|&w| is_macro(self.text(w))) {
+            words.clear();
+        }
+        words
     }
 
     /// R4: `EXPORT(type) name(`, at the start of a line. The `)` closing the macro.
     fn around_type(&self, i: usize) -> Option<usize> {
-        if !self.starts_line(i) || !is_macro(self.text(i)) || self.text(i + 1) != b"(" || !self.is_word(i + 2) {
+        if !self.starts_line(i) || !is_macro(self.text(i)) || self.is_constructor(i) || self.text(i + 1) != b"(" || !self.is_word(i + 2) {
             return None;
         }
-        let close = self.closing[i + 1]?;
+        let close = self.partner[i + 1]?;
         let in_type = |j: usize| self.is_word(j) || matches!(self.text(j), b"*" | b"&" | b":" | b"<" | b">");
-        ((i + 2..close).all(in_type) && self.is_word(close + 1) && self.text(close + 2) == b"(").then_some(close)
+        if !(self.scope[i].declarations && (i + 2..close).all(in_type) && self.is_word(close + 1) && self.text(close + 2) == b"(") {
+            return None;
+        }
+        // `ASSERT(x)` on a line of its own and a call on the next look the same otherwise.
+        let typed = || (i + 2..close).any(|j| matches!(self.text(j), b"*" | b"&") || is_builtin_type(self.text(j)));
+        (!self.starts_line(close + 1) || typed()).then_some(close)
     }
 
-    /// R5: `) NOEXCEPT {`. The range of tokens to blank.
-    fn before_body(&self, i: usize) -> Option<(usize, usize)> {
-        if self.text(i) != b")" {
+    /// Whether the `(` at `open` starts the parameters of a function being declared, not the
+    /// condition of an `if` or the arguments of a macro or a call.
+    fn declares_parameters(&self, open: usize) -> bool {
+        let Some(mut name) = open.checked_sub(1) else { return false };
+        if (name.saturating_sub(3)..=name).any(|j| self.text(j) == b"operator") {
+            return true;
+        }
+        // `int (foo)(void)`
+        if self.text(name) == b")" {
+            let Some(group) = self.partner[name].filter(|&g| g + 2 == name && g > 0) else { return false };
+            return self.is_word(group - 1) && !is_operator_word(self.text(group - 1));
+        }
+        if !self.is_word(name) || is_operator_word(self.text(name)) {
+            return false;
+        }
+        if self.is_constructor(name) {
+            return true;
+        }
+        while name >= 3 && self.text(name - 1) == b":" && self.text(name - 2) == b":" {
+            name -= 3;
+            if !self.is_word(name) {
+                // `Foo<T>::bar`
+                return self.text(name) == b">";
+            }
+        }
+        let Some(before) = name.checked_sub(1) else { return false };
+        // `BEGIN_NS\nDEFINE_int32(x, 1, "h")\nTEST(a, b) {`: a lone macro is no sign of a type.
+        if self.is_alone(before) && !self.takes_parameters(name, open) {
+            return false;
+        }
+        match self.text(before) {
+            b"~" | b"*" | b"&" | b">" | b"]" => true,
+            word => self.is_word(before) && !matches!(word, b"return" | b"else" | b"do" | b"case" | b"goto" | b"new" | b"delete" | b"throw"),
+        }
+    }
+
+    /// R5: `) NOEXCEPT {` and `) GUARDED_BY(mu);`, the macros after a parameter list, among
+    /// the words that may stand there. The ranges of tokens to blank.
+    fn after_parameters(&self, i: usize) -> Vec<(usize, usize)> {
+        let mut found = Vec::new();
+        let Some(open) = self.partner[i].filter(|_| self.text(i) == b")") else { return found };
+        if !self.declares_parameters(open) {
+            return found;
+        }
+        let mut at = i + 1;
+        loop {
+            match self.text(at) {
+                b"const" | b"volatile" | b"override" | b"final" | b"&" => at += 1,
+                b"noexcept" | b"throw" => at = self.partner.get(at + 1).copied().flatten().unwrap_or(at) + 1,
+                _ => match self.macro_end(at) {
+                    Some(end) => {
+                        found.push((at, end));
+                        at = end + 1;
+                    }
+                    None => break,
+                },
+            }
+        }
+        // Only a body tells a definition from a statement; before the rest, so must the scope.
+        let stands = match self.text(at) {
+            b"{" | b"try" => true,
+            b":" => self.text(at + 1) != b":",
+            b"=" => self.scope[i].declarations && self.text(at + 1) != b"=",
+            b";" | b"[" | b"asm" | b"__asm__" | b"__attribute__" => self.scope[i].declarations,
+            b"-" => self.text(at + 1) == b">",
+            _ => false,
+        };
+        if !stands {
+            found.clear();
+        }
+        found
+    }
+
+    /// `void (*hook)() = NULL;`: with nothing in the last parentheses the C++ grammar takes the
+    /// line for an expression. Without all three pairs it is a pointer of the same name. The
+    /// tokens to blank.
+    fn empty_pointer(&self, i: usize) -> Option<[usize; 4]> {
+        if !(self.scope[i].declarations && self.text(i) == b"(" && self.text(i + 1) == b"*" && self.is_word(i.checked_sub(1)?)) {
             return None;
         }
-        let end = self.macro_end(i + 1)?;
-        (self.text(end + 1) == b"{").then_some((i + 1, end))
+        let close = self.partner[i]?;
+        let empty = self.text(close + 1) == b"(" && self.text(close + 2) == b")" && self.text(close + 3) == b"=";
+        (empty && self.is_word(close - 1)).then_some([i, close, close + 1, close + 2])
+    }
+
+    /// R7: `int count_ GUARDED_BY(mu);`, a macro's call between a variable's name and its end.
+    /// Outside a class, `int name FOO(void);` may declare `FOO` with a lowercase word before it,
+    /// so there the arguments must not look like parameters.
+    fn after_field(&self, i: usize) -> Option<(usize, usize)> {
+        let mut name = i.checked_sub(1)?;
+        // `int g_[4] GUARDED_BY(mu);`
+        while self.text(name) == b"]" {
+            let open = (name.saturating_sub(MAX_HEAD_TOKENS)..name).rev().find(|&j| self.text(j) == b"[")?;
+            name = open.checked_sub(1)?;
+        }
+        let mut before = name.checked_sub(1)?;
+        // `T* const a_`
+        while matches!(self.text(before), b"const" | b"volatile" | b"restrict") && before > 0 {
+            before -= 1;
+        }
+        let typed = matches!(self.text(before), b"*" | b"&" | b">") || self.is_word(before) && !is_qualifier(self.text(before));
+        let named = self.is_word(name) && !is_builtin_type(self.text(name)) && !is_qualifier(self.text(name)) && self.text(name) != b"operator";
+        if !(self.scope[i].declarations && named && typed && self.text(i + 1) == b"(") {
+            return None;
+        }
+        let end = self.macro_end(i)?;
+        let outside = self.scope[i].class.is_none();
+        if outside && (is_macro(self.text(name)) || self.text(name).starts_with(b"__") || !self.takes_values(i + 1)) {
+            return None;
+        }
+        matches!(self.text(end + 1), b";" | b"=" | b"{").then_some((i, end))
+    }
+
+    /// Whether the `(` at `open` holds something, and nothing written like a parameter:
+    /// `name OF((int))` wraps a list of them.
+    fn takes_values(&self, open: usize) -> bool {
+        let Some(close) = self.partner[open] else { return false };
+        let typed = |j: usize| self.is_word(j) && (self.is_word(j - 1) || matches!(self.text(j - 1), b"*" | b"&"));
+        close > open + 1 && !matches!(self.text(open + 1), b"void" | b"(") && !(open + 1..close.min(open + MAX_HEAD_TOKENS)).any(typed)
+    }
+
+    /// R6: `EXPORT template <class T>`: no type stands before these words. And
+    /// `if CONSTEXPR (`: nothing but the condition's parentheses can follow an `if`.
+    fn before_keyword(&self, i: usize) -> Option<(usize, usize)> {
+        if self.text(i.wrapping_sub(1)) == b"if" && is_macro(self.text(i)) && self.text(i + 1) == b"(" {
+            return Some((i, i));
+        }
+        if matches!(self.text(i.wrapping_sub(1)), b"<" | b"," | b"class" | b"struct" | b"union" | b"enum") {
+            return None;
+        }
+        let end = self.macro_end(i)?;
+        // A call above a definition is its own item, and stays.
+        if end != i && self.tokens.get(end + 1)?.line != self.tokens[end].line {
+            return None;
+        }
+        let opens = || self.is_word(end + 2) && matches!(self.text(end + 3), b"{" | b":");
+        match self.text(end + 1) {
+            b"template" | b"namespace" | b"typedef" | b"using" => true,
+            b"class" | b"struct" | b"union" | b"enum" => opens(),
+            _ => false,
+        }
+        .then_some((i, end))
+    }
+
+    /// Whether token `i` is a macro's name with nothing else on its line.
+    fn is_alone(&self, i: usize) -> bool {
+        is_macro(self.text(i)) && self.starts_line(i) && self.tokens.get(i + 1).is_none_or(|next| next.line != self.tokens[i].line)
+    }
+
+    /// The last token of the macro at `i` that R2 may blank: a name with nothing else on its
+    /// line, or a call on lines of its own, between declarations, whose arguments no parser can
+    /// read (`PRAGMA(diagnostic push)`: two words side by side; `HELPER(NE, !=)`: an operator
+    /// alone). Any other call stays.
+    fn lone_end(&self, i: usize) -> Option<usize> {
+        if self.is_alone(i) {
+            return Some(i);
+        }
+        if !(is_macro(self.text(i)) && self.starts_line(i) && self.scope.get(i)?.declarations && self.text(i + 1) == b"(") {
+            return None;
+        }
+        let close = self.partner[i + 1]?;
+        let ends_line = self.tokens.get(close + 1).is_none_or(|next| next.line != self.tokens[close].line);
+        let literal = |j: usize| self.tokens[j].what == Lexeme::Literal;
+        let end = close.min(i + MAX_HEAD_TOKENS);
+        // `HELPER(NE, !=)`: an operator and nothing else between two commas. In C there is no
+        // namespace to lose by it, and a file that opens `extern "C" {` under an `#ifdef` reads
+        // worse without the call.
+        let mut operator = false;
+        let bare_operator = self.cpp
+            && (i + 2..=end).any(|j| {
+                let ends = j == close || self.text(j) == b",";
+                let found = ends && operator;
+                let is_operator = matches!(self.text(j), [b] if b"=!<>+-*/%^|&~".contains(b));
+                operator = is_operator && (operator || j == i + 2 || self.text(j - 1) == b",");
+                found
+            });
+        // And MSVC's `warning(...)` pragma, wherever it is wrapped.
+        let unreadable =
+            self.text(i + 2) == b"warning" || bare_operator || (i + 3..end).any(|j| self.is_word(j - 1) && (self.is_word(j) || literal(j)));
+        (ends_line && unreadable && !self.is_constructor(i) && !matches!(self.text(close + 1), b";" | b"{")).then_some(close)
+    }
+
+    /// R2: lines holding only a macro, between two declarations. The ranges of tokens to blank.
+    /// A word that [`Code::declaration`] read as part of a head is that rule's to judge.
+    fn lone_macros(&self, claimed: &[bool]) -> Vec<(usize, usize)> {
+        let mut found = Vec::new();
+        let mut i = 0;
+        while i < self.tokens.len() {
+            let after_break = i == 0 || self.after_directive[i] || matches!(self.text(i - 1).last(), Some(b';' | b'{' | b'}' | b':'));
+            let mut lines = Vec::new();
+            while after_break && let Some(end) = self.lone_end(i) {
+                lines.push((i, end));
+                i = end + 1;
+            }
+            if lines.is_empty() {
+                i += 1;
+                continue;
+            }
+            // The last of several may belong to what follows: `FIRST\n(1)`, `VALUE\n;`.
+            if self.text(i).first().is_some_and(|b| b",;})=(+-*/%<>!&|^~?:.[]".contains(b)) {
+                lines.pop();
+            }
+            found.extend(lines.into_iter().filter(|&(first, _)| !claimed[first]));
+        }
+        found
     }
 }
 
-/// Overwrite with spaces the macros the grammar can't read past, by the rules R1 to R5 named
-/// on their matchers, so that what is around them still parses. Nothing moves.
-fn blank_macros(src: &[u8]) -> Cow<'_, [u8]> {
+/// A declaration's head, as [`Code::declaration`] read it.
+struct Declaration {
+    /// The ranges of tokens that are macros.
+    blanked: Vec<(usize, usize)>,
+    /// Its words: the type's, the macros' and the name.
+    words: Vec<usize>,
+    /// The token it stops at.
+    end: usize,
+}
+
+/// Words that start a statement, or otherwise can't be in a declaration's head.
+fn is_statement_word(word: &[u8]) -> bool {
+    matches!(
+        word,
+        b"return"
+            | b"else"
+            | b"do"
+            | b"case"
+            | b"goto"
+            | b"new"
+            | b"delete"
+            | b"throw"
+            | b"sizeof"
+            | b"if"
+            | b"for"
+            | b"while"
+            | b"switch"
+            | b"co_return"
+            | b"co_await"
+            | b"co_yield"
+    )
+}
+
+/// Whether a macro reads as saying how something is called, linked or compiled, not what type.
+fn is_modifier(word: &[u8]) -> bool {
+    let has = |part: &[u8]| word.windows(part.len()).any(|w| w == part);
+    matches!(word, b"WINAPI" | b"APIENTRY" | b"PASCAL" | b"CDECL" | b"NORETURN" | b"FAR" | b"NEAR")
+        || has(b"CALL")
+        || has(b"INLINE")
+        || is_export(word)
+}
+
+/// `FOO_API`, `DLLEXPORT`, `X_DLL`: the last `_`-separated word says so, which `DLLIST` and
+/// `API_STATE` do not.
+fn is_export(word: &[u8]) -> bool {
+    let last = word.rsplit(|&b| b == b'_').find(|part| !part.is_empty()).unwrap_or_default();
+    last.ends_with(b"API") || last.ends_with(b"EXPORT") || matches!(last, b"EXPORTS" | b"DLL" | b"VISIBLE" | b"VISIBILITY" | b"IMPORT")
+}
+
+/// Overwrite with spaces the macros the grammar can't read past, by the rules R1 to R6 named
+/// on their matchers, so that what is around them still parses. Nothing moves. A macro that may
+/// be a type, or a call, is left: a wrong blank loses a symbol, which is worse.
+fn blank_macros(src: &[u8], cpp: bool) -> Cow<'_, [u8]> {
     let all = lex(src);
-    let code = Code::new(src, &all);
+    let code = Code::new(src, &all, cpp);
     let mut blank: Vec<Range<usize>> = Vec::new();
     let mut tokens = |first: usize, last: usize| blank.push(code.tokens[first].start..code.tokens[last].end);
+    let mut claimed = vec![false; code.tokens.len()];
+    // Where the last head read ends: none starts inside it.
+    let mut read = 0;
     for i in 0..code.tokens.len() {
-        if let Some((first, last)) = code.after_class_key(i) {
+        if i >= read && code.starts_line(i) && code.is_word(i) {
+            if let Some(declaration) = code.declaration(i) {
+                for (first, last) in declaration.blanked {
+                    tokens(first, last);
+                }
+                for word in declaration.words {
+                    claimed[word] = true;
+                }
+                read = declaration.end;
+            }
+        }
+        for (first, last) in
+            code.after_class_key(i).into_iter().chain(code.before_keyword(i)).chain(code.after_parameters(i)).chain(code.after_field(i))
+        {
             tokens(first, last);
         }
-        if let Some((at, parentheses)) = code.before_type(i) {
+        for at in code.before_constructor(i) {
             tokens(at, at);
-            if let Some((open, close)) = parentheses {
-                tokens(open, open);
-                tokens(close, close);
-            }
+        }
+        for at in code.empty_pointer(i).into_iter().flatten() {
+            tokens(at, at);
         }
         if let Some(close) = code.around_type(i) {
             tokens(i, i + 1);
             tokens(close, close);
         }
-        if let Some((first, last)) = code.before_body(i) {
-            tokens(first, last);
-        }
     }
-    blank.extend(lone_macros(&code, &all));
+    for (first, last) in code.lone_macros(&claimed) {
+        tokens(first, last);
+    }
     if blank.is_empty() {
         return Cow::Borrowed(src);
     }
     let mut out = src.to_vec();
+    // Ranges from different rules may overlap; each byte is written once all the same.
+    blank.sort_by_key(|r| r.start);
+    let mut done = 0;
     for range in blank {
-        for b in &mut out[range] {
+        for b in &mut out[range.start.max(done)..range.end.max(done)] {
             if !matches!(*b, b'\n' | b'\r') {
                 *b = b' ';
             }
         }
+        done = done.max(range.end);
     }
     Cow::Owned(out)
-}
-
-/// R2: a line holding only a macro, between two declarations.
-fn lone_macros(code: &Code<'_>, all: &[Token]) -> Vec<Range<usize>> {
-    let src = code.src;
-    let mut found = Vec::new();
-    // The last token not blanked here, and the next of `code`'s tokens.
-    let mut before: Option<Token> = None;
-    let mut i = 0;
-    for &t in all {
-        if !matches!(t.what, Lexeme::Word | Lexeme::Punct | Lexeme::Literal) {
-            before = Some(t);
-            continue;
-        }
-        let alone = is_macro(&src[t.start..t.end]) && code.starts_line(i) && code.tokens.get(i + 1).is_none_or(|next| next.line != t.line);
-        let after_break = before.is_none_or(|p| match p.what {
-            Lexeme::Directive | Lexeme::BlockComment => true,
-            _ => matches!(src[p.end - 1], b';' | b'{' | b'}' | b':'),
-        });
-        let continued = code.text(i + 1).first().is_some_and(|b| b",;})=(+-*/%<>!&|^~?:.[]".contains(b));
-        if alone && after_break && !continued {
-            found.push(t.start..t.end);
-        } else {
-            before = Some(t);
-        }
-        i += 1;
-    }
-    found
 }
 
 #[cfg(test)]
@@ -1046,6 +1757,18 @@ mod tests {
         assert_eq!(symbols(src), ["variable fp", "function get", "function f", "variable a", "variable b", "function g"]);
         assert_eq!(symbols_in("a.c", "int (lua_gettop)(lua_State *L);\n"), ["function lua_gettop"]);
         assert_eq!(symbols_in("a.c", "LUA_API int (lua_gettop)(lua_State *L);\n"), ["function lua_gettop"]);
+    }
+
+    #[test]
+    fn a_parenthesized_name_after_a_macro_is_a_prototype_in_both_languages() {
+        let src = "LUA_API int (lua_gettop) (lua_State *L);\n";
+        for file in ["a.c", "a.h"] {
+            let index = index(file, src);
+            assert_eq!(symbols_in(file, src), ["function lua_gettop"]);
+            assert_eq!(index.nodes[0].signature, "LUA_API int (lua_gettop) (lua_State *L)");
+            let marks: Vec<Marks> = index.refs.iter().filter_map(Marks::from_raw_ref).collect();
+            assert!(marks.len() == 1 && marks[0].declaration);
+        }
     }
 
     #[test]
@@ -1267,7 +1990,7 @@ mod tests {
                 import("*", "a::b", None, 4),
                 import("f", "a::b", Some("f"), 5),
                 import("fs", "a::b", None, 6),
-                import("y", "x", Some("y"), 8),
+                import("y", "x@g#8", Some("y"), 8),
             ]
         );
     }
@@ -1298,6 +2021,7 @@ mod tests {
         assert_eq!(prepared("EXPORT int foo(void);"), "       int foo(void);");
         assert_eq!(prepared("static API const char *foo(void);"), "static     const char *foo(void);");
         assert_eq!(prepared("LUA_API int (lua_gettop) (lua_State *L);"), "        int  lua_gettop  (lua_State *L);");
+        assert_eq!(prepared("int (lua_gettop) (lua_State *L);"), "int (lua_gettop) (lua_State *L);");
         for kept in ["FILE *fp;", "BOOL foo(void);", "BOOL foo (void);", "HANDLE h;", "x = A B c;"] {
             assert_eq!(prepared(kept), kept);
         }
@@ -1315,7 +2039,8 @@ mod tests {
     fn r5_blanks_a_macro_before_a_body() {
         assert_eq!(prepared("void f() NOEXCEPT {}"), "void f()          {}");
         assert_eq!(prepared("void f() REQUIRES(mu) {}"), "void f()              {}");
-        for kept in ["void f() NOEXCEPT;", "void f() override {}"] {
+        assert_eq!(prepared("void f() NOEXCEPT;"), "void f()         ;");
+        for kept in ["x = f() NOEXCEPT;", "void f() override {}"] {
             assert_eq!(prepared(kept), kept);
         }
     }
@@ -1352,5 +2077,383 @@ mod tests {
     fn a_struct_in_an_alias_or_variable_is_not_named_under_it() {
         let src = "typedef struct Foo { struct In { int x; } i; } Bar;\nstruct S { struct T { int y; } t; } v;\n";
         assert_eq!(symbols(src), ["type_alias Bar", "struct Foo", "struct Foo::In", "variable v", "struct S", "struct S::T"]);
+    }
+
+    #[test]
+    fn r1_takes_a_forward_declaration_but_not_a_variable() {
+        assert_eq!(symbols("class MY_EXPORT Foo;\nstruct API_EXPORT Bar;\n"), ["class Foo", "struct Bar"]);
+        assert_eq!(marked("class MY_EXPORT Foo;\n", "declaration"), ["Foo"]);
+        assert_eq!(prepared("struct STAT st;"), "struct STAT st;");
+    }
+
+    #[test]
+    fn a_word_that_may_be_the_return_type_stays() {
+        let src = "DWORD\nhelper(int x)\n{ return x; }\nBOOL\nWINAPI\nOpenIt(int x) { return x; }\nDWORD\nhelper2(int x);\n";
+        for file in ["a.c", "a.cpp"] {
+            assert_eq!(symbols_in(file, src), ["function helper", "function OpenIt", "function helper2"]);
+        }
+        assert_eq!(signatures(src)[0], "DWORD helper(int x)");
+    }
+
+    #[test]
+    fn a_macro_is_blanked_only_where_a_type_is_left() {
+        let src = "static U32 const kPrime = 5;\nBYTE const *getp(void) { return 0; }\nU32 API get(void);\n";
+        assert_eq!(symbols_in("a.c", src), ["constant kPrime", "function getp", "function get"]);
+        assert_eq!(refs(src, EdgeKind::References), ["U32", "BYTE", "U32"]);
+        let class = "struct S {\n  T1 const& get() const { return x; }\n  BYTE const *raw();\n};\n";
+        assert_eq!(symbols(class), ["struct S", "method S::get", "method S::raw"]);
+        assert_eq!(signatures(class)[0], "struct S");
+        assert_eq!(prepared("int WINAPI f(void);"), "int        f(void);");
+        assert_eq!(prepared("API FILE *f(void);"), "    FILE *f(void);");
+    }
+
+    #[test]
+    fn macros_after_a_parameter_list_are_not_the_name() {
+        let src = "class M {\n  void a() EXCLUSIVE_LOCKS_REQUIRED(mutex_);\n  int b() GUARDED_BY(mu);\n  virtual void c() LOCKS(mu) = 0;\n  \
+                   M() NOEXC = default;\n  void d() ATTR = delete;\n  void e() const OVERRIDE_M override;\n  void f() ACQUIRE(mu) RELEASE(mu2);\n  \
+                   auto g() -> int;\n};\n";
+        assert_eq!(
+            symbols(src),
+            ["class M", "method M::a", "method M::b", "method M::c", "method M::M", "method M::d", "method M::e", "method M::f", "method M::g"]
+        );
+        let c = "void logc(const char *f, ...) PRINTF_FORMAT(1, 2);\nint plainc(int a) NOTHROW;\n";
+        assert_eq!(symbols_in("a.c", c), ["function logc", "function plainc"]);
+    }
+
+    #[test]
+    fn a_macro_call_of_its_own_stays_a_reference() {
+        let src = "DEFINE_int32(x, 1, \"h\")\nTEST(Foo, Bar) { run2(); }\nvoid f(int a) {\n  if (a) FOREACH(a, b) { run(2); }\n  ASSERT(a)\n  runx(a);\n}\n";
+        assert_eq!(symbols(src), ["function TEST(Foo, Bar)", "function f"]);
+        assert_eq!(refs(src, EdgeKind::Calls), ["run2", "FOREACH", "run", "ASSERT", "runx"]);
+        let in_c = index("a.c", "void f(int a) {\n  ASSERT(a)\n  runx(a);\n}\n").refs;
+        let calls: Vec<_> = in_c.iter().filter(|r| r.kind == EdgeKind::Calls).map(|r| r.name.as_str()).collect();
+        assert_eq!(calls, ["ASSERT", "runx"]);
+        let above = "void g() {\n  BEGIN(setup())\n  struct T { int x; };\n}\n";
+        assert_eq!(prepared(above), above);
+    }
+
+    #[test]
+    fn a_macro_before_a_class_or_template_never_names_a_symbol() {
+        let src = "namespace fmt {\n// Exports.\nFMT_BEGIN_EXPORT\n\ntemplate <typename T>\nclass facet {\n  virtual int put(int x) const;\n};\n\
+                   FMT_END_EXPORT\n}\nFMT_BEGIN_NAMESPACE\nFMT_EXPORT template <typename T> class store {\n  void clear() { if FMT_CONSTEXPR20 (T::v) {} }\n};\n\
+                   int after();\n";
+        assert_eq!(
+            symbols(src),
+            ["module fmt", "class fmt::facet", "method fmt::facet::put", "class store", "method store::clear", "function after"]
+        );
+        assert_eq!(
+            symbols("namespace n {\nEX template <typename T> class Tc { T t; };\nint after();\n}\n"),
+            ["module n", "class n::Tc", "function n::after"]
+        );
+    }
+
+    #[test]
+    fn a_macro_before_a_constructor_is_blanked() {
+        let src = "struct H {\n  int a;\n  CONSTX H(int n) : a(n) {}\n  CONSTX INLINE H() : a(0) {}\n  API ~H();\n  CONSTX operator bool() const;\n  CONSTX auto operator*() -> H& { return *this; }\n};\n";
+        assert_eq!(symbols(src), ["struct H", "method H::H", "method H::H", "method H::~H", "method H::operator bool", "method H::operator*"]);
+        assert_eq!(signatures(src)[1], "CONSTX H(int n)");
+    }
+
+    /// Five of these in a row cost gtest.h its `namespace testing`.
+    #[test]
+    fn a_macro_call_with_a_bare_operator_does_not_cost_the_namespace() {
+        for calls in ["HELPER_(NE, !=)\nHELPER_(LE, <=)\nHELPER_(LT, <)", "OP(+)", "OP(<<, shl)", "OP(int, *, mul)\nOP(int, &&, and)"] {
+            let src = format!("namespace n {{\nint a();\n{calls}\nint b();\nclass C {{ void m(); }};\n}}\nint after();\n");
+            let want = ["module n", "function n::a", "function n::b", "class n::C", "method n::C::m", "function after"];
+            assert_eq!(symbols(&src), want, "{calls}");
+        }
+        assert!(matches!(C.prepare(b"int a(void);\nOP(+)\nint b(void);\n"), Cow::Borrowed(_)));
+        // Operators with something to work on are read as they are.
+        for call in ["CHECK_(-1, a)", "CHECK_(&x)", "CHECK_(*p, !q)", "CHECK_(a, b < c)", "CHECK_(int*, T&)"] {
+            let src = format!("int a();\n{call}\nint b();\n");
+            assert!(matches!(CPP.prepare(src.as_bytes()), Cow::Borrowed(_)), "{call}");
+        }
+    }
+
+    #[test]
+    fn an_unreadable_pragma_does_not_cost_the_declarations_after_it() {
+        let src = "PRAGMA_CLANG(diagnostic error \"-Wreturn\")\nPRAGMA_MSVC(warning(push))\nenum class R { a, b };\nclass context;\n";
+        assert_eq!(symbols(src), ["enum R", "class context"]);
+        assert_eq!(prepared("REGISTER(a, b)\nint x;"), "REGISTER(a, b)\nint x;");
+    }
+
+    #[test]
+    fn a_doc_comment_reaches_past_a_blanked_line() {
+        let index = index("a.h", "/** D */\nEXPORT_API\nint foo2(int a);\n");
+        assert_eq!(index.nodes[0].doc.as_deref(), Some("D"));
+    }
+
+    #[test]
+    fn a_long_continued_define_is_read_once() {
+        let took = |lines: usize| {
+            let src = "#define M \\\n".to_string() + &"  x(); \\\n".repeat(lines) + "  y()\nint z;\n";
+            let run = || {
+                let start = std::time::Instant::now();
+                assert!(matches!(CPP.prepare(src.as_bytes()), Cow::Borrowed(_)));
+                start.elapsed()
+            };
+            (0..5).map(|_| run()).min().unwrap_or_default()
+        };
+        // Eight times the lines: linear work takes about 8 times as long, quadratic 64.
+        let (small, large) = (took(5_000), took(40_000));
+        assert!(large < small * 24, "{small:?} for 5,000 lines, {large:?} for 40,000");
+    }
+
+    #[test]
+    fn a_friend_belongs_to_the_namespace() {
+        let src = "namespace n { class Foo { friend Foo make(int); friend bool operator==(Foo a, Foo b) { return true; }\n\
+                   template <class T> friend void tf(T t); friend class Other; void go(); }; }\n";
+        assert_eq!(symbols(src), ["module n", "class n::Foo", "function n::make", "function n::operator==", "function n::tf", "method n::Foo::go"]);
+        assert_eq!(marked(src, "declaration"), ["make", "tf", "go"]);
+        assert_eq!(signatures(src)[2..5], ["friend Foo make(int)", "friend bool operator==(Foo a, Foo b)", "template <class T> friend void tf(T t)"]);
+        assert_eq!(symbols("class A { friend void f(); };\n"), ["class A", "function f"]);
+    }
+
+    #[test]
+    fn a_friend_with_a_qualified_name_is_no_symbol() {
+        for friend in [
+            "friend void a::helper();",
+            "friend void a::A::helper();",
+            "friend void ::helper();",
+            "friend T *Y::Nested::get(int);",
+            "friend a::A::A();",
+            "friend a::A::~A();",
+            "friend bool a::operator==(int, int);",
+            "template <class T> friend void a::B<T>::f(T);",
+        ] {
+            assert_eq!(
+                symbols(&format!("namespace b {{ class Y {{ {friend} int z(); }}; }}\n")),
+                ["module b", "class b::Y", "method b::Y::z"],
+                "{friend}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_function_on_a_namespace_is_no_method() {
+        assert_eq!(symbols("namespace a::b { void f(); }\nvoid a::b::f() {}\n").last().unwrap(), "function a::b::f");
+        assert_eq!(symbols("using namespace a;\nvoid a::f() {}\n"), ["function a::f"]);
+        assert_eq!(symbols("namespace c = a::b;\nvoid c::f() {}\n").last().unwrap(), "function c::f");
+        assert_eq!(symbols("void Foo::f() {}\n"), ["method Foo::f"]);
+        assert_eq!(symbols("namespace n { struct Foo { void f(); }; }\nvoid n::Foo::f() {}\n").last().unwrap(), "method n::Foo::f");
+    }
+
+    #[test]
+    fn a_macro_has_no_scope() {
+        for file in ["a.c", "a.h"] {
+            assert_eq!(symbols_in(file, "void f(void) {\n#define N 3\n  g(N);\n}\n"), ["function f", "macro N"]);
+        }
+        assert_eq!(symbols("struct S {\n#define S_MAX 1\n  int a;\n};\n"), ["struct S", "macro S_MAX"]);
+    }
+
+    #[test]
+    fn no_symbol_has_an_empty_name() {
+        for file in ["a.c", "a.h"] {
+            assert_eq!(symbols_in(file, "typedef struct { int x; } ;\nint after;\n"), ["variable after"]);
+        }
+    }
+
+    #[test]
+    fn references_come_from_the_declarator_they_are_in() {
+        let from = |src: &str| -> Vec<String> {
+            let refs = index("a.c", src).refs;
+            refs.iter().filter(|r| r.kind.is_reference()).map(|r| format!("{} {}", r.from, r.name)).collect()
+        };
+        assert_eq!(from("typedef struct { struct Foo *f; } Bar, *PBar;\n"), ["a.c::Bar Foo"]);
+        assert_eq!(from("int a = f(), b = g();\n"), ["a.c::a f", "a.c::b g"]);
+        assert_eq!(from("struct Foo x, y;\n"), ["a.c::x Foo", "a.c::y Foo"]);
+        assert_eq!(from("typedef struct Foo Bar, *PBar;\n"), ["a.c::Bar Foo", "a.c::PBar Foo"]);
+    }
+
+    #[test]
+    fn signatures_leave_out_every_body() {
+        assert_eq!(signatures("A::A() try : x(1) { m(); } catch (...) { int leaked; }\n"), ["A::A()"]);
+        assert_eq!(signatures("void A::f() try { m(); } catch (...) { }\n"), ["void A::f()"]);
+        assert_eq!(signatures("auto cmp = [](int a, int b) { int secret = a; return secret < b; };\n"), ["auto cmp = [](int a, int b)"]);
+        assert_eq!(signatures("Point p = Point{1, 2};\nint n = f(1);\n"), ["Point p = Point", "int n = f(1)"]);
+    }
+
+    #[test]
+    fn backslashes_in_an_include_are_slashes() {
+        assert_eq!(index("a.c", "#include \"sub\\w.h\"\n").refs[0].qualifier.as_deref(), Some("\"sub/w.h\""));
+    }
+
+    /// The time of the best of three runs of `run`.
+    fn best_of_three(run: impl Fn()) -> std::time::Duration {
+        let once = || {
+            let start = std::time::Instant::now();
+            run();
+            start.elapsed()
+        };
+        (0..3).map(|_| once()).min().unwrap()
+    }
+
+    /// Looking up from every node with `Node::parent` made these cubic. Four times the depth may
+    /// take four times as long, with room for noise, and not the sixteen of a quadratic walk.
+    #[test]
+    fn time_grows_with_the_depth_of_a_file_and_no_faster() {
+        let sum = |n: usize| format!("int s(void) {{ return {}; }}\n", vec!["g(1)"; n].join(" + "));
+        let chain = |n: usize| format!("void f(int a) {{ {} g(); }}\n", "if (a) g(); else ".repeat(n));
+        let blocks = |n: usize| format!("void f(int a) {{ {} T t; g(); {} }}\n", "{ g(); ".repeat(n), "}".repeat(n));
+        let lambdas = |n: usize| format!("void f() {{ {} g(); {} }}\n", "h([&] { ".repeat(n), "});".repeat(n));
+        let shapes: [(&str, &dyn Fn(usize) -> String); 4] = [("sum", &sum), ("else if", &chain), ("blocks", &blocks), ("lambdas", &lambdas)];
+        for (name, make) in shapes {
+            let (small, large) = (make(400), make(1600));
+            assert_eq!(symbols(&large).len(), 1, "{name}");
+            let (few, many) = (best_of_three(|| drop(symbols(&small))), best_of_three(|| drop(symbols(&large))));
+            assert!(many < few * 10, "{name}: {few:?} for 400 and {many:?} for 1,600");
+        }
+        let spaces = format!("{}int x;{}\n", "namespace n { ".repeat(1000), "}".repeat(1000));
+        assert_eq!(symbols(&spaces).len(), 1001);
+    }
+
+    /// Every file kind, since the C grammar and the C++ one read these differently.
+    fn in_each(src: &str, expected: &[&str]) {
+        for file in ["a.c", "a.h", "a.cpp"] {
+            assert_eq!(symbols_in(file, src), expected, "{file}: {src}");
+        }
+    }
+
+    #[test]
+    fn a_lone_macro_and_a_lone_type_are_told_apart() {
+        let definitions = [
+            "FORCE_INLINE_TEMPLATE\nU32 f(int a)\n{ return 1; }\n",
+            "MAC_A\nMAC_B\nU32 f(int a) { return 1; }\n",
+            "MAC_A\nstatic U32 f(int a) { return 1; }\n",
+            "static MAC_A\nU32 f(int a) { return 1; }\n",
+            "DWORD\nf(int x)\n{ return x; }\n",
+            "BOOL\nWINAPI\nf(int x) { return x; }\n",
+            "static\nDWORD\nf(void) { return 0; }\n",
+            "MAC_A\nDWORD\nWINAPI\nf(int x) { return x; }\n",
+            "MAC_A(2)\nU32 f(int a) { return 1; }\n",
+        ];
+        for src in definitions {
+            in_each(src, &["function f"]);
+            let prototype = format!("{};\n", &src[..src.find('{').unwrap_or(0)].trim_end());
+            in_each(&prototype, &["function f"]);
+        }
+        in_each("MAC_A\nint x;\nDWORD\ny;\n", &["variable x", "variable y"]);
+        assert_eq!(signatures("MAC_A\nU32 f(int a);\n"), ["U32 f(int a)"]);
+    }
+
+    #[test]
+    fn a_macro_call_before_a_name_is_not_the_name() {
+        let src = "JEM_EXPORT size_t JEM_NOTHROW\nJEM_ATTR(pure)\nna(size_t size, int flags) {\n  size_t u = 1;\n  return u;\n}\n\
+                   void JEM_NOTHROW *\nJEM_ATTR(malloc) JEM_SIZE(1)\nva(size_t size) { return 0; }\n";
+        in_each(src, &["function na", "function va"]);
+        assert_eq!(signatures(src)[0], "JEM_EXPORT size_t JEM_NOTHROW JEM_ATTR(pure) na(size_t size, int flags)");
+    }
+
+    #[test]
+    fn a_function_pointer_after_a_macro_is_named_by_itself() {
+        let src = "JEM_EXPORT\nvoid (*hook)() = NULL;\nJEM_EXPORT void (*hook2)(void) = NULL;\nAPI_X\nchar (*hook3)(int);\n";
+        in_each(src, &["variable hook", "variable hook2", "variable hook3"]);
+        in_each("void (*hook)() = NULL;\nint (**deep)() = 0;\n", &["variable hook", "variable deep"]);
+        assert_eq!(signatures("void (*hook)() = NULL;\n"), ["void (*hook)() = NULL"]);
+    }
+
+    #[test]
+    fn a_constructor_with_its_macro_on_the_next_line_keeps_its_class() {
+        for annotation in ["NOEXCEPT {}", "noexcept;", "MY_NOEXCEPT\n      : a_(1) {}", "ATTR(x) {}"] {
+            let src = format!("class RGB {{\n public:\n  RGB(const RGB &o)\n      {annotation}\n  void after();\n}};\n");
+            assert_eq!(symbols(&src), ["class RGB", "method RGB::RGB", "method RGB::after"], "{src}");
+        }
+    }
+
+    #[test]
+    fn only_a_whole_last_word_says_a_class_is_exported() {
+        let src = "struct DLLIST head;\nstruct API_STATE st;\nstruct S { struct API_ARGS args; };\n";
+        in_each(src, &["variable head", "variable st", "struct S"]);
+        for export in ["API", "FOO_API", "DLLEXPORT", "X_DLL", "LIB_EXPORTS"] {
+            assert_eq!(symbols(&format!("struct {export} Fwd;\n")), ["struct Fwd"], "{export}");
+        }
+    }
+
+    #[test]
+    fn a_member_after_macro_calls_starts_where_it_does() {
+        let src = "class W {\n  Q_OBJECT\n  Q_DISABLE_COPY(W)\n  Q_PROPERTY(QString title READ title)\n  /// Doc\n  Q_INVOKABLE void go();\n};\n";
+        assert_eq!(symbols(src), ["class W", "method W::go"]);
+        assert_eq!(signatures(src)[1], "Q_INVOKABLE void go()");
+        assert_eq!(index("a.cpp", src).nodes[1].span.start_line, 6);
+    }
+
+    #[test]
+    fn annotations_in_a_class_with_parentheses_in_its_head_name_nothing() {
+        for head in ["struct alignas(64) Foo", "struct __attribute__((packed)) Foo", "struct __declspec(dllexport) Foo"] {
+            let src = format!("{head} {{\n  void a() REQUIRES(mu);\n  int count_ GUARDED_BY(mu);\n  int *p_ PT_GUARDED_BY(mu) = nullptr;\n}};\n");
+            assert_eq!(symbols(&src), ["struct Foo", "method Foo::a"], "{src}");
+        }
+    }
+
+    #[test]
+    fn an_annotation_after_a_variable_names_nothing() {
+        let fields = "class A {\n  T* const a_ GUARDED_BY(mu);\n  T* b_ GUARDED_BY(mu);\n  const T* const c_ PT_GUARDED_BY(mu);\n  T* const d_;\n  \
+                      std::map<int, T> e_ GUARDED_BY(mu);\n  int f_ GUARDED_BY(mu) = 0;\n  int g_[4] GUARDED_BY(mu);\n  T& h_ GUARDED_BY(mu);\n  \
+                      mutable int i_ GUARDED_BY(mu){0};\n  int m_[2][3] GUARDED_BY(mu);\n  void z();\n};\n";
+        assert_eq!(symbols(fields), ["class A", "method A::z"]);
+        let file = "static T* const j GUARDED_BY(mu) = 0;\nint k GUARDED_BY(mu);\nint l[4] GUARDED_BY(mu);\n";
+        in_each(file, &["constant j", "variable k", "variable l"]);
+        in_each("local void reset OF((state_t));\n", &["function reset"]);
+        // These declare the function.
+        in_each("int zcall FOO(void);\nint __fast BAR(x);\nlocal int BAZ(int a);\n", &["function FOO", "function BAR", "function BAZ"]);
+    }
+
+    #[test]
+    fn each_branch_of_an_if_starts_with_the_same_braces_open() {
+        let after = "DWORD\nhelper(int x)\n{ return x; }\nvoid logc(const char *f) NOTHROW;\n";
+        let flat = "void f(int a) {\n#ifdef X\n  if (a) {\n#elif Y\n  while (a) {\n#else\n  if (!a) {\n#endif\n  }\n}\n";
+        let nested = "void f(int a) {\n#ifdef X\n  if (a) {\n#else\n#  ifdef Y\n  while (a) {\n#  else\n  do {\n#  endif\n#endif\n  }\n}\n";
+        // The grammar loses `f` itself; what follows must not depend on the braces in it.
+        for branches in [flat, nested] {
+            let found = symbols(&format!("{branches}{after}"));
+            assert!(found.ends_with(&["function helper".to_string(), "function logc".to_string()]), "{found:?}");
+        }
+        let signature_per_branch = "#ifdef X\nstatic T_RET T_CALL run(void *p)\n#else\nstatic unsigned run(void *p)\n#endif\n{ return 0; }\n";
+        for file in ["a.c", "a.cpp"] {
+            let found = symbols_in(file, signature_per_branch);
+            assert!(!found.is_empty() && found.iter().all(|f| f == "function run"), "{found:?}");
+        }
+    }
+
+    #[test]
+    fn a_function_spelled_like_a_macro_keeps_its_name() {
+        for src in ["DWORD\nGET_ID(void)\n{ return 1; }\n", "DWORD\nGET_ID(int x)\n{ return x; }\n", "static MAC_A\nU32 GET_ID(char *p);\n"] {
+            in_each(src, &["function GET_ID"]);
+        }
+    }
+
+    #[test]
+    fn a_calling_convention_before_a_qualified_name_is_not_its_scope() {
+        let src = "int WINAPI Foo::bar(int x) { return x; }\nint STDCALL Foo::baz(int x) { return x; }\n\
+                   void CALLBACK ns::Win::proc(int x) {}\nBOOL\nAPIENTRY\nFoo::qux() { return 1; }\n";
+        assert_eq!(symbols(src), ["method Foo::bar", "method Foo::baz", "method ns::Win::proc", "method Foo::qux"]);
+    }
+
+    #[test]
+    fn a_macro_call_after_a_lone_macro_loses_nothing() {
+        let src = "BEGIN_NS\nDEFINE_int32(x, 1, \"h\")\nTEST(Foo, Bar) { run2(); }\n";
+        assert_eq!(symbols(src), ["function TEST(Foo, Bar)"]);
+        assert_eq!(refs(src, EdgeKind::Calls), ["run2"]);
+        assert_eq!(symbols("MAC_A\nMAC_B\nDEFINE_X(y, 2)\nTEST_F(Foo, Baz) {}\n"), ["function TEST_F(Foo, Baz)"]);
+    }
+
+    #[test]
+    fn macros_that_wrap_or_make_names_are_read_past() {
+        // zlib's prototypes for old compilers, and its tables.
+        in_each("int ZEXPORT deflate OF((z_streamp s, int flush));\n", &["function deflate"]);
+        in_each("local void reset _Z_OF((int s))\n{ }\n", &["function reset"]);
+        assert!(symbols("local z_t FAR TABLE(N)[4][256];\nlocal int f(void) { return 0; }\n").contains(&"function f".to_string()));
+        in_each("void g(void) {\n  TAIL return;\n}\n", &["function g"]);
+        assert_eq!(symbols("int RUN_ALL() MUST_USE;\n"), ["function RUN_ALL"]);
+        assert_eq!(symbols("inline ns::json LITERAL_OPERATOR(_json)(const char *s) { return 0; }\n"), ["function LITERAL_OPERATOR"]);
+    }
+
+    #[test]
+    fn a_class_with_an_attribute_after_its_export_macro_closes_no_namespace() {
+        for head in ["class API_ [[nodiscard]] Foo {", "struct API_ [[nodiscard]] [[deprecated(\"x\")]] Foo : public Base {"] {
+            let src = format!("namespace n {{\n{head}\n public:\n  void a();\n}};\nstruct After {{}};\n}}\n");
+            let found = symbols(&src);
+            assert!(found.ends_with(&["method n::Foo::a".to_string(), "struct n::After".to_string()]), "{found:?}");
+        }
     }
 }

@@ -1,7 +1,9 @@
 //! Symbols by name.
 
+use std::collections::HashSet;
+
 use crate::model::{Node, NodeKind};
-use crate::query::{Budget, Page, Paged, take_symbol_row};
+use crate::query::{Budget, MAX_EDGES, Page, Paged, take_symbol_row};
 use crate::savings::Tokenizer;
 use crate::store::{NodeEntry, Store};
 use crate::{Error, Result};
@@ -88,12 +90,19 @@ pub fn search(
     }
     let offset = page.offset()?;
     let pattern_lower = pattern.to_lowercase();
+    // What a lookup by a qualified name finds is an exact match here too: a C++ definition
+    // written `Foo::bar` under `using namespace ns` is `ns::Foo::bar`, which only pairing it with
+    // its declaration tells. `nodes_named` pairs no more than that name can mean.
+    let mut named = HashSet::new();
+    if pattern.contains("::") {
+        named.extend(store.nodes_named(pattern, None, MAX_EDGES)?.into_iter().map(|n| n.id));
+    }
     let mut matches: Vec<(Tier, Key)> = Vec::new();
     store.scan_nodes(&mut |entry| {
         let n = entry.node;
         if kind.is_none_or(|want| n.kind == want)
             && path_prefix.is_none_or(|prefix| n.file.starts_with(prefix))
-            && let Some(t) = tier(pattern, &pattern_lower, entry)
+            && let Some(t) = if named.contains(&n.id) { Some(Tier::Exact) } else { tier(pattern, &pattern_lower, entry) }
         {
             matches.push((t, Key { id: n.id.clone(), qual_name: n.qual_name.clone() }));
         }

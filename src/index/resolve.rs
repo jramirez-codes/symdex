@@ -43,6 +43,7 @@ mod c;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{PoisonError, RwLock};
 
 use rayon::prelude::*;
@@ -54,7 +55,7 @@ pub use c::visibility_changed;
 /// Bump when resolution changes (which edges a reference makes, or their confidence): the
 /// snapshot records the version its edges were resolved by, and edges from another version
 /// are all resolved again, since an incremental resolve would keep the old ones it didn't touch.
-pub const RESOLVER_VERSION: u32 = 2;
+pub const RESOLVER_VERSION: u32 = 4;
 
 /// Found through one of the file's imports, or a path naming the module file.
 pub const CONFIDENCE_IMPORT: f32 = 1.0;
@@ -83,6 +84,7 @@ pub const MAX_CANDIDATES: usize = 5;
 const SELF_QUALIFIERS: [&str; 6] = ["Self", "self", "this", "cls", "crate", "super"];
 
 /// What resolution reads of a node, borrowed from a [`NodeKey`] or a [`Node`].
+#[derive(Clone, Copy)]
 struct Key<'a> {
     id: &'a str,
     kind: NodeKind,
@@ -104,7 +106,7 @@ pub fn resolve(nodes: &[NodeKey], refs: &[RawRef], langs: &Languages) -> Vec<Edg
     let marks = |id: &str| marks.get(id).copied().unwrap_or_default();
     let keys: Vec<Key> =
         nodes.iter().map(|n| Key { id: &n.id, kind: n.kind, name: &n.name, qual_name: &n.qual_name, file: &n.file, marks: marks(&n.id) }).collect();
-    resolve_all(&keys, refs, langs, &[])
+    resolve_all(&keys, refs, langs, &[], &[])
 }
 
 /// [`resolve`] for the repository at `root`: Go imports also resolve through its go.mod files.
@@ -114,7 +116,7 @@ pub fn resolve_at(root: &Path, nodes: &[NodeKey], refs: &[RawRef], langs: &Langu
     let keys: Vec<Key> =
         nodes.iter().map(|n| Key { id: &n.id, kind: n.kind, name: &n.name, qual_name: &n.qual_name, file: &n.file, marks: marks(&n.id) }).collect();
     let modules = go_modules(root, keys.iter().map(|k| k.file).chain(refs.iter().map(|r| r.file.as_str())));
-    resolve_all(&keys, refs, langs, &modules)
+    resolve_all(&keys, refs, langs, &modules, &[])
 }
 
 /// The Go modules (directory, module path) of the repository at `root` whose files with nodes or
@@ -125,9 +127,38 @@ pub fn go_modules<'f>(root: &Path, files: impl IntoIterator<Item = &'f str>) -> 
 }
 
 /// [`resolve`] over borrowed nodes: every reference but the imports.
-fn resolve_all(keys: &[Key], refs: &[RawRef], langs: &Languages, go_modules: &[(String, String)]) -> Vec<Edge> {
+fn resolve_all(keys: &[Key], refs: &[RawRef], langs: &Languages, go_modules: &[(String, String)], c_files: &[String]) -> Vec<Edge> {
     let selected: Vec<&RawRef> = refs.iter().filter(|r| r.kind.is_reference()).collect();
-    Resolver::new(keys, refs, langs, go_modules).edges(&selected)
+    let paired = c::pairings(keys, refs.iter(), c_files, None).0;
+    Resolver::new(&renamed(keys, &paired), refs, langs, go_modules, c_files, &paired).edges(&selected)
+}
+
+/// `keys` with each out-of-line C++ definition under the name it was paired to.
+fn renamed<'a>(keys: &[Key<'a>], paired: &'a HashMap<String, String>) -> Vec<Key<'a>> {
+    keys.iter().map(|&k| Key { qual_name: paired.get(k.id).map_or(k.qual_name, String::as_str), ..k }).collect()
+}
+
+/// The qualified name each out-of-line C or C++ definition among `nodes` (each with its marks)
+/// defines, by node id, where it isn't the node's own: the resolver's pairing, for name
+/// lookups. Only the nodes whose ids are in `only` are paired, among all of `nodes`. `refs` holds
+/// the imports, and `c_files` lists the indexed C and C++ files. Also how many files' includes
+/// were walked.
+pub fn pairings<'a>(
+    nodes: &[(&'a Node, Marks)],
+    only: &HashSet<&str>,
+    refs: impl Iterator<Item = &'a RawRef>,
+    c_files: &'a [String],
+) -> (HashMap<String, String>, usize) {
+    let keys: Vec<Key> =
+        nodes.iter().map(|&(n, marks)| Key { id: &n.id, kind: n.kind, name: &n.name, qual_name: &n.qual_name, file: &n.file, marks }).collect();
+    c::pairings(&keys, refs, c_files, Some(only))
+}
+
+pub use c::settle_kinds;
+
+/// The paths among `files` that are C or C++: an `#include` may name one with no symbols.
+pub fn c_family_files<'a>(files: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    files.into_iter().filter(|f| c::is_c_file(f)).map(str::to_string).collect()
 }
 
 /// Where an edge goes in the output: by `from`, `to`, then kind name.
@@ -149,6 +180,8 @@ pub struct Changes {
     /// The Go modules to resolve Go imports through ([`go_modules`]); a change to them since the
     /// edges were resolved sets `full`.
     pub go_modules: Vec<(String, String)>,
+    /// Every indexed C and C++ file, those with no nodes or references too.
+    pub c_files: Vec<String>,
 }
 
 /// The edges for the index `nodes` and `refs` after a change described by `changes`, given
@@ -178,7 +211,7 @@ pub fn resolve_changed(nodes: &[Node], refs: &[RawRef], old: Vec<Edge>, changes:
     let keys: Vec<Key> =
         nodes.iter().map(|n| Key { id: &n.id, kind: n.kind, name: &n.name, qual_name: &n.qual_name, file: &n.file, marks: marks(&n.id) }).collect();
     if changes.full {
-        return resolve_all(&keys, refs, langs, &changes.go_modules);
+        return resolve_all(&keys, refs, langs, &changes.go_modules, &changes.c_files);
     }
 
     // The files that import a changed name.
@@ -189,8 +222,35 @@ pub fn resolve_changed(nodes: &[Node], refs: &[RawRef], old: Vec<Edge>, changes:
         .collect();
     let references = || refs.iter().filter(|r| r.kind.is_reference());
     let current_froms: HashSet<&str> = references().map(|r| r.from.as_str()).collect();
+    let aliases: HashMap<&str, &str> =
+        keys.iter().filter(|k| k.kind == NodeKind::TypeAlias && c::is_c_file(k.file)).map(|k| (k.id, k.name)).collect();
+    let mut leads: HashMap<&str, Vec<&str>> = HashMap::new();
+    for r in refs.iter().filter(|r| r.kind == EdgeKind::References) {
+        if let Some(&alias) = aliases.get(r.from.as_str()) {
+            leads.entry(&r.name).or_default().push(alias);
+        }
+    }
+    let mut names: HashSet<&str> = changes.names.iter().map(String::as_str).collect();
+    let mut queue: Vec<&str> = names.iter().copied().collect();
+    while let Some(name) = queue.pop() {
+        for &alias in leads.get(name).into_iter().flatten() {
+            if names.insert(alias) {
+                queue.push(alias);
+            }
+        }
+    }
+    // In C and C++ a changed name can also change what another node is paired to, or whether a
+    // reference is inside a class, when it names one of the scopes around that node.
+    // (`TEST_F(Fixture, Name)` is in the scope `Fixture`).
+    let scoped = |qual_name: &str| {
+        let changed = |s: &str| names.contains(s.trim());
+        qual_name.split("::").any(|s| changed(s.split('#').next().unwrap_or(s)) || s.contains('(') && s.split(['(', ',', ')']).any(changed))
+    };
+    let renamed_too: HashSet<&str> = keys.iter().filter(|k| c::is_c_file(k.file) && scoped(k.qual_name)).map(|k| k.name).collect();
+    let in_scope =
+        |r: &RawRef| c::is_c_file(&r.file) && (renamed_too.contains(r.name.as_str()) || r.from.strip_prefix(r.file.as_str()).is_some_and(scoped));
     let mut dirty: HashSet<&str> = references()
-        .filter(|r| changes.files.contains(&r.file) || changes.names.contains(&r.name) || import_hit.contains(r.file.as_str()))
+        .filter(|r| changes.files.contains(&r.file) || changes.names.contains(&r.name) || import_hit.contains(r.file.as_str()) || in_scope(r))
         .map(|r| r.from.as_str())
         .collect();
     let node_files: HashMap<&str, &str> = keys.iter().map(|n| (n.id, n.file)).collect();
@@ -202,7 +262,12 @@ pub fn resolve_changed(nodes: &[Node], refs: &[RawRef], old: Vec<Edge>, changes:
     );
 
     let selected: Vec<&RawRef> = references().filter(|r| dirty.contains(r.from.as_str())).collect();
-    let mut edges = if selected.is_empty() { Vec::new() } else { Resolver::new(&keys, refs, langs, &changes.go_modules).edges(&selected) };
+    let mut edges = if selected.is_empty() {
+        Vec::new()
+    } else {
+        let paired = c::pairings(&keys, refs.iter(), &changes.c_files, None).0;
+        Resolver::new(&renamed(&keys, &paired), refs, langs, &changes.go_modules, &changes.c_files, &paired).edges(&selected)
+    };
     // The kept and the new edges have disjoint `from`s, so they never collide.
     edges.extend(old.into_iter().filter(|e| !dirty.contains(e.from.as_str()) && current_froms.contains(e.from.as_str())));
     edges.sort_by(|a, b| order(a).cmp(&order(b)));
@@ -290,10 +355,27 @@ struct Resolver<'a> {
     imports: HashMap<&'a str, Vec<FileImport>>,
     /// `(from, module)` → the module's files.
     modules: RwLock<HashMap<(String, String), Vec<String>>>,
+    /// C++ out-of-line definitions' paired names, by node id.
+    paired: &'a HashMap<String, String>,
+    /// The kind of every C and C++ node, by id.
+    kinds: HashMap<&'a str, NodeKind>,
+    /// What each C and C++ type alias names, by the alias's id.
+    aliased: HashMap<&'a str, Vec<&'a RawRef>>,
+    /// The candidates of each name C and C++ refer to, by reference kind and name.
+    pools: RwLock<HashMap<(&'static str, String), c::SharedPool<'a>>>,
+    /// How many candidates were looked through: what tests of speed count.
+    work: AtomicUsize,
 }
 
 impl<'a> Resolver<'a> {
-    fn new(nodes: &'a [Key<'a>], refs: &'a [RawRef], langs: &'a Languages, go_modules: &[(String, String)]) -> Self {
+    fn new(
+        nodes: &'a [Key<'a>],
+        refs: &'a [RawRef],
+        langs: &'a Languages,
+        go_modules: &[(String, String)],
+        c_files: &[String],
+        paired: &'a HashMap<String, String>,
+    ) -> Self {
         let mut file_langs: HashMap<&'a str, (Option<&'a dyn Language>, Family)> = HashMap::new();
         for file in nodes.iter().map(|n| n.file).chain(refs.iter().map(|r| r.file.as_str())) {
             file_langs.entry(file).or_insert_with(|| {
@@ -318,11 +400,31 @@ impl<'a> Resolver<'a> {
                 imports.entry(&r.file).or_default().push(import.into());
             }
         }
-        let mut files = FileSet::new(nodes.iter().map(|n| n.file).chain(refs.iter().map(|r| r.file.as_str())));
+        let indexed = nodes.iter().map(|n| n.file).chain(refs.iter().map(|r| r.file.as_str()));
+        let mut files = FileSet::new(indexed.chain(c_files.iter().map(String::as_str)));
         if !go_modules.is_empty() {
             files = files.with_go_modules(go_modules.to_vec());
         }
-        Resolver { langs, files, file_langs, by_name, by_qual_name, imports, modules: RwLock::default() }
+        let c_nodes = || nodes.iter().filter(|n| file_langs[n.file].1 == Some(c::FAMILY));
+        let kinds: HashMap<&str, NodeKind> = c_nodes().map(|n| (n.id, n.kind)).collect();
+        let mut aliased: HashMap<&str, Vec<&RawRef>> = HashMap::new();
+        for r in refs.iter().filter(|r| r.kind == EdgeKind::References && kinds.get(r.from.as_str()) == Some(&NodeKind::TypeAlias)) {
+            aliased.entry(&r.from).or_default().push(r);
+        }
+        Resolver {
+            langs,
+            files,
+            file_langs,
+            by_name,
+            by_qual_name,
+            imports,
+            modules: RwLock::default(),
+            paired,
+            kinds,
+            aliased,
+            pools: RwLock::default(),
+            work: AtomicUsize::new(0),
+        }
     }
 
     /// The edges `refs` make, resolved in parallel: one per (from, to, kind), in that order, with
@@ -339,8 +441,14 @@ impl<'a> Resolver<'a> {
             c_files.entry(&r.file).or_default().push(r);
         }
         let mut found: Vec<(&str, &str, EdgeKind, f32)> = refs.par_iter().flat_map_iter(|&r| edges_of(r, self.targets(r))).collect();
+        // Each file's direct includes are worked out once, for every view.
+        let includes = (!c_files.is_empty()).then(|| {
+            let known: HashSet<&str> = self.file_langs.keys().copied().collect();
+            let imports = self.imports.iter().flat_map(|(&file, imports)| imports.iter().map(move |i| (file, &i.import)));
+            c::Includes::new(imports, &known, &self.files)
+        });
         found.par_extend(c_files.par_iter().flat_map_iter(|(file, refs)| {
-            let view = c::View::new(self, file);
+            let view = c::View::new(self, includes.as_ref().expect("built when there are C files"), file);
             refs.iter().flat_map(|&r| edges_of(r, view.targets(r))).collect::<Vec<_>>()
         }));
         let mut edges: BTreeMap<(&str, &str, &str), (EdgeKind, f32)> = BTreeMap::new();
@@ -349,6 +457,11 @@ impl<'a> Resolver<'a> {
             edge.1 = edge.1.max(confidence);
         }
         edges.into_iter().map(|((from, to, _), (kind, confidence))| Edge { kind, from: from.to_string(), to: to.to_string(), confidence }).collect()
+    }
+
+    /// Count `n` candidates looked through.
+    fn count(&self, n: usize) {
+        self.work.fetch_add(n, Ordering::Relaxed);
     }
 
     fn lang(&self, file: &str) -> Option<&'a dyn Language> {
@@ -519,7 +632,7 @@ impl<'a> Resolver<'a> {
             {
                 return found;
             }
-            let mut globbed = Vec::new();
+            let mut globbed: Vec<&'a Key<'a>> = Vec::new();
             for import in imports.iter().map(|i| &i.import).filter(|i| i.is_glob()) {
                 let files = self.module_files(lang, &r.file, &import.module);
                 globbed.extend(self.qualified_in(r, &r.name, &files));

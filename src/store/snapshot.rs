@@ -90,7 +90,7 @@ impl SnapshotStore {
     }
 
     /// Run `f` on the loaded index. No I/O: see [`Store::sync`].
-    fn read<T>(&self, f: impl FnOnce(&MemIndex) -> T) -> Result<T> {
+    pub(super) fn read<T>(&self, f: impl FnOnce(&MemIndex) -> T) -> Result<T> {
         Ok(f(&self.state.borrow().index))
     }
 
@@ -250,6 +250,10 @@ impl Store for SnapshotStore {
 
     fn marks(&self, id: &str) -> Result<Marks> {
         self.read(|m| m.marks(id))
+    }
+
+    fn pairings(&self, nodes: &[Node]) -> Result<HashMap<String, String>> {
+        self.read(|index| index.pairings(&nodes.iter().collect::<Vec<_>>()))
     }
 
     fn nodes_named(&self, name: &str, file: Option<&str>, limit: usize) -> Result<Vec<Node>> {
