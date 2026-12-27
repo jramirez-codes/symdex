@@ -1103,11 +1103,15 @@ mod tests {
     struct Repo {
         nodes: Vec<Node>,
         refs: Vec<RawRef>,
+        /// How many nodes there are of an id without its ordinal.
+        named: HashMap<String, usize>,
     }
 
     impl Repo {
         fn add(mut self, file: &str, qual_name: &str, kind: NodeKind, marks: Marks) -> Repo {
-            let n = self.nodes.iter().filter(|n| n.file == file && n.qual_name == qual_name).count();
+            let count = self.named.entry(node_id(file, qual_name, 0)).or_default();
+            let n = *count;
+            *count += 1;
             let node = Node {
                 id: node_id(file, qual_name, n),
                 kind,
