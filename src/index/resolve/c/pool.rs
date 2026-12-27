@@ -5,6 +5,7 @@
 //! only asks for the ones it can name: by qualified name, or in the files it sees.
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 use super::super::Key;
@@ -23,11 +24,20 @@ pub struct Pool<'a> {
     pub callable: bool,
     /// The files with a `static` function of this name: only those that see them can.
     pub internal_callables: HashSet<&'a str>,
+    /// The source files with a macro of this name ([`is_source_macro`]).
+    pub source_macros: HashSet<&'a str>,
     pub has_types: bool,
 }
 
 pub fn is_callable(kind: NodeKind) -> bool {
     matches!(kind, NodeKind::Function | NodeKind::Method | NodeKind::Macro)
+}
+
+/// Whether `n` is a macro defined in a source file, which holds in that file, what includes it and
+/// what it includes, and nowhere else.
+pub fn is_source_macro(n: &Key) -> bool {
+    n.kind == NodeKind::Macro
+        && Path::new(n.file).extension().is_some_and(|e| ["c", "cc", "cpp", "cxx", "c++"].iter().any(|s| e.eq_ignore_ascii_case(s)))
 }
 
 /// Some of a name's nodes.
@@ -70,11 +80,12 @@ impl<'a> Pool<'a> {
         for &node in &nodes {
             by_qual.entry(node.qual_name).or_default().push(node);
         }
-        let callable = nodes.iter().any(|n| is_callable(n.kind) && !n.marks.internal);
+        let callable = nodes.iter().any(|n| is_callable(n.kind) && !n.marks.internal && !is_source_macro(n));
         let internal_callables = nodes.iter().filter(|n| is_callable(n.kind) && n.marks.internal).map(|n| n.file).collect();
+        let source_macros = nodes.iter().filter(|n| is_source_macro(n)).map(|n| n.file).collect();
         let has_types = nodes.iter().any(|n| !is_callable(n.kind));
         let by_qual = groups(by_qual);
-        Pool { all: Group::new(nodes), by_qual, by_suffix: OnceLock::new(), callable, internal_callables, has_types }
+        Pool { all: Group::new(nodes), by_qual, by_suffix: OnceLock::new(), callable, internal_callables, source_macros, has_types }
     }
 
     /// The nodes whose qualified name is `qual_name`, if there are any.

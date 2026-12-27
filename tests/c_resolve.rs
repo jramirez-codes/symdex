@@ -521,3 +521,112 @@ fn edits_to_namespaces_and_usings_reach_the_files_that_depend_on_them() {
     repo.edit("o.h", "namespace o { int n; }\n");
     assert_eq!(repo.calls("m.cpp::go"), ["h.h::b::f"]);
 }
+
+#[test]
+fn an_inheriting_constructor_declares_no_name() {
+    let base = "class Base { public: Base(int) {} typedef int type; void size(int); };\nnamespace ns { class Base2 { public: Base2(int) {} }; }\n\
+                template <class T> class Box { public: Box(int) {} };\nusing Super = Base;\n";
+    let classes = [
+        ("class D : public Base { public: using Base::Base; };", "D", "Base"),
+        ("struct D : Base { using Base::Base; using Base::size; };", "D", "Base"),
+        ("struct D : Base {\n  using Base::size;\n  using Base::Base;\n  using typename Base::type;\n  void go(Base b);\n};", "D", "Base"),
+        ("struct D : ns::Base2 { using ns::Base2::Base2; };", "D", "ns::Base2"),
+        ("struct D : ns::Base2 { using Base2::Base2; };", "D", "ns::Base2"),
+        ("namespace ns { struct D : Base2 { using Base2::Base2; }; }", "ns::D", "ns::Base2"),
+        ("template <class F> struct D : Box<F> { using Box<F>::Box; };", "D", "Box"),
+        ("struct D : Box<int> { using Box<int>::Box; };", "D", "Box"),
+        ("struct D : Base { using Super::Base; void go(Base b); };", "D", "Base"),
+    ];
+    for (class, from, to) in classes {
+        for file in ["d.h", "d.cpp"] {
+            let mut repo = Repo::new(&[("b.h", base), (file, &format!("#include \"b.h\"\n{class}\n"))]);
+            let kinds = |repo: &Repo| -> Vec<EdgeKind> {
+                let edges = repo.store.edges_from(&format!("{file}::{from}"), None, 100).unwrap();
+                edges.into_iter().filter(|e| e.to == format!("b.h::{to}") && e.confidence > 0.8).map(|e| e.kind).collect()
+            };
+            let before = kinds(&repo);
+            assert!(before.contains(&EdgeKind::Implements), "{class} {before:?}");
+            if class.contains("go(") {
+                let user = format!("{file}::D::go");
+                assert!(edges(&repo.store).iter().any(|e| e.contains(&user) && e.contains("b.h::Base\"")), "{class}");
+            }
+            // Whether that is an alias of the base is told by another file.
+            repo.edit("b.h", &base.replace("using Super = Base;", "using Super = int;"));
+            repo.edit("b.h", base);
+            assert_eq!(kinds(&repo), before, "{class}");
+        }
+    }
+    // In a namespace it is a name like any other.
+    let date = "namespace date { class date {}; }\nnamespace other { class date {}; }\n";
+    let repo = Repo::new(&[("d.h", date), ("m.cpp", "#include \"d.h\"\nnamespace m { using date::date; void go(date d) {} }\n")]);
+    let uses = edges(&repo.store).into_iter().filter(|e| e.contains("m::go") && e.contains("d.h::date::date\"")).count();
+    assert_eq!(uses, 1);
+}
+
+#[test]
+fn a_using_declaration_reaches_into_a_namespace_that_a_macro_opened() {
+    let header = "#define BEGIN namespace fmt {\n#define END }\nBEGIN\nclass file {};\nint sys(int);\nEND\n";
+    let bodies = [
+        "using fmt::file;\nusing fmt::sys;\nvoid go() { file f; sys(1); }\n",
+        "void go() { using fmt::file; using fmt::sys; file f; sys(1); }\n",
+        "namespace t {\nusing fmt::file;\nusing fmt::sys;\nvoid go() { file f; sys(1); }\n}\n",
+        "namespace t { using fmt::file; using fmt::sys; }\nusing namespace t;\nvoid go() { file f; sys(1); }\n",
+        "namespace u = fmt;\nvoid go() {\n  using u::file;\n  using u::sys;\n  file f;\n  sys(1);\n}\n",
+    ];
+    for body in bodies {
+        let repo = Repo::new(&[("os.h", header), ("m.cpp", &format!("#include \"os.h\"\n{body}"))]);
+        let from = ["m.cpp::go", "m.cpp::t::go"].into_iter().find(|f| repo.store.node(f).unwrap().is_some()).unwrap();
+        let to: Vec<String> = repo.store.edges_from(from, None, 100).unwrap().into_iter().filter(|e| e.confidence >= 0.6).map(|e| e.to).collect();
+        assert!(to.contains(&"os.h::sys".to_string()) && to.contains(&"os.h::file".to_string()), "{body} {to:?}");
+    }
+    // Not for `std`, by any name; nor for one the file doesn't see, or of a class.
+    let nothing = [
+        "void go() { using std::sys; sys(1); }\n",
+        "namespace s = std;\nvoid go() { using s::sys; sys(1); }\n",
+        "void go() { using ::std::sys; sys(1); }\n",
+        "namespace t { using std::sys; void go() { sys(1); } }\n",
+        "struct t : Gone { using Gone::sys; void go() { sys(1); } };\n",
+    ];
+    for body in nothing {
+        let repo = Repo::new(&[("os.h", header), ("m.cpp", &format!("#include \"os.h\"\n{body}"))]);
+        assert!(!edges(&repo.store).iter().any(|e| e.starts_with("Edge") && e.contains("go\"") && e.contains("os.h::sys")), "{body}");
+    }
+    let repo = Repo::new(&[("os.h", header), ("m.cpp", "void go() { using fmt::sys; sys(1); }\n")]);
+    assert_eq!(repo.calls("m.cpp::go"), [""; 0]);
+}
+
+#[test]
+fn a_macro_of_a_source_file_holds_only_around_it() {
+    let define = "#define put(x) other(x)\nvoid here() { put(1); }\n";
+    let call = "void go() { put(1); }\n";
+    for ext in ["c", "cc", "cpp"] {
+        let (own, user) = (format!("m.{ext}"), format!("u.{ext}"));
+        // One that nobody includes.
+        let repo = Repo::new(&[(&own, define), (&user, call)]);
+        assert_eq!(repo.calls(&format!("{user}::go")), [""; 0]);
+        assert_eq!(repo.calls(&format!("{own}::here")), [format!("{own}::put")]);
+        // It is no rival of a function either, even beside one in its own file.
+        let real = "int put(int x);\n";
+        let mut repo = Repo::new(&[(&own, define), (&user, call), ("p.h", real)]);
+        assert_eq!(repo.calls(&format!("{user}::go")), ["p.h::put"]);
+        repo.edit(&own, &format!("int put(int x) {{ return x; }}\n{define}"));
+        assert_eq!(repo.calls(&format!("{user}::go")), [format!("{own}::put")], "the function");
+        // What includes it sees it, directly or not.
+        let mut repo = Repo::new(&[(&own, define), (&user, call)]);
+        repo.edit(&user, &format!("#include \"{own}\"\n{call}"));
+        assert_eq!(repo.calls(&format!("{user}::go")), [format!("{own}::put")]);
+        repo.edit(&user, &format!("#include \"mid.h\"\n{call}"));
+        repo.edit("mid.h", &format!("#include \"{own}\"\n"));
+        assert_eq!(repo.calls(&format!("{user}::go")), [format!("{own}::put")]);
+        // A header may use what the file that includes it defines.
+        let repo = Repo::new(&[(&own, &format!("{define}#include \"t.h\"\n")), ("t.h", call), ("v.h", call)]);
+        assert_eq!(repo.calls("t.h::go"), [format!("{own}::put")]);
+        assert_eq!(repo.calls("v.h::go"), [""; 0]);
+        // But for one that a header defines for everybody.
+        let repo = Repo::new(&[(&own, &format!("{define}#include \"t.h\"\n")), ("t.h", call), ("w.h", "#define put(x) (x)\n")]);
+        assert_eq!(repo.calls("t.h::go"), ["w.h::put"]);
+    }
+    // One of a header holds as before.
+    let repo = Repo::new(&[("m.h", define), ("u.c", call)]);
+    assert_eq!(repo.calls("u.c::go"), ["m.h::put"]);
+}

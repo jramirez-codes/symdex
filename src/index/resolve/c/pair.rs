@@ -22,6 +22,8 @@ pub fn is_c_file(path: &str) -> bool {
 /// The files each file includes directly, worked out once.
 pub struct Includes<'a> {
     direct: HashMap<&'a str, Vec<&'a str>>,
+    /// The files that include each directly.
+    includers: HashMap<&'a str, Vec<&'a str>>,
 }
 
 impl<'a> Includes<'a> {
@@ -34,22 +36,38 @@ impl<'a> Includes<'a> {
             let found = c::CPP.module_files(from, &import.module, files);
             direct.entry(from).or_default().extend(found.iter().filter(|f| is_c_file(f)).filter_map(|f| known.get(f.as_str()).copied()));
         }
-        Includes { direct }
+        let mut includers: HashMap<&'a str, Vec<&'a str>> = HashMap::new();
+        for (&from, included) in &direct {
+            for &file in included {
+                includers.entry(file).or_default().push(from);
+            }
+        }
+        Includes { direct, includers }
     }
 
     /// `file` and everything it includes, transitively.
     pub fn closure<'s>(&'s self, file: &'s str) -> HashSet<&'s str> {
-        let mut seen = HashSet::from([file]);
-        let mut queue = vec![file];
-        while let Some(current) = queue.pop() {
-            for &included in self.direct.get(current).into_iter().flatten() {
-                if seen.insert(included) {
-                    queue.push(included);
-                }
+        walk(&self.direct, file)
+    }
+
+    /// `file` and everything that includes it, transitively.
+    pub fn includers<'s>(&'s self, file: &'s str) -> HashSet<&'s str> {
+        walk(&self.includers, file)
+    }
+}
+
+/// `file` and all that `next` leads to from it.
+fn walk<'s>(next: &'s HashMap<&'s str, Vec<&'s str>>, file: &'s str) -> HashSet<&'s str> {
+    let mut seen = HashSet::from([file]);
+    let mut queue = vec![file];
+    while let Some(current) = queue.pop() {
+        for &file in next.get(current).into_iter().flatten() {
+            if seen.insert(file) {
+                queue.push(file);
             }
         }
-        seen
     }
+    seen
 }
 
 /// Where a `using` or namespace alias holds. The extractor writes it after the module, so that

@@ -220,7 +220,11 @@ pub fn resolve_changed(nodes: &[Node], refs: &[RawRef], old: Vec<Edge>, changes:
     // The files that import a changed name.
     let import_hit: HashSet<&str> = refs
         .iter()
-        .filter(|r| Import::from_raw_ref(r).is_some_and(|i| changes.names.contains(&i.local) || i.symbol.is_some_and(|s| changes.names.contains(&s))))
+        .filter(|r| {
+            Import::from_raw_ref(r).is_some_and(|i| {
+                changes.names.contains(&i.local) || i.symbol.is_some_and(|s| changes.names.contains(&s)) || c::is_in(r, &changes.names)
+            })
+        })
         .map(|r| r.file.as_str())
         .collect();
     let references = || refs.iter().filter(|r| r.kind.is_reference());

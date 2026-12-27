@@ -143,6 +143,9 @@ impl<'r> Usings<'r> {
                     Place::Scope(scope) if using.is_glob() => {
                         directives.insert((scope, using.module));
                     }
+                    // `using Base::Base;` in a class inherits constructors and declares no name.
+                    // In a namespace it is an ordinary one: `using date::date;`.
+                    Place::Scope(scope) if using.declaration && usings.is_class(scope) && last_segment(using.module) == using.local => {}
                     Place::Scope(scope) => {
                         let bound = usings.names.entry(scope).or_default().entry(using.local).or_default();
                         if using.declaration { &mut bound.declared } else { &mut bound.aliases }.insert(using.module);
@@ -363,6 +366,11 @@ impl<'r> Usings<'r> {
         self.names.get(scope)?.get(name)
     }
 
+    /// Whether `scope`, where a `using` is written, is a class.
+    pub fn is_class(&self, scope: &str) -> bool {
+        !scope.is_empty() && !self.spaces.files.contains_key(scope)
+    }
+
     /// What the using-declarations of `name` in `scope` qualify it with.
     pub fn declared(&self, scope: &str, name: &str) -> Vec<&'r str> {
         self.bound(scope, name).into_iter().flat_map(|b| b.declared.iter().copied()).collect()
@@ -380,7 +388,7 @@ pub fn scopes(mut scope: &str) -> Vec<&str> {
     scopes
 }
 
-fn last_segment(path: &str) -> &str {
+pub fn last_segment(path: &str) -> &str {
     path.rsplit("::").next().unwrap_or(path)
 }
 
