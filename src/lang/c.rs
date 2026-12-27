@@ -975,6 +975,17 @@ fn is_annotation(word: &[u8]) -> bool {
     word.starts_with(b"__") && !word.ends_with(b"_t") && !word.starts_with(b"__builtin") && !word.iter().any(u8::is_ascii_digit)
 }
 
+/// Whether a word can't be an annotation beside a type: `int`, `u32`, `_Bool`, `SDValue`, `crc_t`.
+fn is_known_type(word: &[u8]) -> bool {
+    let numbered = word.iter().any(u8::is_ascii_digit);
+    let reserved = word.first() == Some(&b'_') && word.get(1).is_some_and(u8::is_ascii_uppercase);
+    is_type_like(word) || numbered || reserved || matches!(word, b"auto" | b"typename" | b"uint" | b"ulong" | b"ushort" | b"uchar")
+}
+
+fn is_tag_key(word: &[u8]) -> bool {
+    matches!(word, b"struct" | b"union" | b"enum" | b"class")
+}
+
 /// Words that may follow a parameter list and are the language's own.
 fn follows_parameters(word: &[u8]) -> bool {
     matches!(
@@ -1266,7 +1277,7 @@ impl<'s> Code<'s> {
     /// before a `*`, else the last that doesn't read as a calling convention or an export).
     /// None if what starts at `i` is no such head.
     fn declaration(&self, i: usize) -> Option<Declaration> {
-        let (mut words, mut calls) = (Vec::new(), Vec::new());
+        let (mut words, mut calls, mut locals) = (Vec::new(), Vec::new(), Vec::new());
         let (mut at, mut stars, mut typed, mut wrapped_type) = (i, None, false, None);
         let mut steps = 0;
         while steps < MAX_HEAD_TOKENS && (at == i || !self.after_directive.get(at).copied().unwrap_or(true)) {
@@ -1290,8 +1301,9 @@ impl<'s> Code<'s> {
                     let blanked = words.iter().map(|&w| (w, w)).collect();
                     return macros.then_some(Declaration { blanked, words, end: at });
                 }
+                b"template" => {}
                 // zlib's `static`.
-                b"template" | b"local" => {}
+                b"local" => locals.push(at),
                 b"__attribute__" | b"__declspec" | b"alignas" if self.text(at + 1) == b"(" => at = self.partner[at + 1]?,
                 b"struct" | b"union" | b"enum" | b"class" => {
                     typed = true;
@@ -1378,11 +1390,23 @@ impl<'s> Code<'s> {
         let mut blanked: Vec<(usize, usize)> = words
             .iter()
             .enumerate()
-            .filter(|&(k, &w)| {
-                Some(k) != kept && (spelled(w) || annotated) && !matches!(self.text(w.wrapping_sub(1)), b"struct" | b"union" | b"enum" | b"class")
-            })
+            .filter(|&(k, &w)| Some(k) != kept && (spelled(w) || annotated) && !is_tag_key(self.text(w.wrapping_sub(1))))
             .map(|(_, &w)| (w, w))
             .collect();
+        // `local ATTR crc_t f(int x)`: a grammar reads one word before the name as the type, so where
+        // a macro stood among the words, those that aren't the type go with it.
+        if self.text(end) == b"(" && self.scope[i].declarations {
+            let others: Vec<usize> = words.iter().copied().filter(|&w| !spelled(w)).collect();
+            let sure = |w: usize| self.after_scope(w) || is_known_type(self.text(w)) || is_tag_key(self.text(w.wrapping_sub(1)));
+            let known = wrapped_type.is_some() || others.iter().any(|&w| sure(w));
+            let last = others.iter().rposition(|&w| !is_annotation(self.text(w))).unwrap_or(others.len().saturating_sub(1));
+            if !blanked.is_empty() || !locals.is_empty() {
+                blanked.extend(others.iter().enumerate().filter(|&(k, &w)| if known { !sure(w) } else { k != last }).map(|(_, &w)| (w, w)));
+            }
+            if kept.is_some() || wrapped_type.is_some() || others.iter().any(|&w| !is_builtin_type(self.text(w))) {
+                blanked.extend(locals.iter().map(|&w| (w, w)));
+            }
+        }
         // The C grammar knows a type in a macro; the C++ one takes `STACK_OF(T) *f(T *x);` for an
         // expression, so there only the type is left.
         if let Some((first, close)) = wrapped_type.filter(|_| self.cpp) {
@@ -1740,7 +1764,7 @@ impl<'s> Code<'s> {
             return None;
         }
         // `struct tm GMT(int x);`
-        if matches!(self.text(before), b"struct" | b"class" | b"union" | b"enum") {
+        if is_tag_key(self.text(before)) {
             return None;
         }
         let end = self.macro_end(i)?;
@@ -2894,5 +2918,34 @@ mod tests {
             let found = symbols_in(file, src);
             assert!(!found.iter().any(|s| s.contains("NOTHROW") || s.contains("UNUSED")), "{file}: {found:?}");
         }
+    }
+
+    #[test]
+    fn a_type_beside_an_unknown_word_and_a_macro_is_referred_to() {
+        let forms = [
+            "local ATTR crc_t f(int x) { return x; }",
+            "ATTR local crc_t f(int x) { return x; }",
+            "local NOINLINE ATTR crc_t *f(int x) { return 0; }",
+            "quiet ATTR crc_t f(int x) { return x; }",
+            "static ATTR quiet crc_t\nf(int x) { return x; }",
+            "local ATTR const crc_t *f(int x);",
+            "local crc_t f(int x);",
+        ];
+        for file in ["a.c", "a.h", "a.cpp"] {
+            for form in forms {
+                let found = index(file, &format!("typedef int crc_t;\n{form}\nint after(void);\n"));
+                let names: Vec<_> = found.nodes.iter().map(|n| n.qual_name.as_str()).collect();
+                assert_eq!(names, ["crc_t", "f", "after"], "{file}: {form}");
+                let types = found.refs.iter().filter(|r| r.kind == EdgeKind::References && r.name == "crc_t").count();
+                assert_eq!(types, 1, "{file}: {form}");
+            }
+        }
+        // The type may stand first, and may be spelled like a macro or be a struct's.
+        assert_eq!(refs("static u32 ATTR quiet f(void);\n", EdgeKind::References), ["u32"]);
+        assert_eq!(refs("local ATTR Z_U8 g(void);\nlocal ATTR struct foo *h(void);\n", EdgeKind::References), ["Z_U8", "foo"]);
+        in_each(
+            "local ATTR unsigned int f(int x) { return x; }\nlocal int g(void);\nlocal ATTR void h(void) { }\n",
+            &["function f", "function g", "function h"],
+        );
     }
 }
