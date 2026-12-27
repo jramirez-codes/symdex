@@ -505,11 +505,17 @@ fn edits_to_namespaces_and_usings_reach_the_files_that_depend_on_them() {
     repo.edit("u.h", &using.replace("using namespace b", "using a::f"));
     assert_eq!(repo.calls("m.cpp::go"), ["h.h::a::f"]);
     repo.edit("u.h", using);
-    // Now `b` is another namespace there, with nothing of that name in it.
-    repo.edit("h.h", &format!("{THREE}namespace x {{ namespace b {{ int other; }} }}\n"));
-    assert_ne!(repo.calls("m.cpp::go"), ["h.h::b::f"]);
     // One that `m.cpp` doesn't see changes nothing.
-    repo.edit("h.h", THREE);
-    repo.edit("o.h", "namespace x { namespace b { int other; } }\n");
+    let inner = "namespace x { namespace b { int other; } }\n";
+    repo.edit("o.h", inner);
+    assert_eq!(repo.calls("m.cpp::go"), ["h.h::b::f"]);
+    // When it does, `b` is another namespace there, with nothing of that name in it: nothing
+    // `m.cpp` names and no file its edges lead to has changed.
+    repo.edit("o.h", "namespace o { int n; }\n");
+    repo.edit("u.h", &format!("#include \"o.h\"\n{using}"));
+    assert_eq!(repo.calls("m.cpp::go"), ["h.h::b::f"]);
+    repo.edit("o.h", inner);
+    assert_ne!(repo.calls("m.cpp::go"), ["h.h::b::f"]);
+    repo.edit("o.h", "namespace o { int n; }\n");
     assert_eq!(repo.calls("m.cpp::go"), ["h.h::b::f"]);
 }

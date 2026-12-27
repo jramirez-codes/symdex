@@ -980,7 +980,8 @@ mod tests {
         let paired = HashMap::new();
         let resolver = Resolver::new(&keys, &repo.refs, &langs, &[], &[], &paired);
         assert!(!resolver.edges(&selected).is_empty());
-        resolver.work.load(std::sync::atomic::Ordering::Relaxed)
+        let count = |work: &std::sync::atomic::AtomicUsize| work.load(std::sync::atomic::Ordering::Relaxed);
+        count(&resolver.work) + count(&resolver.namespaces.work)
     }
 
     /// Twice the repository must be about twice the work, not four times.
