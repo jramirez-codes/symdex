@@ -1676,8 +1676,36 @@ impl<'s> Code<'s> {
         };
         if !stands {
             found.clear();
+        } else if matches!(self.text(at), b";" | b"=" | b"[") && !found.is_empty() && self.is_type_call(open) {
+            // The first word is the name; only what follows it says something about it.
+            found.remove(0);
         }
         found
+    }
+
+    /// `typedef STACK_OF(X) LIST;`: whether the `(` at `open` follows a macro that is the type
+    /// of what is declared, so that the word after it is the declared name. With nothing but
+    /// `typedef`, `static` and the like before it there is no return type, and so no function.
+    /// Behind another macro, as in `EXPORT STACK_OF(X) LIST;`, it is one only if what is in the
+    /// parentheses is no parameter list.
+    fn is_type_call(&self, open: usize) -> bool {
+        let Some(name) = open.checked_sub(1) else { return false };
+        if !is_macro(self.text(name)) || self.is_constructor(name) || self.text(open + 1) == b")" {
+            return false;
+        }
+        let (mut at, mut qualified, mut macros) = (name, false, false);
+        while let Some(before) = at.checked_sub(1).filter(|&b| self.is_word(b)) {
+            match self.text(before) {
+                b"virtual" | b"explicit" | b"friend" => return false,
+                b"typedef" => return true,
+                word if is_qualifier(word) => qualified = true,
+                word if is_macro(word) => macros = true,
+                _ => return false,
+            }
+            at = before;
+        }
+        let starts = !matches!(at.checked_sub(1).map(|b| self.text(b)), Some(b"*" | b"&" | b">" | b"~" | b"]"));
+        starts && (qualified || macros) && (!macros || !self.takes_parameters(name, open))
     }
 
     /// `void (*hook)() = NULL;`: with nothing in the last parentheses the C++ grammar takes the
@@ -2840,5 +2868,31 @@ mod tests {
         );
         in_each("typedef STACK_OF(X) *(*lookup_fn)(T *a);\n", &["type_alias lookup_fn"]);
         assert_eq!(symbols("struct Q {\n  STACK_OF(X) *m;\n  STACK_OF(X) *all(T *a);\n};\n"), ["struct Q", "method Q::all"]);
+    }
+
+    #[test]
+    fn a_macro_call_after_typedef_or_static_is_the_type() {
+        for file in ["a.c", "a.h", "a.cpp"] {
+            for (src, name) in [
+                ("typedef STACK_OF(X) FOO_LIST;\n", "type_alias FOO_LIST"),
+                ("typedef LIST_OF(int) FOO_LIST;\n", "type_alias FOO_LIST"),
+                ("typedef const MAP_OF(A, B) FOO_MAP;\n", "type_alias FOO_MAP"),
+                ("typedef\n  STACK_OF(X)\n  FOO_LIST;\n", "type_alias FOO_LIST"),
+                ("typedef STACK_OF(X) *FOO_PTR;\n", "type_alias FOO_PTR"),
+                ("typedef STACK_OF(X) foo_list;\n", "type_alias foo_list"),
+                ("typedef STACK_OF(X) FOO_LIST PACKED;\n", "type_alias FOO_LIST"),
+                ("typedef STACK_OF(X) FOO_LIST ALIGNED(8);\n", "type_alias FOO_LIST"),
+                ("typedef int FOO_T ALIGNED(8);\n", "type_alias FOO_T"),
+                ("static STACK_OF(X) FOO_LIST = 0;\n", "variable FOO_LIST"),
+                ("extern STACK_OF(X) FOO_LIST;\n", "variable FOO_LIST"),
+                ("static const STACK_OF(X) FOO_LIST[2];\n", "constant FOO_LIST"),
+            ] {
+                assert_eq!(symbols_in(file, src), [name], "{file}: {src}");
+            }
+            // With a return type, what follows the parameters still says something about them.
+            let src = "typedef int FOO_FN(int x) NOTHROW;\nBOOL INIT(int x) NOTHROW;\nstatic void run(void) UNUSED;\n";
+            let found = symbols_in(file, src);
+            assert!(!found.iter().any(|s| s.contains("NOTHROW") || s.contains("UNUSED")), "{file}: {found:?}");
+        }
     }
 }
