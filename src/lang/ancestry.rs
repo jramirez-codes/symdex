@@ -2,7 +2,7 @@
 //!
 //! `Node::parent` searches down from the root, so walking up from every reference in a deeply
 //! nested file takes cubic time. This walks the tree once, when it is first asked, and keeps for
-//! each node its parent and what the C and C++ hooks need to know about the nodes further up.
+//! each node its parent and what the C, C++ and Blood hooks need to know about the nodes further up.
 
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
@@ -43,6 +43,8 @@ struct Walked<'t> {
     /// By node id; named nodes only.
     above: HashMap<usize, Above<'t>>,
     namespaces: HashSet<&'t str>,
+    /// Blood's `namespace a.b` statements, in source order.
+    statements: Vec<Node<'t>>,
 }
 
 impl<'t> Ancestry<'t> {
@@ -88,12 +90,19 @@ impl<'t> Ancestry<'t> {
     pub fn is_namespace(&self, name: &str) -> bool {
         self.walked().namespaces.contains(name)
     }
+
+    /// The last of Blood's `namespace a.b` statements above `node`.
+    pub fn namespace_statement(&self, node: Node<'t>) -> Option<Node<'t>> {
+        let statements = &self.walked().statements;
+        statements[..statements.partition_point(|n| n.start_byte() < node.start_byte())].last().copied()
+    }
 }
 
 fn walk<'t>(root: Node<'t>, src: &'t [u8]) -> Walked<'t> {
     let mut above = HashMap::with_capacity(root.descendant_count() / 2);
     let mut namespaces = HashSet::new();
     let mut classes = HashSet::new();
+    let mut statements = Vec::new();
     let text = |node: Node<'t>| std::str::from_utf8(&src[node.byte_range()]).unwrap_or_default();
     let segments = |node: Node<'t>| text(node).split("::").map(str::trim).filter(|s| !s.is_empty());
 
@@ -113,6 +122,7 @@ fn walk<'t>(root: Node<'t>, src: &'t [u8]) -> Walked<'t> {
                     Some(name) => namespaces.extend(segments(name)),
                     None => below.in_anonymous_namespace = true,
                 },
+                "namespace_item" => statements.push(node),
                 "namespace_alias_definition" => namespaces.extend(node.child_by_field_name("name").map(text)),
                 "using_declaration" if node.child(1).is_some_and(|c| c.kind() == "namespace") => {
                     namespaces.extend(node.named_child(0).into_iter().flat_map(segments));
@@ -130,7 +140,7 @@ fn walk<'t>(root: Node<'t>, src: &'t [u8]) -> Walked<'t> {
         while !cursor.goto_next_sibling() {
             if !cursor.goto_parent() {
                 namespaces.retain(|n| !classes.contains(n));
-                return Walked { above, namespaces };
+                return Walked { above, namespaces, statements };
             }
             inside.pop();
         }

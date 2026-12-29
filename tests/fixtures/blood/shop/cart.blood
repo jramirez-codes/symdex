@@ -1,0 +1,32 @@
+namespace shop.cart
+
+/// The most lines a cart holds.
+pub const MAX_LINES: u64 = 8
+
+/// One product in a cart.
+@derive(Copy, Eq)
+pub struct Line { sku: str, qty: u64 = 1 }
+
+pub enum Status { Open, Paid { at: u64 } }
+
+/// Where carts are kept.
+pub service Store {
+    fn load(id: u64) -> std.Vec<Line>
+}
+
+/// A store in memory.
+pub layer Store.Memory: Store needs { std.sys.Clock } {
+    fn load(id: u64) -> std.Vec<Line> { std.Vec.new<Line>() }
+}
+
+pub type Percent = u64 where self <= 100
+
+/// What a line costs.
+pub fn Line.total(l: Line) -> u64 { price(l.qty) }
+
+impl std.Show for Line {
+    fn show(l: Line) -> str { Self.text(l) }
+    fn text(l: Line) -> str { l.sku }
+}
+
+test "a line has a price" { assert(price(1) == 3) }

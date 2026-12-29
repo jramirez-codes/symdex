@@ -1,0 +1,16 @@
+namespace std;
+
+pub struct std.Vec<T> { len: u64 }
+
+pub fn std.Vec.new<T>() -> std.Vec<T> { std.Vec<T> { len: 0 } }
+
+/// How many there are.
+pub fn std.Vec.len<T>(v: std.Vec<T>) -> u64 { v.len }
+
+pub fn std.Vec.filter<T>(v: std.Vec<T>, f: T -> bool) -> std.Vec<T> { v }
+
+pub fn std.text.starts_with(s: str, prefix: str) -> bool { true }
+
+pub trait Show { fn show(v: Self) -> str }
+
+pub service std.sys.Clock { fn now() -> u64 }

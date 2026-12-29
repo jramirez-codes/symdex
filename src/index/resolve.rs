@@ -29,6 +29,9 @@
 //! C and C++ (one family) follow their own steps, in [`c`]: an `#include` makes a whole file
 //! visible rather than binding a name, and a declaration stands for its definition elsewhere.
 //!
+//! Blood has no imports and follows its own steps, in [`blood`]: a name is written with its whole
+//! namespace, or is in the file's own.
+//!
 //! A name that is still ambiguous (several candidates, across files or modules) is recorded at
 //! low confidence, not skipped: one edge to each of the first [`MAX_CANDIDATES`] by id, sharing
 //! [`CONFIDENCE_AMBIGUOUS`] between them, so each is below every resolved edge and readers can
@@ -39,6 +42,7 @@
 //! after a change, [`resolve_changed`] does only those the change can affect, keeps the other
 //! edges, and gives the same result.
 
+mod blood;
 mod c;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -55,7 +59,7 @@ pub use c::{namespaces_changed, opening, visibility_changed};
 /// Bump when resolution changes (which edges a reference makes, or their confidence): the
 /// snapshot records the version its edges were resolved by, and edges from another version
 /// are all resolved again, since an incremental resolve would keep the old ones it didn't touch.
-pub const RESOLVER_VERSION: u32 = 8;
+pub const RESOLVER_VERSION: u32 = 9;
 
 /// Found through one of the file's imports, or a path naming the module file.
 pub const CONFIDENCE_IMPORT: f32 = 1.0;
@@ -544,6 +548,9 @@ impl<'a> Resolver<'a> {
     /// The nodes `r` most likely means, each with its confidence.
     fn targets(&self, r: &RawRef) -> Vec<(&'a Key<'a>, f32)> {
         let lang = self.lang(&r.file);
+        if lang.is_some_and(|l| l.id() == blood::FAMILY) {
+            return self.in_blood(r, lang);
+        }
         let sep = lang.map_or("::", |l| l.scope_separator());
         let imports = self.imports.get(r.file.as_str()).map_or(&[][..], Vec::as_slice);
 
