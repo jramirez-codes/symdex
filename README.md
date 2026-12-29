@@ -18,7 +18,7 @@ tokens** than reading the files they are in.
 - **Find usages, callers and call graphs:** references are resolved across files through imports,
   each with a confidence score.
 - **Symbol-level editing:** replace a whole function without the agent reading its file.
-- **Rust, TypeScript, JavaScript, Python, Go, C and C++**, in one index.
+- **Rust, TypeScript, JavaScript, Python, Go, C, C++ and [Blood](https://blood-lang.org)**, in one index.
 - **Fast and incremental:** 363 files indexed in 0.4 s; later runs redo only changed files.
 - **Local:** the index is one file inside your repository. No embeddings, API key or database server.
 - **Measured savings:** `symdex savings` shows the tokens and dollars saved.
@@ -133,6 +133,7 @@ code, which both formats send nearly as is.
 | Go | `.go` | functions, methods (named `Type.Method` by their receiver), structs, interfaces and their methods, type aliases, consts, package-level vars | package imports, by the directory the import path ends in |
 | C | `.c` | functions, prototypes, structs, unions, enums, typedefs, file-scope variables and constants, `#define`s | `#include`, relative to the file, else by the path's trailing components |
 | C++ | `.cc` `.cpp` `.cxx` `.c++` `.hh` `.hpp` `.hxx` `.h++` `.ipp` `.tpp` `.inl` and `.h` | all of C's, classes, methods (in the class and out of line), constructors, destructors, operators, namespaces, templates, `using` aliases, concepts | `#include`, `using namespace`, `using` declarations, namespace aliases |
+| Blood | `.blood` | functions, methods (named `Type.method`), structs, enums, traits, impls, type aliases, consts, services, layers, bundles | none in the language: names resolve by `namespace` |
 
 A header's language can't be told from its extension, so every `.h` is read with the C++ grammar,
 which reads most C headers too. Include guards, enumerators and data members are not symbols, and an
@@ -162,6 +163,13 @@ inside out, then through `using`. The body of a GoogleTest `TEST_F` is in its fi
 qualified name that is found is 1.0 when it is visible and 0.95 when not, and 0.75 when only the end
 of a symbol's name matches it (outer namespaces left out); a bare name or a method call on a value
 is 0.9 in the same file, 0.85 when visible, else 0.6.
+
+**Blood** symbols are named with their namespace (`shop.cart.Line.total`). A name written whole is
+1.0, one in the reference's own namespace 0.95 with a qualifier and 0.9 or 0.8 without, and one from
+`std`'s prelude 0.85. A service is indexed as an interface and a layer as a class that implements it.
+`test` blocks are not symbols, so calls made only from tests are not listed. The grammar is Blood's
+official one, copied into `vendor/`; Blood is pre-alpha, and code in a newer syntax than the copy may
+be read only in part.
 
 When a function, method, type or variable is both declared and defined, references mean the
 definition: a call in `main.c` to `foo()`, declared in `foo.h`, is one edge to the `foo` in `foo.c`,

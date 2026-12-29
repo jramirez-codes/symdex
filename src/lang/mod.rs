@@ -14,6 +14,7 @@
 //!   python.rs   Python
 //!   go.rs       Go
 //!   c.rs        C and C++ (one type, CFamily)
+//!   blood.rs    Blood (its grammar is in vendor/, compiled by build.rs)
 //!   queries/    the tags queries, one per language
 //! ```
 //!
@@ -39,6 +40,7 @@
 //! parsed as C++, whose grammar reads most C headers too.
 
 pub mod ancestry;
+pub mod blood;
 pub mod c;
 pub mod common;
 pub mod go;
@@ -225,6 +227,7 @@ impl Languages {
         langs.extend(python::languages());
         langs.extend(go::languages());
         langs.extend(c::languages());
+        langs.extend(blood::languages());
         Languages { langs }
     }
 

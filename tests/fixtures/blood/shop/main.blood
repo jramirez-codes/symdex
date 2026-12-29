@@ -1,0 +1,10 @@
+namespace app
+
+fn main() {
+    run()
+    let v = Vec.new<u64>()
+    std.sys.Clock.now()
+    std.missing.len()
+    name.starts_with("a")
+    std.u32.MAX.len()
+}

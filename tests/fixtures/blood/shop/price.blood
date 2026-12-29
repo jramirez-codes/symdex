@@ -1,0 +1,13 @@
+namespace shop.cart
+
+/// Three each.
+priv fn price(qty: u64) -> u64 = qty * 3
+
+namespace shop.report
+
+pub fn sum(lines: Vec<shop.cart.Line>) -> u64 {
+    let open = lines.filter { l => shop.cart.Line.total(l) < shop.cart.MAX_LINES }
+    let status = shop.cart.Status.Paid(1)
+    open.len()
+    price(2)
+}
